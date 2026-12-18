@@ -1,0 +1,25 @@
+# Byte-compiled / Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Packaging & build output
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Generated Doom WAD files
+*.wad
+*.WAD
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

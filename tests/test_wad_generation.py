@@ -1,0 +1,674 @@
+"""Comprehensive matrix, determinism, preset, and IWAD asset verification tests."""
+
+from __future__ import annotations
+
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+
+from doomforge.config import (
+    LAYOUT_STYLES,
+    MAP_SIZES,
+    MONSTER_DENSITIES,
+    MONSTER_TIERS,
+    MapConfig,
+    PRESETS,
+    THEMES,
+)
+from doomforge.generator import generate_wad
+from doomforge.themes import get_all_theme_flats, get_all_theme_textures
+from doomforge.validator import validate_wad
+from doomforge.wad import read_wad_directory
+
+
+def _load_iwad_assets(path: str) -> tuple[set[str], set[str]]:
+    raw = Path(path).read_bytes()
+    _ident, lumps = read_wad_directory(raw)
+    textures: set[str] = set()
+    flats: set[str] = set()
+    in_flats = False
+    for name, payload in lumps:
+        if name in ("TEXTURE1", "TEXTURE2") and len(payload) >= 4:
+            count = struct.unpack_from("<i", payload, 0)[0]
+            offsets = struct.unpack_from(f"<{count}i", payload, 4)
+            for ofs in offsets:
+                tname = payload[ofs : ofs + 8].split(b"\x00", 1)[0].decode("ascii", "ignore").upper()
+                if tname:
+                    textures.add(tname)
+        elif name in ("F_START", "FF_START"):
+            in_flats = True
+        elif name in ("F_END", "FF_END"):
+            in_flats = False
+        elif in_flats and len(payload) == 4096:
+            flats.add(name)
+    return textures, flats
+
+
+class TestWadGeneration(unittest.TestCase):
+    def test_freedoom_iwad_assets_verified(self) -> None:
+        all_tex = get_all_theme_textures()
+        all_flats = get_all_theme_flats()
+        for iwad_path in ("/usr/share/games/doom/freedoom1.wad", "/usr/share/games/doom/freedoom2.wad"):
+            if not Path(iwad_path).is_file():
+                continue
+            iwad_tex, iwad_flats = _load_iwad_assets(iwad_path)
+            missing_t = sorted(all_tex - iwad_tex)
+            missing_f = sorted(all_flats - iwad_flats)
+            self.assertEqual(missing_t, [], f"Missing textures in {iwad_path}: {missing_t}")
+            self.assertEqual(missing_f, [], f"Missing flats in {iwad_path}: {missing_f}")
+
+    def test_seed_determinism_byte_identical(self) -> None:
+        cfg = MapConfig(game="doom2", size="medium", theme="mixed", layout="tech_complex", seed=4242, key_count=3, secret_count=2)
+        w1 = generate_wad(cfg).wad_bytes
+        w2 = generate_wad(cfg).wad_bytes
+        self.assertEqual(w1, w2)
+
+        cfg_other = cfg.copy()
+        cfg_other.seed = 4243
+        w3 = generate_wad(cfg_other).wad_bytes
+        self.assertNotEqual(w1, w3)
+
+    def test_all_presets_valid(self) -> None:
+        for name, preset in PRESETS.items():
+            with self.subTest(preset=name):
+                cfg = preset.copy()
+                cfg.seed = 1234
+                gen = generate_wad(cfg)
+                rep = validate_wad(gen.wad_bytes, game=cfg.game)
+                self.assertTrue(rep.ok, f"Preset {name} failed validation: {rep.errors}")
+
+    def test_preset_json_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "custom.json"
+            orig = PRESETS["Classic E1"].copy()
+            orig.seed = 777
+            orig.save_json(p)
+            loaded = MapConfig.load_json(p)
+            self.assertEqual(orig.to_dict(), loaded.to_dict())
+
+    def test_all_themes_and_layouts_both_games(self) -> None:
+        for game in ("doom2", "doom1"):
+            for theme in THEMES:
+                cfg = MapConfig(game=game, theme=theme, size="small", layout="dungeon", key_count=2, secret_count=2, seed=17)
+                with self.subTest(game=game, theme=theme):
+                    gen = generate_wad(cfg)
+                    rep = validate_wad(gen.wad_bytes, game=game)
+                    self.assertTrue(rep.ok, rep.errors)
+            for layout in LAYOUT_STYLES:
+                cfg = MapConfig(game=game, theme="techbase", size="small", layout=layout, key_count=2, secret_count=1, seed=29)
+                with self.subTest(game=game, layout=layout):
+                    gen = generate_wad(cfg)
+                    rep = validate_wad(gen.wad_bytes, game=game)
+                    self.assertTrue(rep.ok, rep.errors)
+
+    def test_all_sizes_keys_and_secrets(self) -> None:
+        for size in MAP_SIZES:
+            cfg = MapConfig(game="doom2", size=size, theme="industrial", layout="tech_complex", key_count=3, secret_count=3, seed=55)
+            with self.subTest(size=size):
+                gen = generate_wad(cfg)
+                rep = validate_wad(gen.wad_bytes, game="doom2")
+                self.assertTrue(rep.ok, rep.errors)
+        for keys in (0, 1, 2, 3):
+            for secrets in (0, 2, 5):
+                cfg = MapConfig(game="doom2", size="small", key_count=keys, secret_count=secrets, seed=90 + keys * 7 + secrets)
+                with self.subTest(keys=keys, secrets=secrets):
+                    gen = generate_wad(cfg)
+                    rep = validate_wad(gen.wad_bytes, game="doom2")
+                    self.assertTrue(rep.ok, rep.errors)
+
+    def test_monster_densities_and_tiers(self) -> None:
+        for density in MONSTER_DENSITIES:
+            cfg = MapConfig(game="doom2", size="small", monster_density=density, seed=202)
+            with self.subTest(density=density):
+                gen = generate_wad(cfg)
+                rep = validate_wad(gen.wad_bytes, game="doom2")
+                self.assertTrue(rep.ok, rep.errors)
+        for tier in MONSTER_TIERS:
+            cfg = MapConfig(
+                game="doom1",
+                size="small",
+                monster_density="medium",
+                monster_tier=tier,
+                allow_cyber_spider=(tier == "boss"),
+                seed=303,
+            )
+            with self.subTest(tier=tier):
+                gen = generate_wad(cfg)
+                rep = validate_wad(gen.wad_bytes, game="doom1")
+                self.assertTrue(rep.ok, rep.errors)
+
+    def test_multimap_doom2_and_doom1(self) -> None:
+        cfg2 = MapConfig(game="doom2", map_count=5, size="tiny", theme="mixed", seed=88)
+        gen2 = generate_wad(cfg2)
+        self.assertEqual([m.map_data.slot for m in gen2.maps], ["MAP01", "MAP02", "MAP03", "MAP04", "MAP05"])
+        rep2 = validate_wad(gen2.wad_bytes, game="doom2")
+        self.assertTrue(rep2.ok, rep2.errors)
+        self.assertEqual(rep2.maps_checked, 5)
+
+        cfg1 = MapConfig(game="doom1", episode=2, map_count=4, size="tiny", theme="fortress", seed=99)
+        gen1 = generate_wad(cfg1)
+        self.assertEqual([m.map_data.slot for m in gen1.maps], ["E2M1", "E2M2", "E2M3", "E2M4"])
+        rep1 = validate_wad(gen1.wad_bytes, game="doom1")
+        self.assertTrue(rep1.ok, rep1.errors)
+        self.assertEqual(rep1.maps_checked, 4)
+
+    def test_phase2_mechanics_and_setpieces(self) -> None:
+        from doomforge.map_data import (
+            SPECIAL_S1_FLOOR_LOWER_LOWEST,
+            SPECIAL_SR_LIFT,
+            SPECIAL_W1_DOOR_OPEN_STAY,
+            SPECIAL_WR_LIFT,
+            SPECIAL_WR_TELEPORT,
+        )
+
+        seen_setpieces: set[str] = set()
+        for game in ("doom2", "doom1"):
+            saw_lift = False
+            saw_tp = False
+            saw_trap = False
+            saw_bar = False
+            for seed in (42, 77, 108, 256, 512, 999):
+                cfg = MapConfig(
+                    game=game,
+                    size="large",
+                    theme="mixed" if seed % 2 == 0 else "techbase",
+                    verticality="high",
+                    key_count=3,
+                    secret_count=2,
+                    seed=seed,
+                )
+                gen = generate_wad(cfg)
+                rep = validate_wad(gen.wad_bytes, game=game)
+                self.assertTrue(rep.ok, f"{game} seed {seed}: {rep.errors}")
+                md = gen.maps[0].map_data
+                specials = {ld.special for ld in md.linedefs}
+                if SPECIAL_SR_LIFT in specials or SPECIAL_WR_LIFT in specials:
+                    saw_lift = True
+                if SPECIAL_WR_TELEPORT in specials and any(t.type_id == 14 for t in md.things):
+                    saw_tp = True
+                if SPECIAL_W1_DOOR_OPEN_STAY in specials and md.trap_markers:
+                    saw_trap = True
+                if SPECIAL_S1_FLOOR_LOWER_LOWEST in specials and md.switch_bar_links:
+                    saw_bar = True
+                for rm in md.rooms:
+                    if rm.role in ("tiered_arena", "spiral_tower", "nukage_bridge", "computer_lab"):
+                        seen_setpieces.add(rm.role)
+            self.assertTrue(saw_lift, f"Expected lifts in {game}")
+            self.assertTrue(saw_tp, f"Expected teleporters + Thing 14 in {game}")
+            self.assertTrue(saw_trap, f"Expected ambush trap closets in {game}")
+            self.assertTrue(saw_bar, f"Expected switch-operated bars in {game}")
+        self.assertEqual(
+            seen_setpieces,
+            {"tiered_arena", "spiral_tower", "nukage_bridge", "computer_lab"},
+            f"Missing setpieces: {seen_setpieces}",
+        )
+
+    def test_phase2_disable_flags(self) -> None:
+        cfg = MapConfig(
+            game="doom2",
+            size="medium",
+            verticality="high",
+            include_lifts=False,
+            include_teleporters=False,
+            include_traps=False,
+            include_switch_bars=False,
+            include_setpieces=False,
+            seed=42,
+        )
+        gen = generate_wad(cfg)
+        rep = validate_wad(gen.wad_bytes, game="doom2")
+        self.assertTrue(rep.ok, rep.errors)
+        st = gen.maps[0].map_data.stats
+        self.assertEqual((st.lifts, st.teleporters, st.traps, st.switch_bars, st.setpieces), (0, 0, 0, 0, 0))
+
+    def test_phase3_room_overrides_and_protected_roles(self) -> None:
+        from doomforge.config import PROTECTED_ROOM_ROLES, RoomOverride, compatible_roles_for_room
+        from doomforge.map_data import SPECIAL_SR_LIFT, SPECIAL_WR_LIFT
+
+        base_cfg = MapConfig(game="doom2", size="medium", verticality="medium", key_count=2, seed=42)
+        base_gen = generate_wad(base_cfg)
+        base_md = base_gen.maps[0].map_data
+
+        # Pick editable rooms of sufficient size and one protected room
+        editable = [
+            rm for rm in base_md.rooms
+            if rm.role not in PROTECTED_ROOM_ROLES
+            and "spiral_tower" in compatible_roles_for_room(rm.width_cells, rm.height_cells)
+        ]
+        self.assertGreaterEqual(len(editable), 3, "Expected >=3 rooms large enough for setpieces")
+        r_tower, r_empty, r_heavy = editable[0], editable[1], editable[2]
+        r_start = next(rm for rm in base_md.rooms if rm.role == "start")
+
+        overrides = {
+            r_tower.room_id: RoomOverride(
+                room_id=r_tower.room_id,
+                role="spiral_tower",
+                theme_name="hell",
+                floor_h=128,
+                ceil_delta=192,
+                light=224,
+            ),
+            r_empty.room_id: RoomOverride(
+                room_id=r_empty.room_id,
+                role="computer_lab",
+                theme_name="techbase",
+                floor_h=-64,
+                monster_scale=0.0,
+            ),
+            r_heavy.room_id: RoomOverride(
+                room_id=r_heavy.room_id,
+                role="tiered_arena" if "tiered_arena" in compatible_roles_for_room(r_heavy.width_cells, r_heavy.height_cells) else "octagon",
+                monster_scale=2.0,
+            ),
+            r_start.room_id: RoomOverride(
+                room_id=r_start.room_id,
+                role="spiral_tower",  # Must be ignored because start is protected
+                custom_name="Entry Alpha",
+            ),
+        }
+        mod_cfg = base_cfg.copy()
+        mod_cfg.room_overrides = overrides
+        mod_gen = generate_wad(mod_cfg)
+        rep = validate_wad(mod_gen.wad_bytes, game="doom2")
+        self.assertTrue(rep.ok, rep.errors)
+
+        md = mod_gen.maps[0].map_data
+        rm_map = {rm.room_id: rm for rm in md.rooms}
+
+        self.assertEqual(rm_map[r_tower.room_id].role, "spiral_tower")
+        self.assertEqual(rm_map[r_tower.room_id].theme_name, "hell")
+        self.assertEqual(rm_map[r_tower.room_id].light, 224)
+        self.assertGreaterEqual(rm_map[r_tower.room_id].ceil_h - rm_map[r_tower.room_id].floor_h, 192)
+
+        self.assertEqual(rm_map[r_empty.room_id].role, "computer_lab")
+        self.assertEqual(rm_map[r_empty.room_id].theme_name, "techbase")
+        self.assertEqual(rm_map[r_start.room_id].role, "start")
+        self.assertEqual(rm_map[r_start.room_id].name, "Entry Alpha")
+
+        # Extreme floor delta should keep map valid and promote corridor to lift when applicable
+        specials = {ld.special for ld in md.linedefs}
+        self.assertTrue(
+            SPECIAL_SR_LIFT in specials or SPECIAL_WR_LIFT in specials or md.stats.lifts >= 1,
+            "Expected extreme floor delta override to include lift(s)",
+        )
+
+        # Verify monster_scale=0.0 yields 0 monsters inside r_empty
+        from doomforge.things_catalog import get_thing_def
+
+        rm_e = rm_map[r_empty.room_id]
+        monsters_in_empty = [
+            th for th in md.things
+            if rm_e.x0 < th.x < rm_e.x1 and rm_e.y0 < th.y < rm_e.y1
+            and (get_thing_def(th.type_id) and get_thing_def(th.type_id).category == "monster")
+        ]
+        self.assertEqual(monsters_in_empty, [])
+
+        # Verify progression flow starts at start and ends at exit
+        flow = md.progression_flow
+        self.assertTrue(flow.get("milestones"))
+        self.assertTrue(flow.get("segments"))
+        self.assertEqual(flow["milestones"][0]["kind"], "start")
+        self.assertEqual(flow["milestones"][-1]["kind"], "exit")
+
+    def test_phase3_pinned_reroll_and_json_roundtrip(self) -> None:
+        from doomforge.config import PROTECTED_ROOM_ROLES, RoomOverride
+
+        cfg = MapConfig(game="doom2", size="large", key_count=2, seed=123, variation_seed=0)
+        g0 = generate_wad(cfg)
+        md0 = g0.maps[0].map_data
+        editable = [rm for rm in md0.rooms if rm.role not in PROTECTED_ROOM_ROLES]
+        pin_rm = editable[0]
+
+        pinned_ov = RoomOverride(
+            room_id=pin_rm.room_id,
+            pinned=True,
+            role="octagon" if pin_rm.width_cells >= 12 and pin_rm.height_cells >= 12 else "standard",
+            theme_name="fortress",
+            floor_h=32,
+            light=208,
+        )
+        cfg1 = cfg.copy()
+        cfg1.room_overrides = {pin_rm.room_id: pinned_ov}
+        cfg1.variation_seed = 1
+
+        cfg2 = cfg1.copy()
+        cfg2.variation_seed = 2
+
+        g1 = generate_wad(cfg1)
+        g2 = generate_wad(cfg2)
+        self.assertTrue(validate_wad(g1.wad_bytes, game="doom2").ok)
+        self.assertTrue(validate_wad(g2.wad_bytes, game="doom2").ok)
+
+        m1 = {rm.room_id: rm for rm in g1.maps[0].map_data.rooms}
+        m2 = {rm.room_id: rm for rm in g2.maps[0].map_data.rooms}
+        self.assertTrue(m1[pin_rm.room_id].pinned)
+        self.assertTrue(m2[pin_rm.room_id].pinned)
+        self.assertEqual(m1[pin_rm.room_id].role, pinned_ov.role)
+        self.assertEqual(m2[pin_rm.room_id].role, pinned_ov.role)
+        self.assertEqual(m1[pin_rm.room_id].theme_name, "fortress")
+        self.assertEqual(m2[pin_rm.room_id].theme_name, "fortress")
+        self.assertEqual(m1[pin_rm.room_id].floor_h, 32)
+        self.assertEqual(m2[pin_rm.room_id].floor_h, 32)
+        self.assertEqual(m1[pin_rm.room_id].light, 208)
+        self.assertEqual(m2[pin_rm.room_id].light, 208)
+
+        # At least one unpinned room should vary across variation seeds
+        unpinned_diffs = sum(
+            1
+            for rm in editable[1:]
+            if (m1[rm.room_id].role, m1[rm.room_id].floor_h, m1[rm.room_id].light)
+            != (m2[rm.room_id].role, m2[rm.room_id].floor_h, m2[rm.room_id].light)
+        )
+        self.assertGreater(unpinned_diffs, 0, "Expected unpinned rooms to change on variation_seed bump")
+
+        # JSON preset roundtrip must preserve integer room_overrides keys & fields
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "preset.json"
+            cfg2.save_json(p)
+            loaded = MapConfig.load_json(p)
+            self.assertEqual(loaded.variation_seed, 2)
+            self.assertIn(pin_rm.room_id, loaded.room_overrides)
+            self.assertIsInstance(next(iter(loaded.room_overrides.keys())), int)
+            self.assertTrue(loaded.room_overrides[pin_rm.room_id].pinned)
+            self.assertEqual(loaded.room_overrides[pin_rm.room_id].theme_name, "fortress")
+
+    def test_phase3_custom_theme_generation_and_persistence(self) -> None:
+        from doomforge.themes import (
+            CUSTOM_THEMES,
+            delete_custom_theme,
+            load_custom_themes,
+            register_custom_theme,
+            save_custom_themes,
+            theme_from_dict,
+            theme_to_dict,
+        )
+
+        slug = "_test_emerald_forge"
+        try:
+            with self.assertRaises(ValueError):
+                register_custom_theme(theme_from_dict({"name": "techbase"}))
+
+            td = theme_from_dict({
+                "name": slug,
+                "display_name": "Emerald Forge",
+                "wall_primary": ["STONE2"],
+                "floor_primary": ["FLOOR4_8"],
+                "hazard_flat": "NUKAGE1",
+                "preview_floor": "#234a3a",
+                "preview_wall": "#7ed9a9",
+            })
+            register_custom_theme(td)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                tp = Path(tmp) / "custom_themes.json"
+                save_custom_themes(tp)
+                delete_custom_theme(slug)
+                self.assertNotIn(slug, CUSTOM_THEMES)
+                load_custom_themes(tp)
+                self.assertIn(slug, CUSTOM_THEMES)
+
+                # Embedded custom theme preset roundtrip (works even after clearing registry!)
+                cfg = MapConfig(
+                    game="doom2",
+                    size="small",
+                    theme=slug,
+                    seed=77,
+                    custom_themes={slug: theme_to_dict(td)},
+                )
+                preset_path = Path(tmp) / "custom_theme_preset.json"
+                cfg.save_json(preset_path)
+                delete_custom_theme(slug)
+                reloaded = MapConfig.load_json(preset_path)
+                gen = generate_wad(reloaded)
+                rep = validate_wad(gen.wad_bytes, game="doom2")
+                self.assertTrue(rep.ok, rep.errors)
+                self.assertEqual(gen.maps[0].map_data.theme, slug)
+        finally:
+            delete_custom_theme(slug)
+
+    def test_phase4_corridor_overrides_and_solvability(self) -> None:
+        from doomforge.config import EdgeOverride
+
+        base_cfg = MapConfig(game="doom2", size="small", verticality="flat", include_lifts=False, key_count=2, seed=42)
+        base_gen = generate_wad(base_cfg)
+        md = base_gen.maps[0].map_data
+        self.assertTrue(md.corridor_meta)
+
+        # Pick an unlocked MST corridor and the corridor touching the start room
+        start_id = next(r.room_id for r in md.rooms if r.role == "start")
+        unlocked = [cm for cm in md.corridor_meta if cm["kind"] == "mst" and not cm["key_color"]]
+        self.assertTrue(unlocked)
+        target = unlocked[0]
+        start_edge = next((cm for cm in md.corridor_meta if cm["room_a"] == start_id or cm["room_b"] == start_id), target)
+
+        # Open / Door / Double door modes
+        for dmode, expect_min in (("open", 0), ("door", 1), ("double_door", 2)):
+            cfg = base_cfg.copy()
+            cfg.set_edge_override(0, EdgeOverride(target["room_a"], target["room_b"], door_mode=dmode))
+            g = generate_wad(cfg)
+            self.assertTrue(validate_wad(g.wad_bytes, game="doom2").ok)
+            cm_after = next(c for c in g.maps[0].map_data.corridor_meta if c["edge_key"] == target["edge_key"])
+            if dmode == "open":
+                self.assertEqual(cm_after["door_count"], 0)
+            else:
+                self.assertGreaterEqual(cm_after["door_count"], expect_min)
+
+        # Force lift on flat map (even with include_lifts=False)
+        cfg_lift = base_cfg.copy()
+        cfg_lift.set_edge_override(0, EdgeOverride(target["room_a"], target["room_b"], lift_mode="force_lift"))
+        g_lift = generate_wad(cfg_lift)
+        self.assertTrue(validate_wad(g_lift.wad_bytes, game="doom2").ok)
+        cm_lift = next(c for c in g_lift.maps[0].map_data.corridor_meta if c["edge_key"] == target["edge_key"])
+        self.assertTrue(cm_lift["has_lift"], cm_lift)
+
+        # Force stairs suppresses lift on a high-verticality map
+        vcfg = MapConfig(game="doom2", size="medium", verticality="high", key_count=2, seed=42)
+        vg = generate_wad(vcfg)
+        lift_cm = next((c for c in vg.maps[0].map_data.corridor_meta if c["has_lift"]), None)
+        if lift_cm is not None:
+            vcfg_st = vcfg.copy()
+            vcfg_st.set_edge_override(0, EdgeOverride(lift_cm["room_a"], lift_cm["room_b"], lift_mode="force_stairs"))
+            g_st = generate_wad(vcfg_st)
+            self.assertTrue(validate_wad(g_st.wad_bytes, game="doom2").ok)
+            cm_st = next(c for c in g_st.maps[0].map_data.corridor_meta if c["edge_key"] == lift_cm["edge_key"])
+            self.assertFalse(cm_st["has_lift"])
+
+        # Switch bar force_bar / no_bar
+        cfg_bar = base_cfg.copy()
+        cfg_bar.set_edge_override(0, EdgeOverride(target["room_a"], target["room_b"], switch_bar="force_bar"))
+        g_bar = generate_wad(cfg_bar)
+        self.assertTrue(validate_wad(g_bar.wad_bytes, game="doom2").ok)
+        cm_bar = next(c for c in g_bar.maps[0].map_data.corridor_meta if c["edge_key"] == target["edge_key"])
+        # Note: force_bar may revert with warning if no valid switch host exists; otherwise has_bar is True
+        self.assertTrue(cm_bar["has_bar"] or bool(cm_bar["warning"]), cm_bar)
+
+        cfg_nobar = base_cfg.copy()
+        cfg_nobar.set_edge_override(0, EdgeOverride(target["room_a"], target["room_b"], switch_bar="no_bar"))
+        g_nobar = generate_wad(cfg_nobar)
+        self.assertTrue(validate_wad(g_nobar.wad_bytes, game="doom2").ok)
+        cm_nobar = next(c for c in g_nobar.maps[0].map_data.corridor_meta if c["edge_key"] == target["edge_key"])
+        self.assertFalse(cm_nobar["has_bar"])
+
+        # Soft-lock key lock on start edge must revert safely with warning
+        cfg_lock = base_cfg.copy()
+        cfg_lock.set_edge_override(0, EdgeOverride(start_edge["room_a"], start_edge["room_b"], key_lock="red"))
+        g_lock = generate_wad(cfg_lock)
+        self.assertTrue(validate_wad(g_lock.wad_bytes, game="doom2").ok)
+        cm_lock = next(c for c in g_lock.maps[0].map_data.corridor_meta if c["edge_key"] == start_edge["edge_key"])
+        self.assertNotEqual(cm_lock["key_color"], "red")
+        self.assertTrue(bool(cm_lock["warning"]) or bool(g_lock.maps[0].map_data.stats.warnings))
+
+        # JSON roundtrip preserves edge_overrides
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "edge_ov.json"
+            cfg_lift.save_json(p)
+            reloaded = MapConfig.load_json(p)
+            self.assertIn(target["edge_key"], reloaded.edge_overrides)
+            self.assertEqual(reloaded.edge_overrides[target["edge_key"]].lift_mode, "force_lift")
+
+    def test_phase4_campaign_umapinfo_mapinfo_both_games(self) -> None:
+        from doomforge.campaign import CampaignSettings
+        from doomforge.config import EdgeOverride, RoomOverride
+
+        # Inactive campaign matches standard generation byte-identically
+        plain = MapConfig(game="doom2", map_count=2, size="tiny", seed=55)
+        explicit_off = plain.copy()
+        explicit_off.campaign = CampaignSettings(enabled=False)
+        self.assertEqual(generate_wad(plain).wad_bytes, generate_wad(explicit_off).wad_bytes)
+
+        # 4-map Doom II campaign + isolated override on map index 1
+        d2_cfg = MapConfig(
+            game="doom2",
+            map_count=4,
+            size="tiny",
+            seed=108,
+            campaign=CampaignSettings(enabled=True, campaign_name="Iron Citadel", arc="Classic Escalation"),
+        )
+        probe = generate_wad(d2_cfg)
+        m1_rooms = [r for r in probe.maps[1].map_data.rooms if r.role not in ("start", "exit", "key_shrine", "secret")]
+        self.assertTrue(m1_rooms)
+        d2_cfg.set_room_override(1, RoomOverride(room_id=m1_rooms[0].room_id, pinned=True, custom_name="Map Two Override"))
+        m1_edges = probe.maps[1].map_data.corridor_meta
+        if m1_edges:
+            d2_cfg.set_edge_override(1, EdgeOverride(m1_edges[0]["room_a"], m1_edges[0]["room_b"], door_mode="door"))
+        self.assertEqual(d2_cfg.room_overrides, {})
+        self.assertIn(1, d2_cfg.extra_map_overrides)
+
+        d2_gen = generate_wad(d2_cfg)
+        d2_rep = validate_wad(d2_gen.wad_bytes, game="doom2")
+        self.assertTrue(d2_rep.ok, d2_rep.errors)
+        _ident, lumps = read_wad_directory(d2_gen.wad_bytes)
+        lump_names = {n for n, _ in lumps}
+        self.assertIn("UMAPINFO", lump_names)
+        self.assertIn("MAPINFO", lump_names)
+        self.assertIn("MAP01", d2_gen.umapinfo_text)
+        self.assertIn("MAP04", d2_gen.mapinfo_text)
+        self.assertEqual(
+            next(r for r in d2_gen.maps[1].map_data.rooms if r.room_id == m1_rooms[0].room_id).name,
+            "Map Two Override",
+        )
+
+        # JSON roundtrip preserves campaign + extra_map_overrides
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = Path(tmp) / "campaign.json"
+            d2_cfg.save_json(cp)
+            reloaded = MapConfig.load_json(cp)
+            self.assertTrue(reloaded.campaign.enabled)
+            self.assertEqual(reloaded.campaign.campaign_name, "Iron Citadel")
+            self.assertIn(1, reloaded.extra_map_overrides)
+
+        # 3-map Doom I campaign (no D_E4M* tracks allowed)
+        d1_cfg = MapConfig(
+            game="doom1",
+            episode=1,
+            map_count=3,
+            size="tiny",
+            seed=204,
+            campaign=CampaignSettings(enabled=True, campaign_name="Phobos Breach", arc="Episodic Techbase"),
+        )
+        d1_gen = generate_wad(d1_cfg)
+        d1_rep = validate_wad(d1_gen.wad_bytes, game="doom1")
+        self.assertTrue(d1_rep.ok, d1_rep.errors)
+        _ident1, lumps1 = read_wad_directory(d1_gen.wad_bytes)
+        lump_names1 = {n for n, _ in lumps1}
+        self.assertIn("UMAPINFO", lump_names1)
+        self.assertIn("MAPINFO", lump_names1)
+        self.assertNotIn("D_E4M", d1_gen.umapinfo_text)
+        self.assertNotIn("D_E4M", d1_gen.mapinfo_text)
+
+    def test_phase4_prefabs_stamp_auto_and_persistence(self) -> None:
+        from doomforge.config import PROTECTED_ROOM_ROLES, RoomOverride
+        from doomforge.prefabs import (
+            BUILTIN_PREFAB_NAMES,
+            CUSTOM_PREFABS,
+            PREFAB_FEATURE_TYPES,
+            compatible_prefabs_for_room,
+            delete_custom_prefab,
+            load_custom_prefabs,
+            prefab_from_room,
+            prefab_to_dict,
+            register_custom_prefab,
+            save_custom_prefabs,
+        )
+
+        slug = "test_all_features_prefab"
+        try:
+            # Stamp every built-in prefab on a medium map and validate
+            base_cfg = MapConfig(game="doom2", size="large", seed=42)
+            base_gen = generate_wad(base_cfg)
+            editable = [r for r in base_gen.maps[0].map_data.rooms if r.role not in PROTECTED_ROOM_ROLES]
+            self.assertTrue(editable)
+            stamp_cfg = base_cfg.copy()
+            stamped_any: set[str] = set()
+            for pname in sorted(BUILTIN_PREFAB_NAMES):
+                for rm in editable:
+                    if rm.room_id in stamp_cfg.room_overrides:
+                        continue
+                    if pname in compatible_prefabs_for_room(rm.width_cells, rm.height_cells):
+                        stamp_cfg.set_room_override(0, RoomOverride(room_id=rm.room_id, pinned=True, prefab_name=pname))
+                        stamped_any.add(pname)
+                        break
+            self.assertEqual(stamped_any, set(BUILTIN_PREFAB_NAMES), f"Could not stamp: {BUILTIN_PREFAB_NAMES - stamped_any}")
+            stamp_gen = generate_wad(stamp_cfg)
+            stamp_rep = validate_wad(stamp_gen.wad_bytes, game="doom2")
+            self.assertTrue(stamp_rep.ok, stamp_rep.errors)
+
+            # Capture a custom prefab with all 6 interior feature types
+            sample_rm = max(editable, key=lambda r: r.width_cells * r.height_cells)
+            pf = prefab_from_room(
+                sample_rm,
+                None,
+                name=slug,
+                display_name="All Features Room",
+                keep_theme=True,
+                features=PREFAB_FEATURE_TYPES,
+                description="Test prefab with every feature",
+            )
+            register_custom_prefab(pf)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                pp = Path(tmp) / "custom_prefabs.json"
+                save_custom_prefabs(pp)
+                delete_custom_prefab(slug)
+                self.assertNotIn(slug, CUSTOM_PREFABS)
+                load_custom_prefabs(pp)
+                self.assertIn(slug, CUSTOM_PREFABS)
+
+                # Auto-stamping via enabled_prefabs + embedded JSON preset roundtrip
+                auto_cfg = MapConfig(
+                    game="doom2",
+                    size="large",
+                    seed=77,
+                    enabled_prefabs=[slug],
+                    custom_prefabs={slug: prefab_to_dict(pf)},
+                )
+                preset_path = Path(tmp) / "prefab_preset.json"
+                auto_cfg.save_json(preset_path)
+                delete_custom_prefab(slug)
+                reloaded = MapConfig.load_json(preset_path)
+                gen = generate_wad(reloaded)
+                rep = validate_wad(gen.wad_bytes, game="doom2")
+                self.assertTrue(rep.ok, rep.errors)
+                self.assertTrue(any(r.prefab_name == slug for r in gen.maps[0].map_data.rooms))
+        finally:
+            delete_custom_prefab(slug)
+
+    def test_phase4_iso_geometry_and_png(self) -> None:
+        from doomforge.iso_view import render_iso_png
+
+        cfg = MapConfig(game="doom2", size="medium", verticality="high", key_count=2, seed=42)
+        gen = generate_wad(cfg)
+        md = gen.maps[0].map_data
+        self.assertTrue(md.iso_polys)
+        self.assertLess(len(md.iso_polys), 2500)
+        self.assertTrue(any(p.get("edge_key") for p in md.iso_polys))
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "iso_test.png"
+            render_iso_png(md, out, width=800, height=600, angle_deg=35.0, cutaway=True, show_flow=True)
+            self.assertTrue(out.is_file())
+            self.assertGreater(out.stat().st_size, 1000)
+
+
+if __name__ == "__main__":
+    unittest.main()

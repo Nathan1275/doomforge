@@ -1,0 +1,777 @@
+"""Configuration model, enums, curated presets, and JSON serialization."""
+
+from __future__ import annotations
+
+import copy
+import json
+import random
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
+from typing import Any
+
+GAMES: tuple[str, ...] = ("doom2", "doom1")
+GAME_LABELS: dict[str, str] = {
+    "doom2": "Doom II (MAP01–MAP32)",
+    "doom1": "Doom I (E1M1–E4M9)",
+}
+
+MAP_SIZES: tuple[str, ...] = ("tiny", "small", "medium", "large", "huge")
+SIZE_LABELS: dict[str, str] = {
+    "tiny": "Tiny (7 rooms)",
+    "small": "Small (12 rooms)",
+    "medium": "Medium (18 rooms)",
+    "large": "Large (26 rooms)",
+    "huge": "Huge (36 rooms)",
+}
+SIZE_ROOM_COUNTS: dict[str, int] = {
+    "tiny": 7,
+    "small": 12,
+    "medium": 18,
+    "large": 26,
+    "huge": 36,
+}
+
+THEMES: tuple[str, ...] = ("techbase", "industrial", "fortress", "hell", "mixed")
+THEME_LABELS: dict[str, str] = {
+    "techbase": "Techbase",
+    "industrial": "Industrial",
+    "fortress": "Fortress",
+    "hell": "Hell",
+    "mixed": "Mixed (Progressive)",
+}
+
+LAYOUT_STYLES: tuple[str, ...] = (
+    "dungeon",
+    "tech_complex",
+    "arena_hub",
+    "labyrinth",
+    "open_courtyard",
+)
+LAYOUT_LABELS: dict[str, str] = {
+    "dungeon": "Dungeon",
+    "tech_complex": "Tech Complex",
+    "arena_hub": "Arena Hub",
+    "labyrinth": "Labyrinth",
+    "open_courtyard": "Open Courtyard",
+}
+
+CORRIDOR_WIDTHS: tuple[int, ...] = (64, 128, 192)
+ROOM_DETAILS: tuple[str, ...] = ("minimal", "balanced", "rich")
+VERTICALITIES: tuple[str, ...] = ("flat", "low", "medium", "high")
+DOOR_FREQUENCIES: tuple[str, ...] = ("none", "low", "medium", "high")
+LIGHTING_MOODS: tuple[str, ...] = ("bright", "balanced", "moody", "dark")
+MONSTER_DENSITIES: tuple[str, ...] = ("none", "low", "medium", "high", "slaughter")
+MONSTER_TIERS: tuple[str, ...] = ("low", "balanced", "heavy", "boss")
+AMMO_BALANCES: tuple[str, ...] = ("scarce", "standard", "generous")
+HEALTH_BALANCES: tuple[str, ...] = ("scarce", "standard", "generous")
+DECORATION_DENSITIES: tuple[str, ...] = ("none", "low", "medium", "high")
+
+HAZARD_TYPES: tuple[str, ...] = ("nukage", "lava", "blood", "none")
+
+# Map size index for scaling monster/weapon progression
+DIFFICULTY_CURVE: dict[str, float] = {
+    "none": 0.0,
+    "low": 0.55,
+    "medium": 1.0,
+    "high": 1.55,
+    "slaughter": 2.45,
+}
+
+LIGHT_MOOD_OFFSETS: dict[str, tuple[int, int]] = {
+    # (base_light, outdoor_light)
+    "bright": (184, 232),
+    "balanced": (152, 216),
+    "moody": (128, 192),
+    "dark": (104, 160),
+}
+
+VERTICALITY_STEPS: dict[str, int] = {
+    # max height delta between rooms (in multiples of 16)
+    "flat": 0,
+    "low": 16,
+    "medium": 32,
+    "high": 64,
+}
+
+
+def random_seed() -> int:
+    """Return a clean random 31-bit integer seed."""
+    return random.SystemRandom().randint(1, 2_147_483_646)
+
+
+def parse_seed(value: str | int) -> int:
+    """Parse an integer or string seed deterministically into a positive int."""
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return abs(value) % 2_147_483_647 or 1
+    text = str(value).strip()
+    if not text:
+        return random_seed()
+    try:
+        return abs(int(text)) % 2_147_483_647 or 1
+    except ValueError:
+        # Deterministic string hash (avoid Python's salted hash())
+        h = 2166136261
+        for ch in text.encode("utf-8"):
+            h ^= ch
+            h = (h * 16777619) & 0xFFFFFFFF
+        return (h % 2_147_483_646) + 1
+
+
+PROTECTED_ROOM_ROLES: frozenset[str] = frozenset({"start", "exit", "key_shrine", "secret"})
+EDITABLE_ROOM_ROLES: tuple[str, ...] = (
+    "standard",
+    "pillar_hall",
+    "octagon",
+    "courtyard",
+    "arena",
+    "hazard_chamber",
+    "tiered_arena",
+    "spiral_tower",
+    "nukage_bridge",
+    "computer_lab",
+)
+
+
+def compatible_roles_for_room(width_cells: int, height_cells: int) -> list[str]:
+    """Return editable room archetypes whose geometry fits cleanly in the room."""
+    roles = ["standard"]
+    if width_cells >= 12 and height_cells >= 12:
+        roles.extend(["pillar_hall", "octagon", "computer_lab"])
+    if width_cells >= 14 and height_cells >= 14:
+        roles.extend(["courtyard", "hazard_chamber", "spiral_tower", "nukage_bridge"])
+    if width_cells >= 16 and height_cells >= 16:
+        roles.extend(["arena", "tiered_arena"])
+    return roles
+
+
+def _snap_16(value: int, lo: int, hi: int) -> int:
+    snapped = int(round(value / 16.0)) * 16
+    return max(lo, min(hi, snapped))
+
+
+EDGE_DOOR_MODES: tuple[str, ...] = ("auto", "open", "door", "double_door")
+EDGE_KEY_LOCKS: tuple[str, ...] = ("auto", "none", "blue", "yellow", "red")
+EDGE_LIFT_MODES: tuple[str, ...] = ("auto", "force_lift", "force_stairs")
+EDGE_BAR_MODES: tuple[str, ...] = ("auto", "force_bar", "no_bar")
+
+
+def canonical_edge_key(a: int, b: int) -> str:
+    """Return canonical undirected edge key 'lo-hi'."""
+    ia, ib = int(a), int(b)
+    return f"{ia}-{ib}" if ia <= ib else f"{ib}-{ia}"
+
+
+@dataclass
+class EdgeOverride:
+    """Per-corridor designer override for doors, key locks, lifts/stairs, and security bars."""
+
+    room_a: int
+    room_b: int
+    door_mode: str = "auto"
+    key_lock: str = "auto"
+    lift_mode: str = "auto"
+    switch_bar: str = "auto"
+
+    @property
+    def edge_key(self) -> str:
+        return canonical_edge_key(self.room_a, self.room_b)
+
+    def normalize(self) -> "EdgeOverride":
+        ia, ib = int(self.room_a), int(self.room_b)
+        self.room_a, self.room_b = (ia, ib) if ia <= ib else (ib, ia)
+        self.door_mode = self.door_mode if self.door_mode in EDGE_DOOR_MODES else "auto"
+        self.key_lock = self.key_lock if self.key_lock in EDGE_KEY_LOCKS else "auto"
+        self.lift_mode = self.lift_mode if self.lift_mode in EDGE_LIFT_MODES else "auto"
+        self.switch_bar = self.switch_bar if self.switch_bar in EDGE_BAR_MODES else "auto"
+        return self
+
+    def is_default(self) -> bool:
+        return (
+            self.door_mode == "auto"
+            and self.key_lock == "auto"
+            and self.lift_mode == "auto"
+            and self.switch_bar == "auto"
+        )
+
+    def copy(self) -> "EdgeOverride":
+        return EdgeOverride(**asdict(self))
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any], edge_key: str | None = None) -> "EdgeOverride":
+        ra = data.get("room_a")
+        rb = data.get("room_b")
+        if (ra is None or rb is None) and edge_key and "-" in edge_key:
+            pa, pb = edge_key.split("-", 1)
+            ra, rb = int(pa), int(pb)
+        return cls(
+            room_a=int(ra or 0),
+            room_b=int(rb or 0),
+            door_mode=str(data.get("door_mode", "auto")),
+            key_lock=str(data.get("key_lock", "auto")),
+            lift_mode=str(data.get("lift_mode", "auto")),
+            switch_bar=str(data.get("switch_bar", "auto")),
+        ).normalize()
+
+
+@dataclass
+class RoomOverride:
+    """Per-room designer override and pin state."""
+
+    room_id: int
+    pinned: bool = False
+    role: str | None = None
+    theme_name: str | None = None
+    floor_h: int | None = None
+    ceil_delta: int | None = None
+    light: int | None = None
+    monster_scale: float = 1.0
+    is_outdoor: bool | None = None
+    has_pillars: bool | None = None
+    is_octagon: bool | None = None
+    custom_name: str | None = None
+    prefab_name: str | None = None
+
+    def normalize(self) -> "RoomOverride":
+        self.room_id = int(self.room_id)
+        self.pinned = bool(self.pinned)
+        if self.role is not None:
+            r = str(self.role).strip()
+            self.role = r if r in EDITABLE_ROOM_ROLES else None
+        if self.theme_name is not None:
+            t = str(self.theme_name).strip().lower()
+            self.theme_name = t if t else None
+        if self.floor_h is not None:
+            self.floor_h = _snap_16(int(self.floor_h), -96, 160)
+        if self.ceil_delta is not None:
+            self.ceil_delta = _snap_16(int(self.ceil_delta), 128, 256)
+        if self.light is not None:
+            self.light = max(80, min(248, int(self.light)))
+        self.monster_scale = max(0.0, min(2.5, round(float(self.monster_scale), 2)))
+        if self.custom_name is not None:
+            cleaned = str(self.custom_name).strip()
+            self.custom_name = cleaned if cleaned else None
+        if self.prefab_name is not None:
+            pf = str(self.prefab_name).strip().lower()
+            self.prefab_name = pf if pf else None
+        return self
+
+    def copy(self) -> "RoomOverride":
+        return RoomOverride(**asdict(self))
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any], room_id: int | None = None) -> "RoomOverride":
+        valid_names = {f.name for f in fields(cls)}
+        filtered = {k: v for k, v in data.items() if k in valid_names}
+        if room_id is not None:
+            filtered["room_id"] = int(room_id)
+        return cls(**filtered).normalize()
+
+
+def _default_campaign_settings() -> Any:
+    from .campaign import CampaignSettings
+    return CampaignSettings()
+
+
+@dataclass
+class MapConfig:
+    """All customizable parameters controlling DoomForge generation."""
+
+    # General & Layout
+    game: str = "doom2"
+    map_count: int = 1
+    seed: int = 1337
+    variation_seed: int = 0
+    episode: int = 1
+    wad_title: str = "DoomForge Generated WAD"
+    size: str = "medium"
+    theme: str = "techbase"
+    layout: str = "tech_complex"
+    loop_factor: float = 0.25
+    corridor_width: int = 128
+
+    # Architecture
+    room_detail: str = "balanced"
+    verticality: str = "medium"
+    door_frequency: str = "medium"
+    lighting: str = "balanced"
+    include_outdoor: bool = True
+    include_hazards: bool = True
+    include_windows: bool = True
+    include_pillars: bool = True
+    include_octagons: bool = True
+    include_lifts: bool = True
+    include_teleporters: bool = True
+    include_traps: bool = True
+    include_switch_bars: bool = True
+    include_setpieces: bool = True
+    decoration_density: str = "medium"
+
+    # Progression & Combat
+    key_count: int = 2
+    secret_count: int = 2
+    monster_density: str = "medium"
+    monster_tier: str = "balanced"
+    ammo_balance: str = "standard"
+    health_balance: str = "standard"
+    include_barrels: bool = True
+    include_coop_starts: bool = True
+    include_dm_starts: bool = False
+    progressive_difficulty: bool = True
+    allow_cyber_spider: bool = False
+
+    # Interactive Designer, Custom Themes, Prefabs & Campaign
+    room_overrides: dict[int, RoomOverride] = field(default_factory=dict)
+    edge_overrides: dict[str, EdgeOverride] = field(default_factory=dict)
+    extra_map_overrides: dict[int, dict[str, Any]] = field(default_factory=dict)
+    custom_themes: dict[str, dict[str, Any]] = field(default_factory=dict)
+    enabled_prefabs: list[str] = field(default_factory=list)
+    custom_prefabs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    campaign: Any = field(default_factory=_default_campaign_settings)
+
+    def get_room_overrides(self, map_index: int = 0) -> dict[int, RoomOverride]:
+        if map_index == 0:
+            return self.room_overrides
+        bucket = self.extra_map_overrides.get(map_index)
+        if not isinstance(bucket, dict):
+            return {}
+        return bucket.get("rooms", {})
+
+    def get_edge_overrides(self, map_index: int = 0) -> dict[str, EdgeOverride]:
+        if map_index == 0:
+            return self.edge_overrides
+        bucket = self.extra_map_overrides.get(map_index)
+        if not isinstance(bucket, dict):
+            return {}
+        return bucket.get("edges", {})
+
+    def set_room_override(self, map_index: int, ov: RoomOverride) -> None:
+        if map_index == 0:
+            self.room_overrides[ov.room_id] = ov
+        else:
+            bucket = self.extra_map_overrides.setdefault(map_index, {"rooms": {}, "edges": {}})
+            bucket.setdefault("rooms", {})[ov.room_id] = ov
+
+    def remove_room_override(self, map_index: int, room_id: int) -> None:
+        if map_index == 0:
+            self.room_overrides.pop(room_id, None)
+        else:
+            bucket = self.extra_map_overrides.get(map_index)
+            if isinstance(bucket, dict):
+                bucket.get("rooms", {}).pop(room_id, None)
+
+    def set_edge_override(self, map_index: int, ov: EdgeOverride) -> None:
+        ov.normalize()
+        if map_index == 0:
+            if ov.is_default():
+                self.edge_overrides.pop(ov.edge_key, None)
+            else:
+                self.edge_overrides[ov.edge_key] = ov
+        else:
+            bucket = self.extra_map_overrides.setdefault(map_index, {"rooms": {}, "edges": {}})
+            edges = bucket.setdefault("edges", {})
+            if ov.is_default():
+                edges.pop(ov.edge_key, None)
+            else:
+                edges[ov.edge_key] = ov
+
+    def remove_edge_override(self, map_index: int, edge_key: str) -> None:
+        if map_index == 0:
+            self.edge_overrides.pop(edge_key, None)
+        else:
+            bucket = self.extra_map_overrides.get(map_index)
+            if isinstance(bucket, dict):
+                bucket.get("edges", {}).pop(edge_key, None)
+
+    def clear_map_overrides(self, map_index: int | None = None) -> None:
+        if map_index is None:
+            self.room_overrides.clear()
+            self.edge_overrides.clear()
+            self.extra_map_overrides.clear()
+        elif map_index == 0:
+            self.room_overrides.clear()
+            self.edge_overrides.clear()
+        else:
+            self.extra_map_overrides.pop(map_index, None)
+
+    def validate(self) -> "MapConfig":
+        """Normalize and validate all fields, raising ValueError on fatal issues."""
+        from .campaign import CampaignSettings
+        from .themes import CUSTOM_THEMES
+
+        if self.game not in GAMES:
+            raise ValueError(f"Unsupported game '{self.game}'. Expected one of {GAMES}.")
+        self.map_count = int(self.map_count)
+        max_maps = 32 if self.game == "doom2" else 9
+        if not 1 <= self.map_count <= max_maps:
+            raise ValueError(f"map_count must be between 1 and {max_maps} for {self.game}.")
+        self.episode = max(1, min(4, int(self.episode)))
+        self.seed = parse_seed(self.seed)
+        self.variation_seed = max(0, int(self.variation_seed))
+        if self.size not in MAP_SIZES:
+            raise ValueError(f"Unsupported size '{self.size}'. Expected one of {MAP_SIZES}.")
+        self.theme = str(self.theme).strip().lower()
+        allowed_themes = set(THEMES) | set(CUSTOM_THEMES.keys()) | {k.lower() for k in self.custom_themes.keys()}
+        if self.theme not in allowed_themes:
+            raise ValueError(f"Unsupported theme '{self.theme}'. Expected one of {sorted(allowed_themes)}.")
+        if self.layout not in LAYOUT_STYLES:
+            raise ValueError(f"Unsupported layout '{self.layout}'. Expected one of {LAYOUT_STYLES}.")
+        self.loop_factor = max(0.0, min(1.0, float(self.loop_factor)))
+        if int(self.corridor_width) not in CORRIDOR_WIDTHS:
+            raise ValueError(f"corridor_width must be one of {CORRIDOR_WIDTHS}.")
+        self.corridor_width = int(self.corridor_width)
+        if self.room_detail not in ROOM_DETAILS:
+            raise ValueError(f"Unsupported room_detail '{self.room_detail}'.")
+        if self.verticality not in VERTICALITIES:
+            raise ValueError(f"Unsupported verticality '{self.verticality}'.")
+        if self.door_frequency not in DOOR_FREQUENCIES:
+            raise ValueError(f"Unsupported door_frequency '{self.door_frequency}'.")
+        if self.lighting not in LIGHTING_MOODS:
+            raise ValueError(f"Unsupported lighting '{self.lighting}'.")
+        if self.decoration_density not in DECORATION_DENSITIES:
+            raise ValueError(f"Unsupported decoration_density '{self.decoration_density}'.")
+        self.key_count = max(0, min(3, int(self.key_count)))
+        self.secret_count = max(0, min(5, int(self.secret_count)))
+        if self.monster_density not in MONSTER_DENSITIES:
+            raise ValueError(f"Unsupported monster_density '{self.monster_density}'.")
+        if self.monster_tier not in MONSTER_TIERS:
+            raise ValueError(f"Unsupported monster_tier '{self.monster_tier}'.")
+        if self.ammo_balance not in AMMO_BALANCES:
+            raise ValueError(f"Unsupported ammo_balance '{self.ammo_balance}'.")
+        if self.health_balance not in HEALTH_BALANCES:
+            raise ValueError(f"Unsupported health_balance '{self.health_balance}'.")
+        self.wad_title = str(self.wad_title or "DoomForge Generated WAD").strip()
+
+        # Normalize map-0 room overrides (accept string keys from JSON cleanly)
+        norm_ov: dict[int, RoomOverride] = {}
+        for rk, rv in (self.room_overrides or {}).items():
+            rid = int(rk)
+            if isinstance(rv, RoomOverride):
+                norm_ov[rid] = rv.copy().normalize()
+                norm_ov[rid].room_id = rid
+            elif isinstance(rv, dict):
+                norm_ov[rid] = RoomOverride.from_dict(rv, room_id=rid)
+        self.room_overrides = norm_ov
+
+        # Normalize map-0 edge overrides
+        norm_eov: dict[str, EdgeOverride] = {}
+        for ek, ev in (self.edge_overrides or {}).items():
+            if isinstance(ev, EdgeOverride):
+                cp = ev.copy().normalize()
+                if not cp.is_default():
+                    norm_eov[cp.edge_key] = cp
+            elif isinstance(ev, dict):
+                cp = EdgeOverride.from_dict(ev, edge_key=str(ek))
+                if not cp.is_default():
+                    norm_eov[cp.edge_key] = cp
+        self.edge_overrides = norm_eov
+
+        # Normalize extra_map_overrides (map_index > 0)
+        norm_extra: dict[int, dict[str, Any]] = {}
+        for mk, mv in (self.extra_map_overrides or {}).items():
+            midx = int(mk)
+            if midx <= 0 or not isinstance(mv, dict):
+                continue
+            r_map: dict[int, RoomOverride] = {}
+            for rk, rv in (mv.get("rooms") or {}).items():
+                rid = int(rk)
+                if isinstance(rv, RoomOverride):
+                    r_map[rid] = rv.copy().normalize()
+                    r_map[rid].room_id = rid
+                elif isinstance(rv, dict):
+                    r_map[rid] = RoomOverride.from_dict(rv, room_id=rid)
+            e_map: dict[str, EdgeOverride] = {}
+            for ek, ev in (mv.get("edges") or {}).items():
+                if isinstance(ev, EdgeOverride):
+                    cp = ev.copy().normalize()
+                    if not cp.is_default():
+                        e_map[cp.edge_key] = cp
+                elif isinstance(ev, dict):
+                    cp = EdgeOverride.from_dict(ev, edge_key=str(ek))
+                    if not cp.is_default():
+                        e_map[cp.edge_key] = cp
+            if r_map or e_map:
+                norm_extra[midx] = {"rooms": r_map, "edges": e_map}
+        self.extra_map_overrides = norm_extra
+
+        # Normalize embedded custom themes dict keys
+        self.custom_themes = {
+            str(k).strip().lower(): copy.deepcopy(v)
+            for k, v in (self.custom_themes or {}).items()
+            if isinstance(v, dict)
+        }
+
+        # Normalize prefabs
+        self.enabled_prefabs = list(
+            dict.fromkeys(str(p).strip().lower() for p in (self.enabled_prefabs or []) if str(p).strip())
+        )
+        self.custom_prefabs = {
+            str(k).strip().lower(): copy.deepcopy(v)
+            for k, v in (self.custom_prefabs or {}).items()
+            if isinstance(v, dict)
+        }
+
+        # Normalize campaign settings
+        if isinstance(self.campaign, CampaignSettings):
+            self.campaign = self.campaign.copy().normalize(self.game, self.map_count)
+        elif isinstance(self.campaign, dict):
+            self.campaign = CampaignSettings.from_dict(self.campaign, game=self.game, map_count=self.map_count)
+        else:
+            self.campaign = CampaignSettings().normalize(self.game, self.map_count)
+        return self
+
+    def map_slot_name(self, map_index: int) -> str:
+        """Return Doom lump slot name ('MAP01' or 'E1M1') for zero-based index."""
+        idx = map_index + 1
+        if self.game == "doom2":
+            return f"MAP{idx:02d}"
+        return f"E{self.episode}M{idx}"
+
+    def copy(self) -> "MapConfig":
+        from .campaign import CampaignSettings
+
+        raw = {f.name: getattr(self, f.name) for f in fields(self)}
+        raw["room_overrides"] = {k: v.copy() for k, v in self.room_overrides.items()}
+        raw["edge_overrides"] = {k: v.copy() for k, v in self.edge_overrides.items()}
+        raw["extra_map_overrides"] = {
+            mk: {
+                "rooms": {rk: rv.copy() for rk, rv in mv.get("rooms", {}).items()},
+                "edges": {ek: ev.copy() for ek, ev in mv.get("edges", {}).items()},
+            }
+            for mk, mv in self.extra_map_overrides.items()
+        }
+        raw["custom_themes"] = copy.deepcopy(self.custom_themes)
+        raw["enabled_prefabs"] = list(self.enabled_prefabs)
+        raw["custom_prefabs"] = copy.deepcopy(self.custom_prefabs)
+        raw["campaign"] = (
+            self.campaign.copy()
+            if isinstance(self.campaign, CampaignSettings)
+            else CampaignSettings.from_dict(self.campaign or {}, game=self.game, map_count=self.map_count)
+        )
+        return MapConfig(**raw)
+
+    def to_dict(self) -> dict[str, Any]:
+        raw: dict[str, Any] = {}
+        for f in fields(self):
+            val = getattr(self, f.name)
+            if f.name == "room_overrides":
+                raw[f.name] = {str(k): v.to_dict() for k, v in sorted(self.room_overrides.items())}
+            elif f.name == "edge_overrides":
+                raw[f.name] = {k: v.to_dict() for k, v in sorted(self.edge_overrides.items())}
+            elif f.name == "extra_map_overrides":
+                raw[f.name] = {
+                    str(mk): {
+                        "rooms": {str(rk): rv.to_dict() for rk, rv in sorted(mv.get("rooms", {}).items())},
+                        "edges": {ek: ev.to_dict() for ek, ev in sorted(mv.get("edges", {}).items())},
+                    }
+                    for mk, mv in sorted(self.extra_map_overrides.items())
+                }
+            elif f.name == "custom_themes":
+                raw[f.name] = copy.deepcopy(self.custom_themes)
+            elif f.name == "enabled_prefabs":
+                raw[f.name] = list(self.enabled_prefabs)
+            elif f.name == "custom_prefabs":
+                raw[f.name] = copy.deepcopy(self.custom_prefabs)
+            elif f.name == "campaign":
+                raw[f.name] = self.campaign.to_dict() if hasattr(self.campaign, "to_dict") else copy.deepcopy(self.campaign)
+            else:
+                raw[f.name] = val
+        return raw
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "MapConfig":
+        valid_names = {f.name for f in fields(cls)}
+        filtered = {k: v for k, v in data.items() if k in valid_names}
+        return cls(**filtered).validate()
+
+    def save_json(self, path: str | Path) -> None:
+        Path(path).write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+
+    @classmethod
+    def load_json(cls, path: str | Path) -> "MapConfig":
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("Preset file must contain a JSON object.")
+        return cls.from_dict(raw)
+
+
+PRESETS: dict[str, MapConfig] = {
+    "Classic E1": MapConfig(
+        game="doom1",
+        map_count=1,
+        episode=1,
+        size="medium",
+        theme="techbase",
+        layout="tech_complex",
+        loop_factor=0.35,
+        corridor_width=128,
+        room_detail="balanced",
+        verticality="medium",
+        door_frequency="medium",
+        lighting="balanced",
+        include_outdoor=True,
+        include_hazards=True,
+        include_windows=True,
+        include_pillars=True,
+        include_octagons=True,
+        decoration_density="medium",
+        key_count=2,
+        secret_count=3,
+        monster_density="medium",
+        monster_tier="balanced",
+        ammo_balance="standard",
+        health_balance="standard",
+        include_barrels=True,
+        allow_cyber_spider=False,
+        wad_title="Classic E1 Base",
+    ),
+    "Hell on Earth": MapConfig(
+        game="doom2",
+        map_count=1,
+        size="large",
+        theme="hell",
+        layout="dungeon",
+        loop_factor=0.25,
+        corridor_width=128,
+        room_detail="rich",
+        verticality="high",
+        door_frequency="medium",
+        lighting="moody",
+        include_outdoor=True,
+        include_hazards=True,
+        include_windows=True,
+        include_pillars=True,
+        include_octagons=True,
+        decoration_density="high",
+        key_count=3,
+        secret_count=3,
+        monster_density="high",
+        monster_tier="heavy",
+        ammo_balance="standard",
+        health_balance="standard",
+        include_barrels=True,
+        allow_cyber_spider=True,
+        wad_title="Hell on Earth Citadel",
+    ),
+    "Fast Skirmish": MapConfig(
+        game="doom2",
+        map_count=1,
+        size="tiny",
+        theme="industrial",
+        layout="arena_hub",
+        loop_factor=0.50,
+        corridor_width=128,
+        room_detail="balanced",
+        verticality="low",
+        door_frequency="low",
+        lighting="bright",
+        include_outdoor=True,
+        include_hazards=False,
+        include_windows=False,
+        include_pillars=True,
+        include_octagons=True,
+        include_switch_bars=False,
+        decoration_density="low",
+        key_count=1,
+        secret_count=1,
+        monster_density="medium",
+        monster_tier="balanced",
+        ammo_balance="generous",
+        health_balance="generous",
+        include_barrels=True,
+        allow_cyber_spider=False,
+        wad_title="Fast Skirmish",
+    ),
+    "Sprawling Citadel": MapConfig(
+        game="doom2",
+        map_count=1,
+        size="huge",
+        theme="fortress",
+        layout="labyrinth",
+        loop_factor=0.30,
+        corridor_width=128,
+        room_detail="rich",
+        verticality="high",
+        door_frequency="high",
+        lighting="moody",
+        include_outdoor=True,
+        include_hazards=True,
+        include_windows=True,
+        include_pillars=True,
+        include_octagons=True,
+        decoration_density="high",
+        key_count=3,
+        secret_count=5,
+        monster_density="medium",
+        monster_tier="balanced",
+        ammo_balance="standard",
+        health_balance="standard",
+        include_barrels=True,
+        allow_cyber_spider=False,
+        wad_title="Sprawling Citadel",
+    ),
+    "Slaughter Arena": MapConfig(
+        game="doom2",
+        map_count=1,
+        size="large",
+        theme="hell",
+        layout="open_courtyard",
+        loop_factor=0.60,
+        corridor_width=192,
+        room_detail="balanced",
+        verticality="medium",
+        door_frequency="low",
+        lighting="bright",
+        include_outdoor=True,
+        include_hazards=True,
+        include_windows=True,
+        include_pillars=True,
+        include_octagons=True,
+        decoration_density="low",
+        key_count=2,
+        secret_count=2,
+        monster_density="slaughter",
+        monster_tier="boss",
+        ammo_balance="generous",
+        health_balance="generous",
+        include_barrels=True,
+        allow_cyber_spider=True,
+        wad_title="Slaughter Arena",
+    ),
+    "Architecture Tour": MapConfig(
+        game="doom2",
+        map_count=1,
+        size="large",
+        theme="mixed",
+        layout="tech_complex",
+        loop_factor=0.45,
+        corridor_width=128,
+        room_detail="rich",
+        verticality="high",
+        door_frequency="medium",
+        lighting="balanced",
+        include_outdoor=True,
+        include_hazards=True,
+        include_windows=True,
+        include_pillars=True,
+        include_octagons=True,
+        include_traps=False,
+        decoration_density="high",
+        key_count=3,
+        secret_count=4,
+        monster_density="none",
+        monster_tier="balanced",
+        ammo_balance="standard",
+        health_balance="standard",
+        include_barrels=False,
+        allow_cyber_spider=False,
+        wad_title="Architecture Tour",
+    ),
+}

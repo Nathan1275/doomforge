@@ -1,0 +1,207 @@
+"""GUI smoke test exercising presets, tabs, toggles, PNG/WAD export, and optional window screenshot."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import time
+import tkinter as tk
+import unittest
+from pathlib import Path
+
+from doomforge.gui import DoomForgeApp
+
+
+class TestGuiSmoke(unittest.TestCase):
+    def _pump_until_ready(self, root: tk.Tk, app: DoomForgeApp, timeout: float = 15.0) -> None:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            root.update()
+            if not app._generating and app.current_wad is not None:
+                return
+            time.sleep(0.03)
+        self.fail("Timed out waiting for background map generation.")
+
+    def test_gui_lifecycle_and_export(self) -> None:
+        if not os.environ.get("DISPLAY"):
+            self.skipTest("DISPLAY not set (run under xvfb-run).")
+        root = tk.Tk()
+        try:
+            app = DoomForgeApp(root, auto_generate=True)
+            self._pump_until_ready(root, app)
+            self.assertIsNotNone(app.current_report)
+            self.assertTrue(app.current_report.ok, app.current_report.errors)
+
+            # Switch preset and regenerate
+            app.preset_var.set("Hell on Earth")
+            app._on_preset_selected()
+            self._pump_until_ready(root, app)
+            self.assertEqual(app.current_wad.config.theme, "hell")
+            self.assertTrue(app.current_report.ok)
+
+            # Exercise all 4 tabs and layer toggles
+            for i in range(4):
+                app.notebook.select(i)
+                root.update()
+            app.notebook.select(0)
+            app._layer_vars["bsp"].set(True)
+            app._layer_vars["grid"].set(True)
+            app._redraw_map()
+            root.update()
+
+            # Phase 3: select an editable room, tweak archetype & theme, pin it, re-roll unpinned
+            from doomforge.config import PROTECTED_ROOM_ROLES, compatible_roles_for_room
+            from doomforge.theme_editor import ThemeEditorDialog
+
+            md = app.current_wad.maps[0].map_data
+            editable = [rm for rm in md.rooms if rm.role not in PROTECTED_ROOM_ROLES]
+            self.assertTrue(editable)
+            target = editable[0]
+            app.select_room(target.room_id)
+            root.update()
+
+            compat = compatible_roles_for_room(target.width_cells, target.height_cells)
+            new_role = compat[-1]
+            app._insp_role_var.set(new_role)
+            app._apply_inspector_override(field="role")
+            self._pump_until_ready(root, app)
+            app._insp_pin_var.set(True)
+            app._on_inspector_pin_toggle()
+            app._on_reroll_unpinned()
+            self._pump_until_ready(root, app)
+
+            # Confirm pinned room persisted across re-roll
+            pinned_after = app._room_by_id(target.room_id)
+            self.assertIsNotNone(pinned_after)
+            self.assertTrue(pinned_after.pinned)
+            self.assertEqual(pinned_after.role, new_role)
+
+            # Enable Flow + Mechanics overlays and redraw
+            app._layer_vars["flow"].set(True)
+            app._layer_vars["mechanics"].set(True)
+            app._redraw_map()
+            root.update()
+
+            # Instantiate and cleanly close ThemeEditorDialog using a temporary themes file
+            with tempfile.TemporaryDirectory() as tmp:
+                dlg = ThemeEditorDialog(
+                    root,
+                    initial_theme="techbase",
+                    themes_path=Path(tmp) / "custom_themes.json",
+                    ui_font=app.ui_font,
+                    mono_font=app.mono_font,
+                )
+                root.update()
+                dlg.destroy()
+
+            # Phase 4: select corridor, override door mode & elevation mech, test Iso 3D view & dialogs
+            from doomforge.campaign_editor import CampaignEditorDialog
+            from doomforge.prefab_library import PrefabLibraryDialog
+
+            md = app.current_wad.maps[0].map_data
+            self.assertTrue(md.corridor_meta)
+            cm = md.corridor_meta[0]
+            app.select_corridor(cm["edge_key"])
+            root.update()
+            app._corr_door_var.set("door")
+            app._apply_corridor_override("door_mode")
+            self._pump_until_ready(root, app)
+            app._corr_lift_var.set("force_lift")
+            app._apply_corridor_override("lift_mode")
+            self._pump_until_ready(root, app)
+            self.assertTrue(app.current_report.ok, app.current_report.errors)
+
+            # Optional 2D screenshot showing Corridor Inspector
+            shot_2d = os.environ.get("DOOMFORGE_GUI_SHOT_2D")
+            if shot_2d:
+                app._layer_vars["bsp"].set(False)
+                app._layer_vars["grid"].set(True)
+                app._layer_vars["mechanics"].set(True)
+                app._layer_vars["flow"].set(True)
+                app.notebook.select(1)
+                app.select_corridor(cm["edge_key"])
+                app.fit_view()
+                root.update_idletasks()
+                root.update()
+                time.sleep(0.3)
+                os.system(f"scrot -u '{shot_2d}' 2>/dev/null || scrot '{shot_2d}'")
+
+            # Switch to Iso 3D, rotate +45 deg, export Iso PNG
+            app.set_view_mode("iso")
+            start_angle = app._iso_angle
+            app._rotate_iso(45.0)
+            self.assertAlmostEqual(app._iso_angle, (start_angle + 45.0) % 360.0)
+            root.update()
+
+            with tempfile.TemporaryDirectory() as tmp:
+                iso_png = Path(tmp) / "iso_preview.png"
+                app.render_map_png(iso_png, width=800, height=600)
+                self.assertTrue(iso_png.is_file())
+                self.assertGreater(iso_png.stat().st_size, 1000)
+
+                camp_dlg = CampaignEditorDialog(
+                    root,
+                    app.config,
+                    ui_font=app.ui_font,
+                    mono_font=app.mono_font,
+                )
+                root.update()
+                camp_dlg.destroy()
+
+                pf_dlg = PrefabLibraryDialog(
+                    root,
+                    enabled_prefabs=app.config.enabled_prefabs,
+                    selected_room=target,
+                    prefabs_path=Path(tmp) / "custom_prefabs.json",
+                    ui_font=app.ui_font,
+                    mono_font=app.mono_font,
+                )
+                root.update()
+                pf_dlg.destroy()
+
+            # Optional Iso 3D screenshot capture
+            shot_iso = os.environ.get("DOOMFORGE_GUI_SHOT_ISO")
+            if shot_iso:
+                app._layer_vars["flow"].set(True)
+                app._layer_vars["mechanics"].set(True)
+                app.select_room(target.room_id)
+                app._iso_angle = 35.0
+                app.fit_view()
+                root.update_idletasks()
+                root.update()
+                time.sleep(0.3)
+                os.system(f"scrot -u '{shot_iso}' 2>/dev/null || scrot '{shot_iso}'")
+
+            # Back to 2D for standard PNG/WAD export assertions
+            app.set_view_mode("2d")
+            with tempfile.TemporaryDirectory() as tmp:
+                png_out = Path(tmp) / "preview.png"
+                app.render_map_png(png_out, width=800, height=600)
+                self.assertTrue(png_out.is_file())
+                self.assertGreater(png_out.stat().st_size, 1000)
+
+                wad_out = Path(tmp) / "gui_out.wad"
+                app.current_wad.save(wad_out)
+                self.assertTrue(wad_out.is_file())
+                self.assertGreater(wad_out.stat().st_size, 1000)
+
+            # Optional legacy screenshot capture
+            shot_path = os.environ.get("DOOMFORGE_GUI_SCREENSHOT")
+            if shot_path:
+                app._layer_vars["bsp"].set(False)
+                app._layer_vars["grid"].set(True)
+                app._layer_vars["mechanics"].set(True)
+                app._layer_vars["flow"].set(True)
+                app.notebook.select(1)  # Architecture tab
+                app.select_room(target.room_id)
+                app.fit_view()
+                root.update_idletasks()
+                root.update()
+                time.sleep(0.3)
+                os.system(f"scrot -u '{shot_path}' 2>/dev/null || scrot '{shot_path}'")
+        finally:
+            root.destroy()
+
+
+if __name__ == "__main__":
+    unittest.main()

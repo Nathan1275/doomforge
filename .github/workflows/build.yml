@@ -1,0 +1,52 @@
+name: Build DoomForge Executables
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install test dependencies
+        run: python -m pip install pillow
+      - name: Run unit and WAD validation tests
+        run: python3 -m unittest discover -s tests -v
+
+  build:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: DoomForge-linux-x64
+            file: dist/DoomForge
+          - os: windows-latest
+            artifact: DoomForge-windows-x64
+            file: dist/DoomForge.exe
+          - os: macos-latest
+            artifact: DoomForge-macos
+            file: dist/DoomForge
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install build dependencies
+        run: python -m pip install pyinstaller pillow
+      - name: Build standalone executable
+        run: python -m PyInstaller --clean --noconfirm doomforge.spec
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.file }}

@@ -1,0 +1,274 @@
+"""Core Doom map dataclasses, binary flag constants, and generation statistics."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+# Linedef flags
+ML_IMPASSABLE = 0x0001
+ML_BLOCKMONSTERS = 0x0002
+ML_TWO_SIDED = 0x0004
+ML_UPPER_UNPEGGED = 0x0008
+ML_LOWER_UNPEGGED = 0x0010
+ML_SECRET = 0x0020
+ML_SOUNDBLOCK = 0x0040
+ML_DONTDRAW = 0x0080
+ML_MAPPED = 0x0100
+
+# Thing flags
+MTF_EASY = 0x0001
+MTF_MEDIUM = 0x0002
+MTF_HARD = 0x0004
+MTF_AMBUSH = 0x0008
+MTF_MULTIPLAYER = 0x0010
+
+# Common linedef action specials (Doom I & II universal)
+SPECIAL_NONE = 0
+SPECIAL_DR_DOOR = 1                 # DR Door Open Wait Close (also monsters)
+SPECIAL_W1_DOOR_OPEN_STAY = 2       # W1 Door Open Stay (ambush trap closets)
+SPECIAL_S1_EXIT = 11                # S1 Exit Level
+SPECIAL_S1_FLOOR_LOWER_LOWEST = 23  # S1 Floor Lower to Lowest Floor (switch bars)
+SPECIAL_DR_BLUE_DOOR = 26           # DR Door (Blue) Open Wait Close
+SPECIAL_DR_YELLOW_DOOR = 27         # DR Door (Yellow) Open Wait Close
+SPECIAL_DR_RED_DOOR = 28            # DR Door (Red) Open Wait Close
+SPECIAL_W1_EXIT = 52                # W1 Exit Level
+SPECIAL_SR_LIFT = 62                # SR Lift Lower Wait Raise
+SPECIAL_WR_LIFT = 88                # WR Lift Lower Wait Raise
+SPECIAL_WR_TELEPORT = 97            # WR Teleport
+
+KEY_DOOR_SPECIALS: dict[str, int] = {
+    "blue": SPECIAL_DR_BLUE_DOOR,
+    "yellow": SPECIAL_DR_YELLOW_DOOR,
+    "red": SPECIAL_DR_RED_DOOR,
+}
+
+# Sector specials
+SECTOR_NORMAL = 0
+SECTOR_LIGHT_BLINK_RAND = 1
+SECTOR_LIGHT_BLINK_HALF = 2
+SECTOR_LIGHT_BLINK_FULL = 3
+SECTOR_DAMAGE_LOW = 7          # 5% damage (nukage)
+SECTOR_LIGHT_OSCILLATE = 8
+SECTOR_SECRET = 9
+SECTOR_DAMAGE_HIGH = 16        # 20% damage (lava/blood)
+SECTOR_DAMAGE_MED = 5          # 10% damage
+SECTOR_LIGHT_FLICKER = 17
+
+# Grid constants (world units)
+MICRO_CELL = 32
+MACRO_CELL = 64
+
+# Vanilla Doom safe limits
+MAX_COORD = 12000
+MAX_VERTICES = 32767
+MAX_LINEDEFS = 32767
+MAX_SIDEDEFS = 32767
+MAX_SECTORS = 32767
+
+
+@dataclass
+class Vertex:
+    x: int
+    y: int
+
+
+@dataclass
+class Sector:
+    floor_h: int
+    ceil_h: int
+    floor_tex: str
+    ceil_tex: str
+    light: int = 160
+    special: int = 0
+    tag: int = 0
+    # Metadata (not serialized directly into WAD)
+    role: str = "room"  # room, corridor, door, stair, pedestal, hazard, skylight, secret, exit
+    room_id: int = -1
+    theme_name: str = "techbase"
+
+
+@dataclass
+class Sidedef:
+    x_offset: int
+    y_offset: int
+    upper_tex: str
+    lower_tex: str
+    middle_tex: str
+    sector_id: int
+
+
+@dataclass
+class Linedef:
+    v1: int
+    v2: int
+    flags: int
+    special: int
+    tag: int
+    front_side: int
+    back_side: int = -1
+    # Metadata for compiler / preview
+    kind: str = "wall"  # wall, portal, door, secret_door, exit_switch, window
+    key_color: str | None = None
+
+
+@dataclass
+class Thing:
+    x: int
+    y: int
+    angle: int
+    type_id: int
+    flags: int = MTF_EASY | MTF_MEDIUM | MTF_HARD
+
+
+@dataclass
+class RoomMeta:
+    room_id: int
+    name: str
+    role: str  # start, exit, hub, arena, courtyard, octagon, pillar_hall, hazard_chamber, key_shrine, standard, secret
+    zone: int
+    gx0: int  # micro-cell bounds (inclusive start, exclusive end)
+    gy0: int
+    gx1: int
+    gy1: int
+    floor_h: int = 0
+    ceil_h: int = 128
+    light: int = 160
+    is_outdoor: bool = False
+    is_octagon: bool = False
+    has_pillars: bool = False
+    has_hazard: bool = False
+    key_color: str | None = None
+    theme_name: str = "techbase"
+    secret_parent: int | None = None
+    pinned: bool = False
+    prefab_name: str | None = None
+
+    @property
+    def width_cells(self) -> int:
+        return self.gx1 - self.gx0
+
+    @property
+    def height_cells(self) -> int:
+        return self.gy1 - self.gy0
+
+    @property
+    def x0(self) -> int:
+        return self.gx0 * MICRO_CELL
+
+    @property
+    def y0(self) -> int:
+        return self.gy0 * MICRO_CELL
+
+    @property
+    def x1(self) -> int:
+        return self.gx1 * MICRO_CELL
+
+    @property
+    def y1(self) -> int:
+        return self.gy1 * MICRO_CELL
+
+    @property
+    def cx(self) -> int:
+        return (self.x0 + self.x1) // 2
+
+    @property
+    def cy(self) -> int:
+        return (self.y0 + self.y1) // 2
+
+    @property
+    def area_units(self) -> int:
+        return (self.x1 - self.x0) * (self.y1 - self.y0)
+
+
+@dataclass
+class GenerationStats:
+    slot: str
+    seed: int
+    game: str
+    theme: str
+    layout: str
+    rooms: int = 0
+    secrets: int = 0
+    keys: list[str] = field(default_factory=list)
+    sectors: int = 0
+    linedefs: int = 0
+    sidedefs: int = 0
+    vertices: int = 0
+    subsectors: int = 0
+    nodes: int = 0
+    monsters_easy: int = 0
+    monsters_medium: int = 0
+    monsters_hard: int = 0
+    total_things: int = 0
+    doors: int = 0
+    stairs: int = 0
+    lifts: int = 0
+    teleporters: int = 0
+    traps: int = 0
+    switch_bars: int = 0
+    setpieces: int = 0
+    estimated_minutes: float = 0.0
+    warnings: list[str] = field(default_factory=list)
+
+    def summary_text(self) -> str:
+        key_str = ", ".join(k.title() for k in self.keys) if self.keys else "None"
+        mech_parts: list[str] = []
+        if self.lifts:
+            mech_parts.append(f"Lifts:{self.lifts}")
+        if self.teleporters:
+            mech_parts.append(f"TP:{self.teleporters}")
+        if self.traps:
+            mech_parts.append(f"Traps:{self.traps}")
+        if self.switch_bars:
+            mech_parts.append(f"Bars:{self.switch_bars}")
+        if self.setpieces:
+            mech_parts.append(f"Set:{self.setpieces}")
+        mech_str = f" | {' '.join(mech_parts)}" if mech_parts else ""
+        return (
+            f"{self.slot} | Seed {self.seed} | {self.rooms} rooms | "
+            f"{self.sectors} sectors | {self.linedefs} linedefs | "
+            f"{self.nodes} BSP nodes | E/M/H: "
+            f"{self.monsters_easy}/{self.monsters_medium}/{self.monsters_hard} | "
+            f"Sec:{self.secrets} | Keys:{key_str}{mech_str} | ~{self.estimated_minutes:.1f}m"
+        )
+
+
+@dataclass
+class MapData:
+    slot: str
+    seed: int
+    game: str
+    theme: str
+    layout: str
+    vertices: list[Vertex] = field(default_factory=list)
+    sectors: list[Sector] = field(default_factory=list)
+    sidedefs: list[Sidedef] = field(default_factory=list)
+    linedefs: list[Linedef] = field(default_factory=list)
+    things: list[Thing] = field(default_factory=list)
+    rooms: list[RoomMeta] = field(default_factory=list)
+    door_markers: list[dict[str, Any]] = field(default_factory=list)
+    lift_markers: list[dict[str, Any]] = field(default_factory=list)
+    teleporter_links: list[dict[str, Any]] = field(default_factory=list)
+    switch_bar_links: list[dict[str, Any]] = field(default_factory=list)
+    trap_markers: list[dict[str, Any]] = field(default_factory=list)
+    progression_flow: dict[str, Any] = field(default_factory=dict)
+    corridor_meta: list[dict[str, Any]] = field(default_factory=list)
+    iso_polys: list[dict[str, Any]] = field(default_factory=list)
+    map_title: str = ""
+    bsp_splits: list[tuple[int, int, int, int]] = field(default_factory=list)
+    stats: GenerationStats | None = None
+    # Internal layout metadata for preview / testing
+    edges: list[tuple[int, int, str | None]] = field(default_factory=list)  # (room_a, room_b, key_color)
+    exit_pos: tuple[int, int] | None = None
+    start_pos: tuple[int, int] | None = None
+    bounds: tuple[int, int, int, int] = (0, 0, 0, 0)  # (min_x, min_y, max_x, max_y)
+
+    def recompute_bounds(self) -> tuple[int, int, int, int]:
+        if not self.vertices:
+            self.bounds = (0, 0, 0, 0)
+            return self.bounds
+        xs = [v.x for v in self.vertices]
+        ys = [v.y for v in self.vertices]
+        self.bounds = (min(xs), min(ys), max(xs), max(ys))
+        return self.bounds

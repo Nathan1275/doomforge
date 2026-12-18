@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "doomforge"
+version = "0.1.0"
+description = "Procedural Doom I & Doom II WAD map generator with GUI, built-in BSP compiler, and validator."
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "DoomForge Contributors" }]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pyinstaller>=6.0", "pytest>=7.0"]
+png = ["pillow>=10.0"]
+
+[project.scripts]
+doomforge = "doomforge.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["doomforge*"]

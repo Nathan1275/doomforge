@@ -1,0 +1,164 @@
+"""Command-line interface for batch/scripted DoomForge map generation."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from .config import (
+    AMMO_BALANCES,
+    CORRIDOR_WIDTHS,
+    DECORATION_DENSITIES,
+    DOOR_FREQUENCIES,
+    GAMES,
+    HEALTH_BALANCES,
+    LAYOUT_STYLES,
+    LIGHTING_MOODS,
+    MAP_SIZES,
+    MONSTER_DENSITIES,
+    MONSTER_TIERS,
+    MapConfig,
+    PRESETS,
+    ROOM_DETAILS,
+    THEMES,
+    VERTICALITIES,
+    parse_seed,
+)
+from .generator import generate_wad
+from .validator import validate_wad
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="doomforge",
+        description="DoomForge — Procedural Doom I & Doom II WAD map generator.",
+    )
+    p.add_argument("--cli", action="store_true", help="Run in headless CLI mode.")
+    p.add_argument("--preset", choices=sorted(PRESETS.keys()), help="Start from a built-in preset.")
+    p.add_argument("--load-preset", metavar="JSON", help="Load configuration from a JSON preset file.")
+    p.add_argument("--game", choices=GAMES, help="Target game (doom2 or doom1).")
+    p.add_argument("--maps", type=int, dest="map_count", help="Number of maps (1-32 Doom II, 1-9 Doom I).")
+    p.add_argument("--episode", type=int, choices=(1, 2, 3, 4), help="Episode number for Doom I.")
+    p.add_argument("--seed", help="Integer or string seed for deterministic generation.")
+    p.add_argument("--title", dest="wad_title", help="Display title for the generated WAD.")
+    p.add_argument("--size", choices=MAP_SIZES, help="Map size / room count preset.")
+    p.add_argument("--theme", choices=THEMES, help="Visual texture theme.")
+    p.add_argument("--layout", choices=LAYOUT_STYLES, help="Room layout algorithm.")
+    p.add_argument("--loop-factor", type=float, help="Extra same-zone loop ratio (0.0-1.0).")
+    p.add_argument("--corridor-width", type=int, choices=CORRIDOR_WIDTHS, help="Corridor width in units.")
+    p.add_argument("--detail", dest="room_detail", choices=ROOM_DETAILS, help="Architectural detail level.")
+    p.add_argument("--verticality", choices=VERTICALITIES, help="Height variation across rooms.")
+    p.add_argument("--doors", dest="door_frequency", choices=DOOR_FREQUENCIES, help="Door frequency.")
+    p.add_argument("--lighting", choices=LIGHTING_MOODS, help="Base lighting mood.")
+    p.add_argument("--decor", dest="decoration_density", choices=DECORATION_DENSITIES, help="Decoration density.")
+    p.add_argument("--keys", dest="key_count", type=int, choices=(0, 1, 2, 3), help="Key-locked progression count.")
+    p.add_argument("--secrets", dest="secret_count", type=int, choices=(0, 1, 2, 3, 4, 5), help="Secret room count.")
+    p.add_argument("--density", dest="monster_density", choices=MONSTER_DENSITIES, help="Monster density.")
+    p.add_argument("--tier", dest="monster_tier", choices=MONSTER_TIERS, help="Monster roster tier.")
+    p.add_argument("--ammo", dest="ammo_balance", choices=AMMO_BALANCES, help="Ammo abundance.")
+    p.add_argument("--health", dest="health_balance", choices=HEALTH_BALANCES, help="Health/armor abundance.")
+    p.add_argument("--no-outdoor", action="store_true", help="Disable outdoor sky courtyards.")
+    p.add_argument("--no-hazards", action="store_true", help="Disable damaging hazard pits.")
+    p.add_argument("--no-windows", action="store_true", help="Disable lookout windows.")
+    p.add_argument("--no-pillars", action="store_true", help="Disable interior pillars.")
+    p.add_argument("--no-octagons", action="store_true", help="Disable octagonal chamfered rooms.")
+    p.add_argument("--no-lifts", action="store_true", help="Disable corridor lifts/elevators.")
+    p.add_argument("--no-teleporters", action="store_true", help="Disable teleporter pairs.")
+    p.add_argument("--no-traps", action="store_true", help="Disable key-pickup ambush trap closets.")
+    p.add_argument("--no-switch-bars", action="store_true", help="Disable switch-operated security bars.")
+    p.add_argument("--no-setpieces", action="store_true", help="Disable handcrafted setpiece room archetypes.")
+    p.add_argument("--no-barrels", action="store_true", help="Disable explosive barrels.")
+    p.add_argument("--allow-boss", action="store_true", help="Allow Cyberdemons & Spider Masterminds.")
+    p.add_argument("--campaign", action="store_true", help="Enable campaign progression with UMAPINFO & MAPINFO lumps.")
+    from .campaign import CAMPAIGN_ARCS
+    p.add_argument("--campaign-arc", choices=CAMPAIGN_ARCS, help="Campaign progression curve.")
+    p.add_argument("--campaign-name", help="Campaign title for UMAPINFO / MAPINFO metadata.")
+    p.add_argument("--prefab", action="append", metavar="SLUG", help="Stamp a reusable room prefab into each map (repeatable).")
+    p.add_argument("-o", "--output", default="doomforge_out.wad", help="Output PWAD file path.")
+    p.add_argument("--validate", action="store_true", help="Run full binary WAD validation after generation.")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.load_preset:
+        cfg = MapConfig.load_json(args.load_preset)
+    elif args.preset:
+        cfg = PRESETS[args.preset].copy()
+    else:
+        cfg = MapConfig()
+
+    overrides = (
+        "game", "map_count", "episode", "wad_title", "size", "theme", "layout",
+        "loop_factor", "corridor_width", "room_detail", "verticality", "door_frequency",
+        "lighting", "decoration_density", "key_count", "secret_count", "monster_density",
+        "monster_tier", "ammo_balance", "health_balance",
+    )
+    for field_name in overrides:
+        val = getattr(args, field_name)
+        if val is not None:
+            setattr(cfg, field_name, val)
+
+    if args.seed is not None:
+        cfg.seed = parse_seed(args.seed)
+    if args.no_outdoor:
+        cfg.include_outdoor = False
+    if args.no_hazards:
+        cfg.include_hazards = False
+    if args.no_windows:
+        cfg.include_windows = False
+    if args.no_pillars:
+        cfg.include_pillars = False
+    if args.no_octagons:
+        cfg.include_octagons = False
+    if args.no_lifts:
+        cfg.include_lifts = False
+    if args.no_teleporters:
+        cfg.include_teleporters = False
+    if args.no_traps:
+        cfg.include_traps = False
+    if args.no_switch_bars:
+        cfg.include_switch_bars = False
+    if args.no_setpieces:
+        cfg.include_setpieces = False
+    if args.no_barrels:
+        cfg.include_barrels = False
+    if args.allow_boss:
+        cfg.allow_cyber_spider = True
+    if args.prefab:
+        cfg.enabled_prefabs = list(dict.fromkeys([*cfg.enabled_prefabs, *[p.strip().lower() for p in args.prefab if p.strip()]]))
+    if args.campaign:
+        from .campaign import build_campaign_slots
+        cfg.campaign.enabled = True
+        if args.campaign_name:
+            cfg.campaign.campaign_name = args.campaign_name
+        if args.campaign_arc:
+            cfg.campaign.arc = args.campaign_arc
+        cfg.campaign.slots = build_campaign_slots(cfg, arc=cfg.campaign.arc)
+
+    cfg.validate()
+    out_path = Path(args.output)
+    gen = generate_wad(cfg, output_path=out_path)
+
+    print(f"Generated {out_path} ({len(gen.wad_bytes):,} bytes) — {cfg.game.upper()}")
+    for gm in gen.maps:
+        if gm.map_data.stats:
+            print("  " + gm.map_data.stats.summary_text())
+
+    if args.validate:
+        report = validate_wad(gen.wad_bytes, game=cfg.game)
+        print(f"Validation: {report.summary()}")
+        for w in report.warnings:
+            print(f"  WARN: {w}", file=sys.stderr)
+        for e in report.errors:
+            print(f"  ERROR: {e}", file=sys.stderr)
+        if not report.ok:
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
