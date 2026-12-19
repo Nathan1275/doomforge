@@ -14,7 +14,7 @@ TIP_TEXT = "#edf1f7"
 # key -> (title, description)
 TOOLTIPS: dict[str, tuple[str, str]] = {
     # Header controls
-    "preset": ("Preset", "Load a curated configuration preset (Classic E1, Hell on Earth, Fast Skirmish, etc.)."),
+    "preset": ("Preset", "Load a curated configuration preset (Classic E1, Hell on Earth, Grand Courtyard, Citadel Ring, etc.)."),
     "seed": ("Map Seed", "Exact integer or text seed. Same seed + settings always builds the exact same byte-identical WAD."),
     "rand_seed": ("Randomize Seed", "Pick a fresh random seed and immediately generate a new map."),
     "reroll": ("Re-roll Unpinned", "Generate a fresh layout variation while keeping all pinned rooms and your edits locked."),
@@ -39,7 +39,7 @@ TOOLTIPS: dict[str, tuple[str, str]] = {
     "size": ("Map Size", "Target room count per map: Tiny (7) up to Huge (36). Larger maps support more setpieces and longer fights."),
     "theme": ("Theme", "Visual texture and flat palette for walls, floors, ceilings, and liquids. 'Mixed' transitions across zones."),
     "theme_edit_btn": ("Edit Themes", "Open the Custom Theme Editor to clone or craft themes using verified universal Doom I & II textures."),
-    "layout": ("Layout Style", "Macro structure: Tech Complex, Dungeon, Arena Hub, Labyrinth (more halls), or Open Courtyard (more yards)."),
+    "layout": ("Layout Style", "Macro structure: Tech Complex, Dungeon, Arena Hub, Labyrinth, Open Courtyard, Grand Courtyard, Concentric Citadel, Cross-Bridge Fortress, or Dense Compound."),
     "corridor_width": ("Passage Width", "Preferred width for archways, foyers, and corridors (64u tight, 128u comfortable, 192u grand)."),
     "loop_factor": ("Loop Factor", "How many extra interconnected doorways/loops are added inside each key zone to allow flanking and flow."),
     "seed_browser_btn": ("Batch Seed Browser", "Roll 6-12 candidate seeds in the background and rank them by validation, balance grade, and mechanics."),
@@ -51,7 +51,7 @@ TOOLTIPS: dict[str, tuple[str, str]] = {
     "door_frequency": ("Door Frequency", "How often doorways between unlocked rooms get doors instead of open archways. Key/secret doors are always placed."),
     "lighting": ("Lighting Mood", "Overall indoor and outdoor brightness baseline (Bright, Balanced, Moody, or Dark)."),
     "decoration_density": ("Decorations", "Density of theme-appropriate props like lamps, tech columns, firesticks, candelabras, and trees."),
-    "include_shaped_rooms": ("Shaped Rooms", "Carve portal-safe diagonal bevels, L/T/Z shapes, and cruciform halls so rooms feel handcrafted, not boxy."),
+    "include_shaped_rooms": ("Shaped Rooms", "Carve portal-safe diagonal bevels, L/T/Z shapes, cruciform halls, and 45-degree diagonal passages so maps feel handcrafted."),
     "include_octagons": ("Octagonal Chambers", "Allow deep 45-degree chamfered octagonal corners on eligible halls, shrines, and arenas."),
     "include_pillars": ("Interior Pillars", "Stamp symmetrical 2x2 cover pillars inside larger rooms for combat cover and visual rhythm."),
     "include_outdoor": ("Outdoor Sky Courtyards", "Allow open-air F_SKY1 courtyards and skylights for natural lighting and scenic height contrast."),
@@ -61,13 +61,13 @@ TOOLTIPS: dict[str, tuple[str, str]] = {
     "prefabs_btn": ("Prefab Library", "Browse built-in rooms, stamp custom prefabs, or capture a selected room for reuse across seeds."),
     # Mechanics tab
     "include_lifts": ("Corridor Lifts", "Place SR/WR lowering floor elevators inside longer wing-connector shafts when elevations differ."),
-    "include_teleporters": ("Teleporter Pairs", "Place WR teleport pads strictly inside the same key-lock sub-zone so progression cannot be skipped."),
+    "include_teleporters": ("Teleporter Pairs", "Place WR teleport pads inside the same key-lock sub-zone and enable optional bidirectional teleport-linked satellite wings."),
     "include_switch_bars": ("Security Bars", "Block selected passages with floor-to-ceiling metal bars lowered by a remote S1 switch alcove."),
     "include_bridges": ("Hazard Bridges (S1 20)", "Convert hazard pits into escapable moats with a submerged bridge raised by a nearby switch."),
     "include_hazards": ("Hazard Pits", "Add damaging nukage, lava, or blood pits with safe walkways or escape steps (always paired with a Radsuit)."),
     "include_traps": ("Ambush Trap Closets", "Attach hidden W1-triggered monster closets behind key pedestals and selected room entrances."),
     "include_crushers": ("Crushing Ceilings (WR 73)", "Install slow cyclic crushing ceiling traps with bilateral walk-over triggers inside wing corridors."),
-    "include_setpieces": ("Setpiece Rooms", "Include authored landmarks: Tiered Arenas, Spiral Towers, Overlook Halls, Hazard Bridges, and Control Rooms."),
+    "include_setpieces": ("Setpiece Rooms", "Include authored landmarks: Grand Plaza, Concentric Ring, Cross-Bridge Hall, Watchtower Court, Flared Bastion, Causeway Nave, Tiered Arena, Spiral Tower, Overlook Hall, and more."),
     "include_boss_arena": ("Boss Arena Finale", "Upgrade the climax/finale into a soaring boss arena with sunken battle ring, 4 cover monoliths, and central dais."),
     "mech_enable_all": ("Enable All Mechanics", "Turn on every interactive Doom special, trap, bridge, crusher, and setpiece."),
     "mech_classic": ("Classic Vanilla", "Keep lifts, hazards, and setpieces while turning off teleporters, crushers, bars, and bridges for pure E1 feel."),

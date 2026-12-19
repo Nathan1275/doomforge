@@ -46,6 +46,10 @@ LAYOUT_STYLES: tuple[str, ...] = (
     "arena_hub",
     "labyrinth",
     "open_courtyard",
+    "grand_courtyard",
+    "concentric_citadel",
+    "cross_bridge_fortress",
+    "dense_compound",
 )
 LAYOUT_LABELS: dict[str, str] = {
     "dungeon": "Dungeon",
@@ -53,6 +57,10 @@ LAYOUT_LABELS: dict[str, str] = {
     "arena_hub": "Arena Hub",
     "labyrinth": "Labyrinth",
     "open_courtyard": "Open Courtyard",
+    "grand_courtyard": "Grand Courtyard",
+    "concentric_citadel": "Concentric Citadel",
+    "cross_bridge_fortress": "Cross-Bridge Fortress",
+    "dense_compound": "Dense Compound",
 }
 
 CORRIDOR_WIDTHS: tuple[int, ...] = (64, 128, 192)
@@ -133,6 +141,12 @@ EDITABLE_ROOM_ROLES: tuple[str, ...] = (
     "computer_lab",
     "overlook_hall",
     "boss_arena",
+    "grand_plaza",
+    "concentric_ring",
+    "cross_bridge_hall",
+    "watchtower_court",
+    "flared_bastion",
+    "causeway_nave",
 )
 
 
@@ -145,6 +159,16 @@ def compatible_roles_for_room(width_cells: int, height_cells: int) -> list[str]:
         roles.extend(["courtyard", "hazard_chamber", "spiral_tower", "nukage_bridge", "overlook_hall"])
     if width_cells >= 16 and height_cells >= 16:
         roles.extend(["arena", "tiered_arena", "boss_arena"])
+    if (width_cells >= 18 and height_cells >= 16) or (width_cells >= 16 and height_cells >= 18):
+        roles.append("causeway_nave")
+    if width_cells >= 18 and height_cells >= 18:
+        roles.append("flared_bastion")
+    if width_cells >= 20 and height_cells >= 20:
+        roles.append("watchtower_court")
+    if width_cells >= 22 and height_cells >= 22:
+        roles.append("cross_bridge_hall")
+    if width_cells >= 24 and height_cells >= 24:
+        roles.extend(["grand_plaza", "concentric_ring"])
     return roles
 
 
@@ -789,5 +813,89 @@ PRESETS: dict[str, MapConfig] = {
         include_barrels=False,
         allow_cyber_spider=False,
         wad_title="Architecture Tour",
+    ),
+    "Grand Courtyard": MapConfig(
+        game="doom2",
+        map_count=1,
+        size="large",
+        theme="fortress",
+        layout="grand_courtyard",
+        loop_factor=0.35,
+        corridor_width=128,
+        room_detail="rich",
+        verticality="medium",
+        door_frequency="medium",
+        lighting="balanced",
+        include_outdoor=True,
+        include_hazards=True,
+        include_windows=True,
+        include_pillars=True,
+        include_octagons=True,
+        decoration_density="medium",
+        key_count=2,
+        secret_count=3,
+        monster_density="medium",
+        monster_tier="balanced",
+        ammo_balance="standard",
+        health_balance="standard",
+        include_barrels=True,
+        allow_cyber_spider=False,
+        wad_title="Grand Courtyard Keep",
+    ),
+    "Citadel Ring": MapConfig(
+        game="doom2",
+        map_count=1,
+        size="large",
+        theme="hell",
+        layout="concentric_citadel",
+        loop_factor=0.35,
+        corridor_width=128,
+        room_detail="rich",
+        verticality="medium",
+        door_frequency="medium",
+        lighting="moody",
+        include_outdoor=True,
+        include_hazards=True,
+        include_windows=True,
+        include_pillars=True,
+        include_octagons=True,
+        decoration_density="high",
+        key_count=3,
+        secret_count=3,
+        monster_density="high",
+        monster_tier="heavy",
+        ammo_balance="standard",
+        health_balance="standard",
+        include_barrels=True,
+        allow_cyber_spider=False,
+        wad_title="Citadel Ring",
+    ),
+    "Cross-Bridge Keep": MapConfig(
+        game="doom2",
+        map_count=1,
+        size="large",
+        theme="industrial",
+        layout="cross_bridge_fortress",
+        loop_factor=0.35,
+        corridor_width=128,
+        room_detail="rich",
+        verticality="high",
+        door_frequency="medium",
+        lighting="balanced",
+        include_outdoor=True,
+        include_hazards=True,
+        include_windows=True,
+        include_pillars=True,
+        include_octagons=True,
+        decoration_density="medium",
+        key_count=2,
+        secret_count=3,
+        monster_density="medium",
+        monster_tier="balanced",
+        ammo_balance="standard",
+        health_balance="standard",
+        include_barrels=True,
+        allow_cyber_spider=False,
+        wad_title="Cross-Bridge Keep",
     ),
 }

@@ -608,8 +608,15 @@ def _place_monsters(
             base_count = max(2, int(round(base_count * 1.45)))
         elif r.role == "tiered_arena":
             base_count = max(2, int(round(base_count * 1.40)))
-        elif r.role in ("nukage_bridge", "spiral_tower", "overlook_hall"):
+        elif r.role in (
+            "nukage_bridge", "spiral_tower", "overlook_hall",
+            "causeway_nave", "flared_bastion",
+        ):
             base_count = max(2, int(round(base_count * 1.15)))
+        elif r.role in (
+            "grand_plaza", "concentric_ring", "cross_bridge_hall", "watchtower_court",
+        ):
+            base_count = max(3, int(round(base_count * 1.25)))
         elif tiles < 140 and r.role == "standard":
             # Breather / anteroom pacing: lighter skirmish
             base_count = max(1, int(round(base_count * 0.75)))
@@ -674,7 +681,11 @@ def _place_monsters(
                 r.role == "boss_arena"
                 or r.is_boss_arena
                 or r.zone >= max(1, max_zone - 1)
-                or r.role in ("arena", "tiered_arena", "exit")
+                or r.role in (
+                    "arena", "tiered_arena", "exit",
+                    "grand_plaza", "concentric_ring", "cross_bridge_hall",
+                    "watchtower_court", "flared_bastion",
+                )
             )
         )
 
@@ -920,7 +931,11 @@ def _place_ammo_health_decor(
     if config.monster_density in ("high", "slaughter") and config.health_balance != "scarce":
         late_rooms = [
             r for r in non_secret
-            if r.role in ("arena", "tiered_arena", "exit", "boss_arena")
+            if r.role in (
+                "arena", "tiered_arena", "exit", "boss_arena",
+                "grand_plaza", "concentric_ring", "cross_bridge_hall",
+                "watchtower_court", "flared_bastion", "causeway_nave",
+            )
             or r.is_boss_arena
             or r.zone == max(sorted_zones, default=0)
         ]

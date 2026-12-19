@@ -265,6 +265,18 @@ def _poly_base_color(
         return "#324969"
     if r_role == "overlook_hall":
         return "#3f536e"
+    if r_role == "grand_plaza":
+        return "#4c6a58"
+    if r_role == "concentric_ring":
+        return "#5a4463"
+    if r_role == "cross_bridge_hall":
+        return "#3b5663"
+    if r_role == "watchtower_court":
+        return "#4d6352"
+    if r_role == "flared_bastion":
+        return "#54485c"
+    if r_role == "causeway_nave":
+        return "#424f6b"
     if r_role == "boss_arena":
         return "#5e262e"
     return t.preview_floor

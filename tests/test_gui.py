@@ -380,6 +380,19 @@ class TestGuiSmoke(unittest.TestCase):
             self._pump_until_ready(root, app)
             self.assertEqual(app.seed_str_var.get(), str(ranked[0]["seed"]))
 
+            # Phase 9 smoke check: load new curated preset & switch to cross_bridge_fortress layout
+            app.preset_var.set("Grand Courtyard")
+            app._on_preset_selected()
+            self._pump_until_ready(root, app)
+            self.assertEqual(app._vars["layout"].get(), "grand_courtyard")
+            self.assertTrue(any(r.role == "grand_plaza" for r in app.current_wad.maps[0].map_data.rooms))
+
+            app._vars["layout"].set("cross_bridge_fortress")
+            app.trigger_generate(immediate=True)
+            self._pump_until_ready(root, app)
+            self.assertEqual(app.current_wad.maps[0].map_data.layout, "cross_bridge_fortress")
+            self.assertTrue(any(r.role == "cross_bridge_hall" for r in app.current_wad.maps[0].map_data.rooms))
+
             # Phase 8 screenshot hooks (World tab w/ Overview Card, Architecture tab, Live Hover Tooltip)
             shot_world = os.environ.get("DOOMFORGE_GUI_SHOT_WORLD")
             if shot_world:

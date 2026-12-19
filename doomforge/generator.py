@@ -81,6 +81,7 @@ def _build_corridor_meta(corridors: list, rooms_by_id: dict, edge_warnings: dict
             "has_lift": bool(st.lift_slices),
             "door_count": len(st.door_indices),
             "connection_type": st.connection_type,
+            "is_diagonal": st.is_diagonal,
             "slice_boxes": slice_boxes,
             "warning": edge_warnings.get(ek, ""),
         })
@@ -174,7 +175,9 @@ def generate_map(config: MapConfig, map_index: int = 0) -> GeneratedMap:
     soundblock_lines = sum(1 for ld in map_data.linedefs if ld.flags & ML_SOUNDBLOCK)
     ambush_monsters = sum(1 for th in map_data.things if th.flags & MTF_AMBUSH)
     direct_conns = sum(1 for st in corridors if not st.is_secret and st.connection_type in ("archway", "threshold", "foyer"))
-    hall_conns = sum(1 for st in corridors if not st.is_secret and st.connection_type == "corridor")
+    hall_conns = sum(1 for st in corridors if not st.is_secret and st.connection_type in ("corridor", "diagonal"))
+    diag_conns = sum(1 for st in corridors if not st.is_secret and st.is_diagonal)
+    tp_wings = sum(1 for e in plan.edges if e.is_teleport)
     map_data.stats = GenerationStats(
         slot=slot,
         seed=slot_cfg.seed,
@@ -212,6 +215,8 @@ def generate_map(config: MapConfig, map_index: int = 0) -> GeneratedMap:
         boss_arenas=geom.boss_arena_count,
         direct_connections=direct_conns,
         corridor_connections=hall_conns,
+        diagonal_corridors=diag_conns,
+        teleport_wings=tp_wings,
         estimated_minutes=est_minutes,
         warnings=list(plan.edge_warnings.values()),
     )

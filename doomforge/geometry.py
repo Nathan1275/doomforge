@@ -815,7 +815,12 @@ def _stamp_wall_articulation(
     """Add human architectural articulation: wall pilasters, ceiling cross-beams, and contrasting floor runners."""
     if config.room_detail not in ("balanced", "rich") or room.is_outdoor or room.role == "secret":
         return
-    if room.role in ("spiral_tower", "tiered_arena", "nukage_bridge", "computer_lab", "overlook_hall", "boss_arena") or room.is_boss_arena:
+    if room.role in (
+        "spiral_tower", "tiered_arena", "nukage_bridge", "computer_lab",
+        "overlook_hall", "boss_arena",
+        "grand_plaza", "concentric_ring", "cross_bridge_hall",
+        "watchtower_court", "flared_bastion", "causeway_nave",
+    ) or room.is_boss_arena:
         return
     theme = get_theme(room.theme_name)
     w, h = room.width_cells, room.height_cells
@@ -1125,6 +1130,677 @@ def _stamp_boss_arena(
                 c = (mx + ix, my + iy)
                 cells.pop(c, None)
                 pset.add(c)
+    return True
+
+
+def _stamp_grand_plaza(
+    room: RoomMeta,
+    main_sid: int,
+    cells: dict[tuple[int, int], CellEntry],
+    sectors: list[Sector],
+    cell_theme: dict[int, str],
+    sector_wall_tex: dict[int, str],
+    theme_name: str,
+    wall_tex: str,
+    portal_cells: set[tuple[int, int]],
+    pillar_cells_map: dict[int, set[tuple[int, int]]],
+) -> bool:
+    """Monumental sky plaza with 3-cell roofed perimeter colonnade, spaced piers, and enterable central pavilion."""
+    if room.width_cells < 24 or room.height_cells < 24:
+        return False
+    theme = get_theme(theme_name)
+    room.is_outdoor = True
+    room.ceil_h = max(room.ceil_h, room.floor_h + 256)
+    sectors[main_sid].ceil_h = room.ceil_h
+    sectors[main_sid].ceil_tex = SKY_FLAT
+    sectors[main_sid].floor_tex = theme.outdoor_floor
+
+    colon_sid = _new_sector(
+        sectors, cell_theme, sector_wall_tex,
+        floor_h=room.floor_h,
+        ceil_h=room.floor_h + 160,
+        floor_tex=theme.floor_primary[0],
+        ceil_tex=theme.ceil_primary[0],
+        light=max(144, room.light - 32),
+        role="room",
+        room_id=room.room_id,
+        theme_name=theme_name,
+        wall_tex=wall_tex,
+    )
+    pav_sid = _new_sector(
+        sectors, cell_theme, sector_wall_tex,
+        floor_h=room.floor_h,
+        ceil_h=room.floor_h + 152,
+        floor_tex=theme.floor_secondary[0],
+        ceil_tex=theme.ceil_primary[0],
+        light=max(152, room.light - 16),
+        role="room",
+        room_id=room.room_id,
+        theme_name=theme_name,
+        wall_tex=theme.support_tex,
+    )
+    plinth_sid = _new_sector(
+        sectors, cell_theme, sector_wall_tex,
+        floor_h=room.floor_h + 16,
+        ceil_h=room.ceil_h,
+        floor_tex=theme.pedestal_floor,
+        ceil_tex=SKY_FLAT,
+        light=240,
+        role="skylight",
+        room_id=room.room_id,
+        theme_name=theme_name,
+        wall_tex=theme.support_tex,
+    )
+
+    # Outer 3-cell roofed perimeter colonnade
+    rim = 3
+    for gx in range(room.gx0, room.gx1):
+        for gy in range(room.gy0, room.gy1):
+            if gx < room.gx0 + rim or gx >= room.gx1 - rim or gy < room.gy0 + rim or gy >= room.gy1 - rim:
+                if cells.get((gx, gy), ("none",))[0] == "full":
+                    cells[(gx, gy)] = ("full", colon_sid)
+
+    # Symmetrical 2x2 colonnade piers along inner rim (skip near portals)
+    pset = pillar_cells_map.setdefault(room.room_id, set())
+
+    def _clear_portal_2(ox: int, oy: int, dist: int = 3) -> bool:
+        return not any(abs(ox + ix - px) <= dist and abs(oy + iy - py) <= dist for ix in (0, 1) for iy in (0, 1) for px, py in portal_cells)
+
+    pier_coords: list[tuple[int, int]] = []
+    xs_span = list(range(room.gx0 + 3, room.gx1 - 4, 6))
+    ys_span = list(range(room.gy0 + 3, room.gy1 - 4, 6))
+    for px in xs_span:
+        pier_coords.append((px, room.gy0 + 2))
+        pier_coords.append((px, room.gy1 - 4))
+    for py in ys_span:
+        pier_coords.append((room.gx0 + 2, py))
+        pier_coords.append((room.gx1 - 4, py))
+
+    for px, py in set(pier_coords):
+        if _clear_portal_2(px, py, dist=3):
+            for ix in (0, 1):
+                for iy in (0, 1):
+                    c = (px + ix, py + iy)
+                    if c in cells:
+                        cells.pop(c, None)
+                        pset.add(c)
+
+    # Enterable freestanding central pavilion (10x10 on >=28x28, else 8x8)
+    ps = 10 if min(room.width_cells, room.height_cells) >= 28 else 8
+    pvx0 = (room.gx0 + room.gx1 - ps) // 2
+    pvy0 = (room.gy0 + room.gy1 - ps) // 2
+    pvx1, pvy1 = pvx0 + ps, pvy0 + ps
+    for gx in range(pvx0, pvx1):
+        for gy in range(pvy0, pvy1):
+            if cells.get((gx, gy), ("none",))[0] == "full":
+                cells[(gx, gy)] = ("full", pav_sid)
+    # 4 corner 2x2 pavilion piers
+    for cx, cy in (
+        (pvx0, pvy0),
+        (pvx1 - 2, pvy0),
+        (pvx0, pvy1 - 2),
+        (pvx1 - 2, pvy1 - 2),
+    ):
+        for ix in (0, 1):
+            for iy in (0, 1):
+                c = (cx + ix, cy + iy)
+                if c in cells:
+                    cells.pop(c, None)
+                    pset.add(c)
+    # Central +16u skylight plinth (2x2)
+    mx = (pvx0 + pvx1) // 2 - 1
+    my = (pvy0 + pvy1) // 2 - 1
+    for ix in (0, 1):
+        for iy in (0, 1):
+            cells[(mx + ix, my + iy)] = ("full", plinth_sid)
+    return True
+
+
+def _stamp_concentric_ring(
+    room: RoomMeta,
+    main_sid: int,
+    cells: dict[tuple[int, int], CellEntry],
+    sectors: list[Sector],
+    cell_theme: dict[int, str],
+    sector_wall_tex: dict[int, str],
+    theme_name: str,
+    wall_tex: str,
+    base_ceil_tex: str,
+    boss_dais_pos_map: dict[int, tuple[int, int]],
+    pillar_cells_map: dict[int, set[tuple[int, int]]],
+    portal_cells: set[tuple[int, int]],
+) -> bool:
+    """Monumental concentric octagonal colonnaded ring wrapping a sunken inner arena and central dais."""
+    if room.width_cells < 24 or room.height_cells < 24:
+        return False
+    theme = get_theme(theme_name)
+    room.ceil_h = max(room.ceil_h, room.floor_h + 224)
+    sectors[main_sid].ceil_h = room.ceil_h
+    ceil_tex = SKY_FLAT if room.is_outdoor else base_ceil_tex
+
+    # Deep 45° outer octagonal chamfer (skipping corners near portals)
+    chamfer = 5 if min(room.width_cells, room.height_cells) >= 28 else 4
+    corners = [
+        (room.gx0, room.gy0, 1, 1, "NE"),
+        (room.gx1 - 1, room.gy0, -1, 1, "NW"),
+        (room.gx0, room.gy1 - 1, 1, -1, "SE"),
+        (room.gx1 - 1, room.gy1 - 1, -1, -1, "SW"),
+    ]
+    for cx, cy, sx, sy, tri_kind in corners:
+        if _room_has_portal_near(room, cx, cy, chamfer + 1, portal_cells):
+            continue
+        for dx in range(chamfer):
+            for dy in range(chamfer):
+                gx, gy = cx + sx * dx, cy + sy * dy
+                s = dx + dy
+                if s < chamfer - 1:
+                    cells.pop((gx, gy), None)
+                elif s == chamfer - 1:
+                    cells[(gx, gy)] = ("tri", tri_kind, main_sid)
+
+    ring_sid = _new_sector(
+        sectors, cell_theme, sector_wall_tex,
+        floor_h=room.floor_h - 16,
+        ceil_h=room.ceil_h,
+        floor_tex=theme.floor_secondary[0],
+        ceil_tex=ceil_tex,
+        light=max(112, room.light - 16),
+        role="arena_tier",
+        room_id=room.room_id,
+        theme_name=theme_name,
+        wall_tex=wall_tex,
+    )
+    dais_sid = _new_sector(
+        sectors, cell_theme, sector_wall_tex,
+        floor_h=room.floor_h + 16,
+        ceil_h=room.ceil_h,
+        floor_tex=theme.pedestal_floor,
+        ceil_tex=SKY_FLAT if room.is_outdoor else theme.light_flat,
+        light=240,
+        role="boss_dais" if room.is_boss_arena else "arena_tier",
+        room_id=room.room_id,
+        theme_name=theme_name,
+        wall_tex=theme.support_tex,
+    )
+
+    inset = 5
+    ax0, ay0 = room.gx0 + inset, room.gy0 + inset
+    ax1, ay1 = room.gx1 - inset, room.gy1 - inset
+    mid_x = (room.gx0 + room.gx1) // 2
+    mid_y = (room.gy0 + room.gy1) // 2
+    inner_ch = 3
+    for gx in range(ax0, ax1):
+        for gy in range(ay0, ay1):
+            # Keep 4 cardinal causeways (3 cells wide) flush at room.floor_h
+            if abs(gx - mid_x) <= 1 or abs(gy - mid_y) <= 1:
+                continue
+            dx_c = min(gx - ax0, ax1 - 1 - gx)
+            dy_c = min(gy - ay0, ay1 - 1 - gy)
+            if dx_c + dy_c < inner_ch:
+                continue
+            if cells.get((gx, gy), ("none",))[0] == "full":
+                cells[(gx, gy)] = ("full", ring_sid)
+
+    # Central 6x6 chamfered command dais (+16u, stepped from 0u cardinal causeways)
+    dx0, dx1 = mid_x - 3, mid_x + 3
+    dy0, dy1 = mid_y - 3, mid_y + 3
+    for gx in range(dx0, dx1):
+        for gy in range(dy0, dy1):
+            if (gx in (dx0, dx1 - 1)) and (gy in (dy0, dy1 - 1)):
+                continue
+            if cells.get((gx, gy), ("none",))[0] == "full":
+                cells[(gx, gy)] = ("full", dais_sid)
+    boss_dais_pos_map[room.room_id] = (mid_x * MICRO_CELL, mid_y * MICRO_CELL)
+
+    # 8 symmetrical 2x2 colonnade pillars along outer edge of inner ring
+    pset = pillar_cells_map.setdefault(room.room_id, set())
+    ring_piers = [
+        (ax0 - 1, ay0 + 2), (ax1 - 1, ay0 + 2),
+        (ax0 - 1, ay1 - 4), (ax1 - 1, ay1 - 4),
+        (ax0 + 2, ay0 - 1), (ax1 - 4, ay0 - 1),
+        (ax0 + 2, ay1 - 1), (ax1 - 4, ay1 - 1),
+    ]
+    for px, py in ring_piers:
+        if any(abs(px + ix - qx) <= 2 and abs(py + iy - qy) <= 2 for ix in (0, 1) for iy in (0, 1) for qx, qy in portal_cells):
+            continue
+        if any(abs(px - mid_x) <= 2 and abs(py - mid_y) <= 2 for _ in (0,)):
+            continue
+        for ix in (0, 1):
+            for iy in (0, 1):
+                c = (px + ix, py + iy)
+                if c in cells and cells[c][0] == "full":
+                    cells.pop(c, None)
+                    pset.add(c)
+    return True
+
+
+def _stamp_cross_bridge_hall(
+    room: RoomMeta,
+    main_sid: int,
+    cells: dict[tuple[int, int], CellEntry],
+    sectors: list[Sector],
+    cell_theme: dict[int, str],
+    sector_wall_tex: dict[int, str],
+    theme_name: str,
+    wall_tex: str,
+    base_ceil_tex: str,
+    boss_dais_pos_map: dict[int, tuple[int, int]],
+    portal_cells: set[tuple[int, int]],
+) -> bool:
+    """Monumental sunken canyon hall spanned by raised intersecting N-S and E-W cross-bridges."""
+    if room.width_cells < 22 or room.height_cells < 22:
+        return False
+    theme = get_theme(theme_name)
+    room.ceil_h = max(room.ceil_h, room.floor_h + 224)
+    sectors[main_sid].ceil_h = room.ceil_h
+    ceil_tex = SKY_FLAT if room.is_outdoor else base_ceil_tex
+
+    pit_sid = _new_sector(
+        sectors, cell_theme, sector_wall_tex,
+        floor_h=room.floor_h - 32,
+        ceil_h=room.ceil_h,
+        floor_tex=theme.floor_secondary[0],
+        ceil_tex=ceil_tex,
+        light=max(104, room.light - 24),
+        role="arena_tier",
+        room_id=room.room_id,
+        theme_name=theme_name,
+        wall_tex=wall_tex,
+    )
+    step_sid = _new_sector(
+        sectors, cell_theme, sector_wall_tex,
+        floor_h=room.floor_h - 16,
+        ceil_h=room.ceil_h,
+        floor_tex=theme.pedestal_floor,
+        ceil_tex=ceil_tex,
+        light=room.light,
+        role="stair",
+        room_id=room.room_id,
+        theme_name=theme_name,
+        wall_tex=theme.support_tex,
+    )
+    span_sid = _new_sector(
+        sectors, cell_theme, sector_wall_tex,
+        floor_h=room.floor_h,
+        ceil_h=room.ceil_h,
+        floor_tex=theme.pedestal_floor,
+        ceil_tex=SKY_FLAT if room.is_outdoor else theme.light_flat,
+        light=min(240, room.light + 32),
+        role="room",
+        room_id=room.room_id,
+        theme_name=theme_name,
+        wall_tex=theme.support_tex,
+    )
+    hub_sid = _new_sector(
+        sectors, cell_theme, sector_wall_tex,
+        floor_h=room.floor_h + 16,
+        ceil_h=room.ceil_h,
+        floor_tex=theme.pedestal_floor,
+        ceil_tex=SKY_FLAT if room.is_outdoor else theme.light_flat,
+        light=248,
+        role="boss_dais" if room.is_boss_arena else "arena_tier",
+        room_id=room.room_id,
+        theme_name=theme_name,
+        wall_tex=theme.support_tex,
+    )
+
+    mid_x = (room.gx0 + room.gx1) // 2
+    mid_y = (room.gy0 + room.gy1) // 2
+
+    # Sunken canyon interior (leaves 2-cell flush outer perimeter rim)
+    for gx in range(room.gx0 + 2, room.gx1 - 2):
+        for gy in range(room.gy0 + 2, room.gy1 - 2):
+            if cells.get((gx, gy), ("none",))[0] == "full":
+                cells[(gx, gy)] = ("full", pit_sid)
+
+    # Intersecting N-S and E-W cross-bridges (4 cells wide)
+    for gx in range(room.gx0 + 2, room.gx1 - 2):
+        for gy in range(mid_y - 2, mid_y + 2):
+            if cells.get((gx, gy), ("none",))[0] == "full":
+                cells[(gx, gy)] = ("full", span_sid)
+    for gy in range(room.gy0 + 2, room.gy1 - 2):
+        for gx in range(mid_x - 2, mid_x + 2):
+            if cells.get((gx, gy), ("none",))[0] == "full":
+                cells[(gx, gy)] = ("full", span_sid)
+
+    # Central 6x6 chamfered hub dais (+16u)
+    for gx in range(mid_x - 3, mid_x + 3):
+        for gy in range(mid_y - 3, mid_y + 3):
+            if (gx in (mid_x - 3, mid_x + 2)) and (gy in (mid_y - 3, mid_y + 2)):
+                continue
+            if cells.get((gx, gy), ("none",))[0] == "full":
+                cells[(gx, gy)] = ("full", hub_sid)
+    boss_dais_pos_map[room.room_id] = (mid_x * MICRO_CELL, mid_y * MICRO_CELL)
+
+    # 4 escape stair landings (-16u) tucked into each sunken quadrant against the outer walkway
+    quad_steps = [
+        (room.gx0 + 2, room.gy0 + 2),
+        (room.gx1 - 4, room.gy0 + 2),
+        (room.gx0 + 2, room.gy1 - 4),
+        (room.gx1 - 4, room.gy1 - 4),
+    ]
+    for sx0, sy0 in quad_steps:
+        for ix in (0, 1):
+            for iy in (0, 1):
+                c = (sx0 + ix, sy0 + iy)
+                if cells.get(c, ("none",))[0] == "full":
+                    cells[c] = ("full", step_sid)
+    return True
+
+
+def _stamp_watchtower_court(
+    room: RoomMeta,
+    main_sid: int,
+    cells: dict[tuple[int, int], CellEntry],
+    sectors: list[Sector],
+    cell_theme: dict[int, str],
+    sector_wall_tex: dict[int, str],
+    theme_name: str,
+    wall_tex: str,
+    balcony_cells_map: dict[int, set[tuple[int, int]]],
+    portal_cells: set[tuple[int, int]],
+) -> bool:
+    """Symmetrical outdoor courtyard with 4 corner +32u watchtowers, +16u access steps, and sunken court ring."""
+    if room.width_cells < 20 or room.height_cells < 20:
+        return False
+    theme = get_theme(theme_name)
+    room.is_outdoor = True
+    room.ceil_h = max(room.ceil_h, room.floor_h + 256)
+    sectors[main_sid].ceil_h = room.ceil_h
+    sectors[main_sid].ceil_tex = SKY_FLAT
+    sectors[main_sid].floor_tex = theme.outdoor_floor
+
+    tower_sid = _new_sector(
+        sectors, cell_theme, sector_wall_tex,
+        floor_h=room.floor_h + 32,
+        ceil_h=room.floor_h + 176,
+        floor_tex=theme.pedestal_floor,
+        ceil_tex=theme.ceil_primary[0],
+        light=max(168, room.light - 16),
+        role="balcony",
+        room_id=room.room_id,
+        theme_name=theme_name,
+        wall_tex=wall_tex,
+    )
+    step_sid = _new_sector(
+        sectors, cell_theme, sector_wall_tex,
+        floor_h=room.floor_h + 16,
+        ceil_h=room.ceil_h,
+        floor_tex=theme.pedestal_floor,
+        ceil_tex=SKY_FLAT,
+        light=room.light,
+        role="stair",
+        room_id=room.room_id,
+        theme_name=theme_name,
+        wall_tex=theme.support_tex,
+    )
+    ring_sid = _new_sector(
+        sectors, cell_theme, sector_wall_tex,
+        floor_h=room.floor_h - 16,
+        ceil_h=room.ceil_h,
+        floor_tex=theme.floor_secondary[0],
+        ceil_tex=SKY_FLAT,
+        light=room.light,
+        role="arena_tier",
+        room_id=room.room_id,
+        theme_name=theme_name,
+        wall_tex=wall_tex,
+    )
+
+    bal_set = balcony_cells_map.setdefault(room.room_id, set())
+    towers = [
+        (room.gx0, room.gy0, room.gx0 + 4, room.gy0 + 1),            # SW tower + E-facing step
+        (room.gx1 - 4, room.gy0, room.gx1 - 6, room.gy0 + 1),        # SE tower + W-facing step
+        (room.gx0, room.gy1 - 4, room.gx0 + 4, room.gy1 - 3),        # NW tower + E-facing step
+        (room.gx1 - 4, room.gy1 - 4, room.gx1 - 6, room.gy1 - 3),    # NE tower + W-facing step
+    ]
+    for tx0, ty0, sx0, sy0 in towers:
+        if any(
+            tx0 - 2 <= px < tx0 + 6 and ty0 - 2 <= py < ty0 + 6
+            for px, py in portal_cells
+        ):
+            continue
+        for ix in range(4):
+            for iy in range(4):
+                c = (tx0 + ix, ty0 + iy)
+                if cells.get(c, ("none",))[0] == "full":
+                    cells[c] = ("full", tower_sid)
+                    bal_set.add(c)
+        for ix in (0, 1):
+            for iy in (0, 1):
+                sc = (sx0 + ix, sy0 + iy)
+                if cells.get(sc, ("none",))[0] == "full":
+                    cells[sc] = ("full", step_sid)
+
+    # Central sunken stone ring (-16u) with flush 2x2 central plinth
+    mid_x = (room.gx0 + room.gx1) // 2
+    mid_y = (room.gy0 + room.gy1) // 2
+    for gx in range(mid_x - 3, mid_x + 3):
+        for gy in range(mid_y - 3, mid_y + 3):
+            if mid_x - 1 <= gx < mid_x + 1 and mid_y - 1 <= gy < mid_y + 1:
+                continue
+            if cells.get((gx, gy), ("none",))[0] == "full":
+                cells[(gx, gy)] = ("full", ring_sid)
+    return True
+
+
+def _stamp_flared_bastion(
+    room: RoomMeta,
+    main_sid: int,
+    cells: dict[tuple[int, int], CellEntry],
+    sectors: list[Sector],
+    cell_theme: dict[int, str],
+    sector_wall_tex: dict[int, str],
+    theme_name: str,
+    wall_tex: str,
+    base_ceil_tex: str,
+    pillar_cells_map: dict[int, set[tuple[int, int]]],
+    portal_cells: set[tuple[int, int]],
+) -> bool:
+    """45-degree flared trapezoidal bastion fortress with raised +16u command deck and twin piers."""
+    if room.width_cells < 18 or room.height_cells < 18:
+        return False
+    theme = get_theme(theme_name)
+    room.ceil_h = max(room.ceil_h, room.floor_h + 192)
+    sectors[main_sid].ceil_h = room.ceil_h
+    ceil_tex = SKY_FLAT if room.is_outdoor else base_ceil_tex
+
+    prow_ch = min(6, min(room.width_cells, room.height_cells) // 3)
+    back_ch = 2
+
+    # Choose a portal-free end for the deep 45° bastion prow
+    sides_cfg = [
+        ("N", [(room.gx0, room.gy1 - 1, 1, -1, "SE"), (room.gx1 - 1, room.gy1 - 1, -1, -1, "SW")],
+              [(room.gx0, room.gy0, 1, 1, "NE"), (room.gx1 - 1, room.gy0, -1, 1, "NW")]),
+        ("S", [(room.gx0, room.gy0, 1, 1, "NE"), (room.gx1 - 1, room.gy0, -1, 1, "NW")],
+              [(room.gx0, room.gy1 - 1, 1, -1, "SE"), (room.gx1 - 1, room.gy1 - 1, -1, -1, "SW")]),
+        ("E", [(room.gx1 - 1, room.gy0, -1, 1, "NW"), (room.gx1 - 1, room.gy1 - 1, -1, -1, "SW")],
+              [(room.gx0, room.gy0, 1, 1, "NE"), (room.gx0, room.gy1 - 1, 1, -1, "SE")]),
+        ("W", [(room.gx0, room.gy0, 1, 1, "NE"), (room.gx0, room.gy1 - 1, 1, -1, "SE")],
+              [(room.gx1 - 1, room.gy0, -1, 1, "NW"), (room.gx1 - 1, room.gy1 - 1, -1, -1, "SW")]),
+    ]
+    chosen_side = "N"
+    prow_corners, back_corners = sides_cfg[0][1], sides_cfg[0][2]
+    for s_name, pc, bc in sides_cfg:
+        if all(not _room_has_portal_near(room, cx, cy, prow_ch + 1, portal_cells) for cx, cy, _sx, _sy, _tk in pc):
+            chosen_side, prow_corners, back_corners = s_name, pc, bc
+            break
+
+    for cx, cy, sx, sy, tri_kind in prow_corners:
+        if _room_has_portal_near(room, cx, cy, prow_ch + 1, portal_cells):
+            continue
+        for dx in range(prow_ch):
+            for dy in range(prow_ch):
+                gx, gy = cx + sx * dx, cy + sy * dy
+                if dx + dy < prow_ch - 1:
+                    cells.pop((gx, gy), None)
+                elif dx + dy == prow_ch - 1:
+                    cells[(gx, gy)] = ("tri", tri_kind, main_sid)
+    for cx, cy, sx, sy, tri_kind in back_corners:
+        if _room_has_portal_near(room, cx, cy, back_ch + 1, portal_cells):
+            continue
+        for dx in range(back_ch):
+            for dy in range(back_ch):
+                gx, gy = cx + sx * dx, cy + sy * dy
+                if dx + dy < back_ch - 1:
+                    cells.pop((gx, gy), None)
+                elif dx + dy == back_ch - 1:
+                    cells[(gx, gy)] = ("tri", tri_kind, main_sid)
+
+    deck_sid = _new_sector(
+        sectors, cell_theme, sector_wall_tex,
+        floor_h=room.floor_h + 16,
+        ceil_h=room.ceil_h,
+        floor_tex=theme.pedestal_floor,
+        ceil_tex=SKY_FLAT if room.is_outdoor else theme.light_flat,
+        light=min(240, room.light + 24),
+        role="arena_tier",
+        room_id=room.room_id,
+        theme_name=theme_name,
+        wall_tex=theme.support_tex,
+    )
+    mid_x = (room.gx0 + room.gx1) // 2
+    mid_y = (room.gy0 + room.gy1) // 2
+    if chosen_side == "N":
+        dx0, dy0, dx1, dy1 = room.gx0 + 4, mid_y, room.gx1 - 4, room.gy1 - 4
+    elif chosen_side == "S":
+        dx0, dy0, dx1, dy1 = room.gx0 + 4, room.gy0 + 4, room.gx1 - 4, mid_y
+    elif chosen_side == "E":
+        dx0, dy0, dx1, dy1 = mid_x, room.gy0 + 4, room.gx1 - 4, room.gy1 - 4
+    else:
+        dx0, dy0, dx1, dy1 = room.gx0 + 4, room.gy0 + 4, mid_x, room.gy1 - 4
+
+    for gx in range(dx0, dx1):
+        for gy in range(dy0, dy1):
+            if cells.get((gx, gy), ("none",))[0] == "full":
+                cells[(gx, gy)] = ("full", deck_sid)
+
+    # Twin symmetrical 2x2 solid bastion piers flanking deck center
+    pset = pillar_cells_map.setdefault(room.room_id, set())
+    if chosen_side in ("N", "S"):
+        piers = [(mid_x - 5, mid_y - 1), (mid_x + 3, mid_y - 1)]
+    else:
+        piers = [(mid_x - 1, mid_y - 5), (mid_x - 1, mid_y + 3)]
+    for px, py in piers:
+        if any(abs(px + ix - qx) <= 2 and abs(py + iy - qy) <= 2 for ix in (0, 1) for iy in (0, 1) for qx, qy in portal_cells):
+            continue
+        for ix in (0, 1):
+            for iy in (0, 1):
+                c = (px + ix, py + iy)
+                if cells.get(c, ("none",))[0] == "full":
+                    cells.pop(c, None)
+                    pset.add(c)
+    return True
+
+
+def _stamp_causeway_nave(
+    room: RoomMeta,
+    main_sid: int,
+    cells: dict[tuple[int, int], CellEntry],
+    sectors: list[Sector],
+    cell_theme: dict[int, str],
+    sector_wall_tex: dict[int, str],
+    theme_name: str,
+    wall_tex: str,
+    base_ceil_tex: str,
+    pillar_cells_map: dict[int, set[tuple[int, int]]],
+    portal_cells: set[tuple[int, int]],
+) -> bool:
+    """Symmetrical temple basilica split by a raised bright central causeway over sunken side aisles."""
+    if not ((room.width_cells >= 18 and room.height_cells >= 16) or (room.width_cells >= 16 and room.height_cells >= 18)):
+        return False
+    theme = get_theme(theme_name)
+    room.ceil_h = max(room.ceil_h, room.floor_h + 192)
+    sectors[main_sid].ceil_h = room.ceil_h
+    horiz = room.width_cells >= room.height_cells
+
+    aisle_sid = _new_sector(
+        sectors, cell_theme, sector_wall_tex,
+        floor_h=room.floor_h - 16,
+        ceil_h=room.ceil_h,
+        floor_tex=theme.floor_secondary[0],
+        ceil_tex=base_ceil_tex,
+        light=max(104, room.light - 16),
+        role="arena_tier",
+        room_id=room.room_id,
+        theme_name=theme_name,
+        wall_tex=wall_tex,
+    )
+    nave_sid = _new_sector(
+        sectors, cell_theme, sector_wall_tex,
+        floor_h=room.floor_h,
+        ceil_h=room.ceil_h + 32,
+        floor_tex=theme.pedestal_floor,
+        ceil_tex=theme.light_flat,
+        light=min(240, room.light + 32),
+        role="room",
+        room_id=room.room_id,
+        theme_name=theme_name,
+        wall_tex=theme.support_tex,
+    )
+    apse_sid = _new_sector(
+        sectors, cell_theme, sector_wall_tex,
+        floor_h=room.floor_h + 16,
+        ceil_h=room.ceil_h + 32,
+        floor_tex=theme.pedestal_floor,
+        ceil_tex=theme.light_flat,
+        light=248,
+        role="arena_tier",
+        room_id=room.room_id,
+        theme_name=theme_name,
+        wall_tex=theme.support_tex,
+    )
+
+    mid_x = (room.gx0 + room.gx1) // 2
+    mid_y = (room.gy0 + room.gy1) // 2
+    pset = pillar_cells_map.setdefault(room.room_id, set())
+
+    if horiz:
+        for gx in range(room.gx0 + 2, room.gx1 - 2):
+            for gy in range(room.gy0 + 2, room.gy1 - 2):
+                if cells.get((gx, gy), ("none",))[0] != "full":
+                    continue
+                if mid_y - 2 <= gy < mid_y + 2:
+                    cells[(gx, gy)] = ("full", nave_sid)
+                else:
+                    cells[(gx, gy)] = ("full", aisle_sid)
+        for gx in range(room.gx1 - 5, room.gx1 - 2):
+            for gy in range(mid_y - 2, mid_y + 2):
+                if cells.get((gx, gy), ("none",))[0] == "full":
+                    cells[(gx, gy)] = ("full", apse_sid)
+        for px in range(room.gx0 + 4, room.gx1 - 6, 5):
+            for py in (mid_y - 4, mid_y + 2):
+                if any(abs(px + ix - qx) <= 2 and abs(py + iy - qy) <= 2 for ix in (0, 1) for iy in (0, 1) for qx, qy in portal_cells):
+                    continue
+                for ix in (0, 1):
+                    for iy in (0, 1):
+                        c = (px + ix, py + iy)
+                        if cells.get(c, ("none",))[0] == "full":
+                            cells.pop(c, None)
+                            pset.add(c)
+    else:
+        for gx in range(room.gx0 + 2, room.gx1 - 2):
+            for gy in range(room.gy0 + 2, room.gy1 - 2):
+                if cells.get((gx, gy), ("none",))[0] != "full":
+                    continue
+                if mid_x - 2 <= gx < mid_x + 2:
+                    cells[(gx, gy)] = ("full", nave_sid)
+                else:
+                    cells[(gx, gy)] = ("full", aisle_sid)
+        for gy in range(room.gy1 - 5, room.gy1 - 2):
+            for gx in range(mid_x - 2, mid_x + 2):
+                if cells.get((gx, gy), ("none",))[0] == "full":
+                    cells[(gx, gy)] = ("full", apse_sid)
+        for py in range(room.gy0 + 4, room.gy1 - 6, 5):
+            for px in (mid_x - 4, mid_x + 2):
+                if any(abs(px + ix - qx) <= 2 and abs(py + iy - qy) <= 2 for ix in (0, 1) for iy in (0, 1) for qx, qy in portal_cells):
+                    continue
+                for ix in (0, 1):
+                    for iy in (0, 1):
+                        c = (px + ix, py + iy)
+                        if cells.get(c, ("none",))[0] == "full":
+                            cells.pop(c, None)
+                            pset.add(c)
     return True
 
 
@@ -1514,6 +2190,50 @@ def _find_open_pad_patch(
     return best[1] if best is not None else None
 
 
+def _find_any_pad_patch(
+    room: RoomMeta,
+    cells: dict[tuple[int, int], CellEntry],
+    sectors: list[Sector],
+    portal_cells: set[tuple[int, int]],
+    used_centers: list[tuple[int, int]],
+) -> list[tuple[int, int]] | None:
+    """Fallback 2x2 walkable pad patch inside any room sector (used for mandatory satellite teleporters)."""
+    best: tuple[int, list[tuple[int, int]]] | None = None
+    allowed = ("room", "arena_tier", "light", "skylight")
+    for gx in range(room.gx0 + 1, room.gx1 - 2):
+        for gy in range(room.gy0 + 1, room.gy1 - 2):
+            patch = [(gx + ix, gy + iy) for ix in range(2) for iy in range(2)]
+            base_sid: int | None = None
+            ok = True
+            for c in patch:
+                entry = cells.get(c)
+                if entry is None or entry[0] != "full":
+                    ok = False
+                    break
+                sid = entry[-1]
+                if sectors[sid].role not in allowed:
+                    ok = False
+                    break
+                if base_sid is None:
+                    base_sid = sid
+                elif sid != base_sid:
+                    ok = False
+                    break
+            if not ok:
+                continue
+            if any(abs(gx - px) <= 1 and abs(gy - py) <= 1 for px, py in portal_cells):
+                continue
+            cx = (gx + 1) * MICRO_CELL
+            cy = (gy + 1) * MICRO_CELL
+            if any((cx - ux) ** 2 + (cy - uy) ** 2 < 96 * 96 for ux, uy in used_centers):
+                continue
+            dist_center = abs(gx + 1 - (room.gx0 + room.gx1) * 0.5) + abs(gy + 1 - (room.gy0 + room.gy1) * 0.5)
+            score = -int(dist_center)
+            if best is None or score > best[0]:
+                best = (score, patch)
+    return best[1] if best is not None else None
+
+
 def _place_teleporters(
     plan: LayoutPlan,
     config: MapConfig,
@@ -1528,70 +2248,36 @@ def _place_teleporters(
     teleporter_links: list[dict[str, Any]],
     rng: random.Random,
 ) -> None:
-    """Place safe same-subzone teleporter pairs (never bypassing key locks or switch bars)."""
-    if not config.include_teleporters:
-        return
-    sub_zones = _compute_subzones(plan.rooms, plan.edges)
+    """Stamp mandatory satellite-wing teleporters and optional same-subzone shortcut teleporters."""
     rooms_by_id = {r.room_id: r for r in plan.rooms}
-    eligible = [
-        r for r in plan.rooms
-        if r.role not in ("secret", "start", "exit") and r.width_cells >= 10 and r.height_cells >= 10
-    ]
-    if len(eligible) < 2:
-        return
-
-    by_sz: dict[int, list[RoomMeta]] = {}
-    for r in eligible:
-        by_sz.setdefault(sub_zones[r.room_id], []).append(r)
-
-    # Pick pairs strictly within the same sub-zone (sorted by room distance descending)
-    candidate_pairs: list[tuple[int, RoomMeta, RoomMeta, bool]] = []
-    for _sz, grp in by_sz.items():
-        if len(grp) < 2:
-            continue
-        for i in range(len(grp)):
-            for j in range(i + 1, len(grp)):
-                ra, rb = grp[i], grp[j]
-                dist = abs(ra.cx - rb.cx) + abs(ra.cy - rb.cy)
-                is_return = (ra.role == "key_shrine") ^ (rb.role == "key_shrine")
-                if ra.role == "key_shrine":
-                    candidate_pairs.append((dist + (800 if is_return else 0), ra, rb, is_return))
-                else:
-                    candidate_pairs.append((dist + (800 if is_return else 0), rb, ra, is_return))
-
-    if not candidate_pairs:
-        return
-    candidate_pairs.sort(key=lambda t: (-t[0], rng.random()))
-
-    max_pairs = 2 if config.size in ("large", "huge") else 1
     used_rooms: set[int] = set()
     used_centers: list[tuple[int, int]] = []
-    placed_pairs = 0
 
-    for _score, src_r, dst_r, is_return in candidate_pairs:
-        if placed_pairs >= max_pairs:
-            break
-        if src_r.room_id in used_rooms or dst_r.room_id in used_rooms:
-            continue
+    def _stamp_tp_pair(src_r: RoomMeta, dst_r: RoomMeta, bidirectional: bool, *, is_satellite: bool = False) -> bool:
         src_patch = _find_open_pad_patch(
             src_r, room_main_sector[src_r.room_id], cells, portal_cells_by_room[src_r.room_id], used_centers
         )
+        if src_patch is None and is_satellite:
+            src_patch = _find_any_pad_patch(src_r, cells, sectors, portal_cells_by_room[src_r.room_id], used_centers)
         dst_patch = _find_open_pad_patch(
             dst_r, room_main_sector[dst_r.room_id], cells, portal_cells_by_room[dst_r.room_id], used_centers
         )
+        if dst_patch is None and is_satellite:
+            dst_patch = _find_any_pad_patch(dst_r, cells, sectors, portal_cells_by_room[dst_r.room_id], used_centers)
         if src_patch is None or dst_patch is None:
-            continue
+            return False
 
         src_theme = get_theme(src_r.theme_name)
         dst_theme = get_theme(dst_r.theme_name)
+        src_base_fl = sectors[cells[src_patch[0]][-1]].floor_h
+        dst_base_fl = sectors[cells[dst_patch[0]][-1]].floor_h
 
-        bidirectional = not is_return
         dst_tag = tags.next_tag()
         src_tag = tags.next_tag() if bidirectional else 0
 
         src_sid = _new_sector(
             sectors, cell_theme, sector_wall_tex,
-            floor_h=src_r.floor_h + 8,
+            floor_h=src_base_fl + 8,
             ceil_h=src_r.ceil_h,
             floor_tex=src_theme.teleporter_flat,
             ceil_tex=SKY_FLAT if src_r.is_outdoor else src_theme.light_flat,
@@ -1604,7 +2290,7 @@ def _place_teleporters(
         )
         dst_sid = _new_sector(
             sectors, cell_theme, sector_wall_tex,
-            floor_h=dst_r.floor_h + 8,
+            floor_h=dst_base_fl + 8,
             ceil_h=dst_r.ceil_h,
             floor_tex=dst_theme.teleporter_flat,
             ceil_tex=SKY_FLAT if dst_r.is_outdoor else dst_theme.light_flat,
@@ -1647,15 +2333,71 @@ def _place_teleporters(
             is_source=bidirectional,
             is_dest=True,
         )
-        teleporter_links.append({
+        link_entry: dict[str, Any] = {
             "src": (scx, scy),
             "dst": (dcx, dcy),
             "bidirectional": bidirectional,
-        })
+        }
+        if is_satellite:
+            link_entry["satellite_link"] = True
+        teleporter_links.append(link_entry)
         used_rooms.add(src_r.room_id)
         used_rooms.add(dst_r.room_id)
         used_centers.extend([(scx, scy), (dcx, dcy)])
-        placed_pairs += 1
+        return True
+
+    # 1. Mandatory bidirectional WR teleporter pairs for detached satellite wings
+    for e in plan.edges:
+        if not e.is_teleport:
+            continue
+        _stamp_tp_pair(rooms_by_id[e.a], rooms_by_id[e.b], True, is_satellite=True)
+
+    # 2. Optional random same-subzone shortcut teleporters
+    if not config.include_teleporters:
+        return
+    sub_zones = _compute_subzones(plan.rooms, plan.edges)
+    sat_set = set(plan.satellite_room_ids)
+    eligible = [
+        r for r in plan.rooms
+        if r.role not in ("secret", "start", "exit")
+        and r.room_id not in sat_set
+        and r.width_cells >= 10
+        and r.height_cells >= 10
+    ]
+    if len(eligible) < 2:
+        return
+
+    by_sz: dict[int, list[RoomMeta]] = {}
+    for r in eligible:
+        by_sz.setdefault(sub_zones[r.room_id], []).append(r)
+
+    candidate_pairs: list[tuple[int, RoomMeta, RoomMeta, bool]] = []
+    for _sz, grp in by_sz.items():
+        if len(grp) < 2:
+            continue
+        for i in range(len(grp)):
+            for j in range(i + 1, len(grp)):
+                ra, rb = grp[i], grp[j]
+                dist = abs(ra.cx - rb.cx) + abs(ra.cy - rb.cy)
+                is_return = (ra.role == "key_shrine") ^ (rb.role == "key_shrine")
+                if ra.role == "key_shrine":
+                    candidate_pairs.append((dist + (800 if is_return else 0), ra, rb, is_return))
+                else:
+                    candidate_pairs.append((dist + (800 if is_return else 0), rb, ra, is_return))
+
+    if not candidate_pairs:
+        return
+    candidate_pairs.sort(key=lambda t: (-t[0], rng.random()))
+
+    max_pairs = 2 if config.size in ("large", "huge") else 1
+    placed_pairs = 0
+    for _score, src_r, dst_r, is_return in candidate_pairs:
+        if placed_pairs >= max_pairs:
+            break
+        if src_r.room_id in used_rooms or dst_r.room_id in used_rooms:
+            continue
+        if _stamp_tp_pair(src_r, dst_r, not is_return, is_satellite=False):
+            placed_pairs += 1
 
 
 def _stamp_exit_alcove(
@@ -2426,14 +3168,24 @@ def build_geometry(
         if pf is not None:
             if pf.light is not None:
                 r.light = max(80, min(248, int(pf.light)))
-            min_cd = 224 if (r.role == "boss_arena" or r.is_boss_arena) else (192 if r.role in ("spiral_tower", "overlook_hall") else 128)
+            if r.role == "boss_arena" or r.is_boss_arena or r.role in ("grand_plaza", "concentric_ring", "cross_bridge_hall", "watchtower_court"):
+                min_cd = 224
+            elif r.role in ("spiral_tower", "overlook_hall", "flared_bastion", "causeway_nave"):
+                min_cd = 192
+            else:
+                min_cd = 128
             r.ceil_h = max(r.floor_h + pf.ceil_delta, r.floor_h + min_cd)
 
         if ov is not None:
             if ov.light is not None:
                 r.light = max(80, min(248, int(ov.light)))
             if ov.ceil_delta is not None:
-                min_cd = 224 if (r.role == "boss_arena" or r.is_boss_arena) else (192 if r.role in ("spiral_tower", "overlook_hall") else 128)
+                if r.role == "boss_arena" or r.is_boss_arena or r.role in ("grand_plaza", "concentric_ring", "cross_bridge_hall", "watchtower_court"):
+                    min_cd = 224
+                elif r.role in ("spiral_tower", "overlook_hall", "flared_bastion", "causeway_nave"):
+                    min_cd = 192
+                else:
+                    min_cd = 128
                 r.ceil_h = max(r.floor_h + ov.ceil_delta, r.floor_h + min_cd)
 
         main_sid = _new_sector(
@@ -2457,6 +3209,11 @@ def build_geometry(
         r.cutout_rects = []
         r.shape_kind = "octagon" if r.is_octagon else "rect"
 
+        _monumental_roles = (
+            "grand_plaza", "concentric_ring", "cross_bridge_hall",
+            "watchtower_court", "flared_bastion", "causeway_nave",
+        )
+
         # Architectural details
         if r.is_octagon:
             _stamp_octagon_corners(r, cells, main_sid, portal_cells_by_room[r.room_id])
@@ -2466,7 +3223,7 @@ def build_geometry(
                 "start", "exit", "secret", "boss_arena", "overlook_hall",
                 "spiral_tower", "tiered_arena", "nukage_bridge", "computer_lab",
                 "hazard_chamber",
-            )
+            ) + _monumental_roles
             and not r.is_boss_arena
             and r.width_cells >= 12
             and r.height_cells >= 12
@@ -2477,12 +3234,12 @@ def build_geometry(
                 r.shape_kind = shape
                 shaped_room_count += 1
 
-        if r.has_pillars and not r.is_boss_arena and r.role not in ("boss_arena", "overlook_hall"):
+        if r.has_pillars and not r.is_boss_arena and r.role not in ("boss_arena", "overlook_hall") + _monumental_roles:
             _stamp_pillars(r, cells, portal_cells_by_room[r.room_id], pillar_cells)
 
         pset = pillar_cells.get(r.room_id, set())
 
-        # Setpiece room archetypes
+        # Setpiece & Monumental room archetypes
         if r.role == "boss_arena" or r.is_boss_arena:
             if _stamp_boss_arena(
                 r, main_sid, cells, sectors, cell_theme, sector_wall_tex,
@@ -2491,6 +3248,49 @@ def build_geometry(
             ):
                 setpiece_count += 1
                 boss_arena_count += 1
+        elif r.role == "grand_plaza":
+            if _stamp_grand_plaza(
+                r, main_sid, cells, sectors, cell_theme, sector_wall_tex,
+                r.theme_name, wall_t, portal_cells_by_room[r.room_id], pillar_cells,
+            ):
+                setpiece_count += 1
+        elif r.role == "concentric_ring":
+            if _stamp_concentric_ring(
+                r, main_sid, cells, sectors, cell_theme, sector_wall_tex,
+                r.theme_name, wall_t, ceil_t, boss_dais_pos, pillar_cells,
+                portal_cells_by_room[r.room_id],
+            ):
+                setpiece_count += 1
+                r.shape_kind = "octagon"
+        elif r.role == "cross_bridge_hall":
+            if _stamp_cross_bridge_hall(
+                r, main_sid, cells, sectors, cell_theme, sector_wall_tex,
+                r.theme_name, wall_t, ceil_t, boss_dais_pos,
+                portal_cells_by_room[r.room_id],
+            ):
+                setpiece_count += 1
+        elif r.role == "watchtower_court":
+            if _stamp_watchtower_court(
+                r, main_sid, cells, sectors, cell_theme, sector_wall_tex,
+                r.theme_name, wall_t, balcony_cells,
+                portal_cells_by_room[r.room_id],
+            ):
+                setpiece_count += 1
+        elif r.role == "flared_bastion":
+            if _stamp_flared_bastion(
+                r, main_sid, cells, sectors, cell_theme, sector_wall_tex,
+                r.theme_name, wall_t, ceil_t, pillar_cells,
+                portal_cells_by_room[r.room_id],
+            ):
+                setpiece_count += 1
+                r.shape_kind = "bevel_diag"
+        elif r.role == "causeway_nave":
+            if _stamp_causeway_nave(
+                r, main_sid, cells, sectors, cell_theme, sector_wall_tex,
+                r.theme_name, wall_t, ceil_t, pillar_cells,
+                portal_cells_by_room[r.room_id],
+            ):
+                setpiece_count += 1
         elif r.role == "overlook_hall":
             if _stamp_overlook_hall(
                 r, main_sid, cells, sectors, cell_theme, sector_wall_tex,
@@ -2608,6 +3408,7 @@ def build_geometry(
         elif (
             config.include_crushers
             and not st.is_secret
+            and not st.is_diagonal
             and crushers_placed < crusher_cap
             and len(st.footprints) >= 7
         ):
@@ -2825,6 +3626,7 @@ def build_geometry(
                         stair_sector_count += 1
                 is_turn_sq = (
                     st.connection_type == "corridor"
+                    and not st.is_diagonal
                     and len(sl) > st.width_cells
                     and idx not in st.door_indices
                     and idx not in st.bar_indices
@@ -2855,6 +3657,33 @@ def build_geometry(
                         if all((cx + ox, cy + oy) not in cells for ox, oy in empty_dirs):
                             cells[(cx, cy)] = ("tri", tk, sid)
                             break
+
+        if st.is_diagonal and st.diag_triangles:
+            tri_leg_offsets = {
+                "SE": ((1, 0), (0, -1)),
+                "NW": ((-1, 0), (0, 1)),
+                "SW": ((-1, 0), (0, -1)),
+                "NE": ((1, 0), (0, 1)),
+            }
+            excluded_tri_roles = ("door", "trap_door", "bar", "lift", "window")
+            for (tx, ty), tri_kind, _s_idx in st.diag_triangles:
+                if (tx, ty) in cells:
+                    continue
+                offs = tri_leg_offsets.get(tri_kind)
+                if not offs:
+                    continue
+                n1 = (tx + offs[0][0], ty + offs[0][1])
+                n2 = (tx + offs[1][0], ty + offs[1][1])
+                e1 = cells.get(n1)
+                e2 = cells.get(n2)
+                if e1 is None or e2 is None or e1[0] != "full" or e2[0] != "full":
+                    continue
+                sid1, sid2 = e1[-1], e2[-1]
+                if sectors[sid1].role in excluded_tri_roles or sectors[sid2].role in excluded_tri_roles:
+                    continue
+                if abs(sectors[sid1].floor_h - sectors[sid2].floor_h) > 24:
+                    continue
+                cells[(tx, ty)] = ("tri", tri_kind, sid1)
 
         if lift_sid is not None and lift_cells_all:
             lx = int(sum((c[0] + 0.5) * MICRO_CELL for c in lift_cells_all) / len(lift_cells_all))

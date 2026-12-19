@@ -1253,7 +1253,8 @@ class DoomForgeApp:
         attach_tooltip(th_edit, "theme_edit_btn")
         cr += 1
 
-        _, cr = self._add_combo(c2, "Layout Style", "layout", LAYOUT_STYLES, cr)
+        layout_cb, cr = self._add_combo(c2, "Layout Style", "layout", LAYOUT_STYLES, cr)
+        layout_cb.configure(width=21)
         _, cr = self._add_combo(c2, "Passage Width", "corridor_width", CORRIDOR_WIDTHS, cr)
 
         lf_lbl = ttk.Label(c2, text="Loop Factor", style="CardField.TLabel")
@@ -1840,7 +1841,7 @@ class DoomForgeApp:
     @staticmethod
     def _conn_display_name(cm: dict[str, Any]) -> str:
         ct = str(cm.get("connection_type", "corridor")).lower()
-        return {"archway": "Archway", "threshold": "Threshold", "foyer": "Foyer"}.get(ct, "Corridor")
+        return {"archway": "Archway", "threshold": "Threshold", "foyer": "Foyer", "diagonal": "Diagonal Passage"}.get(ct, "Corridor")
 
     def _populate_inspector(self) -> None:
         self._update_counts_label()
@@ -1935,15 +1936,22 @@ class DoomForgeApp:
             self._insp_pillars_var.set(rm.has_pillars)
             self._insp_octagon_var.set(rm.is_octagon)
 
-            self._insp_outdoor_chk.configure(state="disabled" if rm.role in ("secret", "spiral_tower") else "normal")
+            _self_struct_roles = (
+                "secret", "spiral_tower", "nukage_bridge", "overlook_hall", "boss_arena",
+                "grand_plaza", "concentric_ring", "cross_bridge_hall",
+                "watchtower_court", "flared_bastion", "causeway_nave",
+            )
+            self._insp_outdoor_chk.configure(
+                state="disabled" if rm.role in ("secret", "spiral_tower", "causeway_nave") else "normal"
+            )
             self._insp_pillars_chk.configure(
                 state="disabled"
-                if (rm.is_boss_arena or rm.role in ("secret", "spiral_tower", "nukage_bridge", "overlook_hall", "boss_arena"))
+                if (rm.is_boss_arena or rm.role in _self_struct_roles)
                 else "normal"
             )
             self._insp_octagon_chk.configure(
                 state="disabled"
-                if (rm.is_boss_arena or rm.role in ("secret", "spiral_tower", "nukage_bridge", "computer_lab", "overlook_hall", "boss_arena"))
+                if (rm.is_boss_arena or rm.role in (_self_struct_roles + ("computer_lab",)))
                 else "normal"
             )
         finally:
@@ -3036,6 +3044,18 @@ class DoomForgeApp:
             return "#2c3c54"
         if rm.role == "overlook_hall":
             return "#33475e"
+        if rm.role == "grand_plaza":
+            return "#3e5949"
+        if rm.role == "concentric_ring":
+            return "#4c3857"
+        if rm.role == "cross_bridge_hall":
+            return "#324957"
+        if rm.role == "watchtower_court":
+            return "#405445"
+        if rm.role == "flared_bastion":
+            return "#473c4f"
+        if rm.role == "causeway_nave":
+            return "#37435c"
         if rm.role == "boss_arena" or rm.is_boss_arena:
             return "#522129"
         if rm.is_outdoor:
@@ -3224,6 +3244,8 @@ class DoomForgeApp:
                         "start", "exit", "key_shrine", "secret",
                         "tiered_arena", "spiral_tower", "nukage_bridge", "computer_lab",
                         "overlook_hall", "boss_arena",
+                        "grand_plaza", "concentric_ring", "cross_bridge_hall",
+                        "watchtower_court", "flared_bastion", "causeway_nave",
                     )
                     label = rm.name if (is_key_room or rm.room_id == self.selected_room_id or self._zoom >= 0.24) else ""
                     if label:

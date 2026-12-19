@@ -231,6 +231,8 @@ class GenerationStats:
     boss_arenas: int = 0
     direct_connections: int = 0
     corridor_connections: int = 0
+    diagonal_corridors: int = 0
+    teleport_wings: int = 0
     estimated_minutes: float = 0.0
     warnings: list[str] = field(default_factory=list)
 

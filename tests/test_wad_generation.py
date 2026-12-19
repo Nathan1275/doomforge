@@ -1201,6 +1201,118 @@ class TestWadGeneration(unittest.TestCase):
         heal_per_1k = (total_heal * 1000.0) / max(1, total_hp_hard)
         self.assertGreaterEqual(heal_per_1k, 50.0, f"Healing too low: {heal_per_1k:.1f} per 1k HP")
 
+    def test_phase9_macro_blueprints_and_diagonals(self) -> None:
+        """Verify Phase 9 macro layouts, monumental room archetypes, diagonal corridors, and teleport satellite wings."""
+        from doomforge.config import RoomOverride
+        from doomforge.map_data import ML_TWO_SIDED
+        from doomforge.things_catalog import THINGS_BY_ID
+
+        new_layouts = (
+            "grand_courtyard",
+            "concentric_citadel",
+            "cross_bridge_fortress",
+            "dense_compound",
+        )
+        expected_anchors = {
+            "grand_courtyard": "grand_plaza",
+            "concentric_citadel": "concentric_ring",
+            "cross_bridge_fortress": "cross_bridge_hall",
+        }
+        diag_total = 0
+
+        for game in ("doom2", "doom1"):
+            for ls in new_layouts:
+                cfg = MapConfig(game=game, size="large", layout=ls, verticality="high", room_detail="rich", seed=42)
+                gw = generate_wad(cfg)
+                rep = validate_wad(gw.wad_bytes, game=game)
+                self.assertTrue(rep.ok, f"{game}/{ls}: {rep.errors}")
+                md = gw.maps[0].map_data
+                st = md.stats
+                diag_total += st.diagonal_corridors
+
+                # Keep iso polygon count lean
+                self.assertLess(len(md.iso_polys), 2500, f"{game}/{ls}: too many iso_polys ({len(md.iso_polys)})")
+
+                # Monumental anchor presence and scale (>= 22x22)
+                if ls in expected_anchors:
+                    role_want = expected_anchors[ls]
+                    anchors = [r for r in md.rooms if r.role == role_want]
+                    self.assertTrue(anchors, f"{game}/{ls}: expected anchor role {role_want}")
+                    self.assertGreaterEqual(anchors[0].width_cells, 22)
+                    self.assertGreaterEqual(anchors[0].height_cells, 22)
+
+                # Zero >24u corridor / archway / foyer / diagonal seams
+                for ld in md.linedefs:
+                    if not (ld.flags & ML_TWO_SIDED):
+                        continue
+                    fs = md.sectors[md.sidedefs[ld.front_side].sector_id]
+                    bs = md.sectors[md.sidedefs[ld.back_side].sector_id]
+                    roles = {fs.role, bs.role}
+                    if roles <= {"room", "corridor", "stair", "archway", "foyer"} and (
+                        fs.room_id != bs.room_id or roles & {"corridor", "archway", "foyer"}
+                    ):
+                        diff = abs(fs.floor_h - bs.floor_h)
+                        self.assertLessEqual(
+                            diff, 24,
+                            f"{game}/{ls}: steep step diff={diff} between {fs.role}(h={fs.floor_h},r={fs.room_id}) "
+                            f"and {bs.role}(h={bs.floor_h},r={bs.room_id})",
+                        )
+
+                # Zero AABB overlaps for actors
+                actors = [
+                    t for t in md.things
+                    if THINGS_BY_ID.get(t.type_id) and THINGS_BY_ID[t.type_id].category in ("monster", "start")
+                ]
+                for i in range(len(actors)):
+                    t1 = actors[i]
+                    r1 = THINGS_BY_ID[t1.type_id].radius
+                    for j in range(i + 1, len(actors)):
+                        t2 = actors[j]
+                        if not (t1.flags & t2.flags & 7):
+                            continue
+                        r2 = THINGS_BY_ID[t2.type_id].radius
+                        self.assertFalse(
+                            abs(t1.x - t2.x) < (r1 + r2) and abs(t1.y - t2.y) < (r1 + r2),
+                            f"{game}/{ls}: AABB overlap at ({t1.x},{t1.y}) vs ({t2.x},{t2.y})",
+                        )
+
+        self.assertGreater(diag_total, 0, "Expected at least one 45-degree diagonal corridor across Phase 9 layouts.")
+
+        # Teleport-linked satellite wing enabled vs disabled
+        for ls in ("dense_compound", "cross_bridge_fortress"):
+            on_wad = generate_wad(MapConfig(game="doom2", size="large", layout=ls, include_teleporters=True, seed=42))
+            self.assertTrue(validate_wad(on_wad.wad_bytes, game="doom2").ok)
+            on_md = on_wad.maps[0].map_data
+            self.assertGreater(on_md.stats.teleport_wings, 0, f"{ls}: expected satellite teleport wing")
+            self.assertTrue(
+                any(lk.get("satellite_link") and lk.get("bidirectional") for lk in on_md.teleporter_links),
+                f"{ls}: expected bidirectional satellite_link teleporter entry",
+            )
+
+            off_wad = generate_wad(MapConfig(game="doom2", size="large", layout=ls, include_teleporters=False, seed=42))
+            self.assertTrue(validate_wad(off_wad.wad_bytes, game="doom2").ok)
+            off_st = off_wad.maps[0].map_data.stats
+            self.assertEqual(off_st.teleport_wings, 0, f"{ls}: teleport_wings should be 0 when disabled")
+            self.assertEqual(off_st.teleporters, 0, f"{ls}: teleporters should be 0 when disabled")
+
+        # Explicit RoomOverride stamping for all 6 new monumental archetypes
+        base_gc = generate_wad(MapConfig(game="doom2", size="large", layout="grand_courtyard", seed=42))
+        anchor_id = next(r.room_id for r in base_gc.maps[0].map_data.rooms if r.role == "grand_plaza")
+        for role_name in (
+            "grand_plaza",
+            "concentric_ring",
+            "cross_bridge_hall",
+            "watchtower_court",
+            "flared_bastion",
+            "causeway_nave",
+        ):
+            ov_cfg = MapConfig(game="doom2", size="large", layout="grand_courtyard", seed=42)
+            ov_cfg.set_room_override(0, RoomOverride(room_id=anchor_id, role=role_name))
+            ov_wad = generate_wad(ov_cfg)
+            self.assertTrue(validate_wad(ov_wad.wad_bytes, game="doom2").ok, f"RoomOverride {role_name} invalid")
+            ov_rm = next(r for r in ov_wad.maps[0].map_data.rooms if r.room_id == anchor_id)
+            self.assertEqual(ov_rm.role, role_name)
+
 
 if __name__ == "__main__":
     unittest.main()

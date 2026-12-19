@@ -57,7 +57,17 @@ _THEME_TITLES: dict[str, tuple[str, ...]] = {
 }
 
 _VALID_SIZES = ("tiny", "small", "medium", "large", "huge")
-_VALID_LAYOUTS = ("dungeon", "tech_complex", "arena_hub", "labyrinth", "open_courtyard")
+_VALID_LAYOUTS = (
+    "dungeon",
+    "tech_complex",
+    "arena_hub",
+    "labyrinth",
+    "open_courtyard",
+    "grand_courtyard",
+    "concentric_citadel",
+    "cross_bridge_fortress",
+    "dense_compound",
+)
 _VALID_DENSITIES = ("none", "low", "medium", "high", "slaughter")
 _VALID_TIERS = ("low", "balanced", "heavy", "boss")
 

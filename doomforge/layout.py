@@ -33,6 +33,18 @@ class LayoutEdge:
     switch_bar_id: int | None = None
     bar_entry_room: int | None = None
     prefer_lift: bool = False
+    is_teleport: bool = False
+    prefer_diagonal: bool = False
+
+
+@dataclass
+class _MacroPlacement:
+    rooms: list[RoomMeta]
+    preferred_mst_edges: list[tuple[int, int, dict[str, bool]]] = field(default_factory=list)
+    blueprint_loop_edges: list[tuple[int, int, dict[str, bool]]] = field(default_factory=list)
+    preset_roles: dict[int, tuple[str, str]] = field(default_factory=dict)
+    satellite_room_ids: set[int] = field(default_factory=set)
+    anchor_room_ids: set[int] = field(default_factory=set)
 
 
 @dataclass
@@ -46,6 +58,7 @@ class LayoutPlan:
     secret_room_ids: list[int] = field(default_factory=list)
     switch_bar_rooms: dict[int, int] = field(default_factory=dict)  # bar_id -> switch_room_id
     edge_warnings: dict[str, str] = field(default_factory=dict)
+    satellite_room_ids: list[int] = field(default_factory=list)
 
 
 def _rooms_overlap(
@@ -293,27 +306,683 @@ def _place_rooms(config: MapConfig, rng: random.Random) -> list[RoomMeta]:
     return rooms
 
 
-def _build_mst(rooms: list[RoomMeta], rng: random.Random) -> list[LayoutEdge]:
+def _make_room(
+    rooms: list[RoomMeta],
+    gx0: int,
+    gy0: int,
+    w: int,
+    h: int,
+    *,
+    name: str | None = None,
+    role: str = "standard",
+) -> RoomMeta:
+    rid = len(rooms)
+    rm = RoomMeta(
+        room_id=rid,
+        name=name or f"Room {rid}",
+        role=role,
+        zone=0,
+        gx0=gx0,
+        gy0=gy0,
+        gx1=gx0 + w,
+        gy1=gy0 + h,
+    )
+    rooms.append(rm)
+    return rm
+
+
+def _can_place_in(
+    rooms: list[RoomMeta],
+    gx0: int,
+    gy0: int,
+    gx1: int,
+    gy1: int,
+    gap: int = 1,
+    parent_id: int | None = None,
+    exclude_ids: set[int] | None = None,
+) -> bool:
+    if gx0 < -280 or gy0 < -280 or gx1 > 280 or gy1 > 280:
+        return False
+    for r in rooms:
+        if exclude_ids and r.room_id in exclude_ids:
+            continue
+        req_gap = gap if (parent_id is None or r.room_id != parent_id) else 1
+        if _rooms_overlap(gx0, gy0, gx1, gy1, r.gx0, r.gy0, r.gx1, r.gy1, req_gap):
+            return False
+    return True
+
+
+def _close_neighbor_count(rooms: list[RoomMeta], rm: RoomMeta) -> int:
+    cnt = 0
+    for other in rooms:
+        if other.room_id == rm.room_id:
+            continue
+        g, ov = _shared_wall_metrics(rm, other)
+        if g <= 3 and ov >= 4:
+            cnt += 1
+    return cnt
+
+
+def _expand_organic_rooms(
+    rooms: list[RoomMeta],
+    target: int,
+    config: MapConfig,
+    rng: random.Random,
+    mp: _MacroPlacement,
+    *,
+    allow_diag_jumps: bool = True,
+) -> None:
+    """Expand remaining room slots organically around non-satellite rooms."""
+    wing_gap_base = 8 if config.corridor_width >= 192 else 7
+    dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+    diags = [(1, 1), (1, -1), (-1, 1), (-1, -1)]
+    attempts = 0
+    max_attempts = max(200, (target - len(rooms)) * 260)
+
+    while len(rooms) < target and attempts < max_attempts:
+        attempts += 1
+        eligible_parents = [r for r in rooms if r.room_id not in mp.satellite_room_ids]
+        if not eligible_parents:
+            break
+        parent = rng.choice(eligible_parents[max(0, len(eligible_parents) - 5):]) if rng.random() < 0.65 else rng.choice(eligible_parents)
+        w, h = _choose_room_size(rng, "tech_complex" if config.layout in ("dense_compound", "grand_courtyard") else "dungeon")
+
+        # Occasional 45-degree diagonally offset wing chamber
+        if allow_diag_jumps and len(rooms) >= 4 and rng.random() < 0.16:
+            sdx, sdy = rng.choice(diags)
+            off = rng.choice((5, 6, 7, 8))
+            nx0 = (parent.gx1 + off) if sdx > 0 else (parent.gx0 - off - w)
+            ny0 = (parent.gy1 + off) if sdy > 0 else (parent.gy0 - off - h)
+            nx0 &= ~1
+            ny0 &= ~1
+            if _can_place_in(rooms, nx0, ny0, nx0 + w, ny0 + h, gap=2):
+                _make_room(rooms, nx0, ny0, w, h)
+                continue
+
+        dx, dy = rng.choice(dirs)
+        is_wing_jump = rng.random() < 0.20 and len(rooms) >= 3
+        if is_wing_jump:
+            gap = rng.choice((wing_gap_base, wing_gap_base + 1))
+            margin_other = 2
+            stagger = rng.choice((-4, -2, 0, 2, 4))
+        else:
+            if _close_neighbor_count(rooms, parent) >= 3 and parent.room_id not in mp.anchor_room_ids:
+                continue
+            gap = 1 if rng.random() < 0.72 else rng.choice((2, 3))
+            margin_other = 1
+            stagger = rng.choice((-4, -2, 0, 2, 4, 6, -6))
+
+        if dx != 0:
+            nx0 = parent.gx1 + gap if dx > 0 else parent.gx0 - gap - w
+            ny0 = ((parent.gy0 + parent.gy1 - h) // 2 + stagger) & ~1
+            ov = min(ny0 + h, parent.gy1) - max(ny0, parent.gy0)
+        else:
+            ny0 = parent.gy1 + gap if dy > 0 else parent.gy0 - gap - h
+            nx0 = ((parent.gx0 + parent.gx1 - w) // 2 + stagger) & ~1
+            ov = min(nx0 + w, parent.gx1) - max(nx0, parent.gx0)
+
+        if ov < 6:
+            if dx != 0:
+                ny0 = ((parent.gy0 + parent.gy1 - h) // 2) & ~1
+                ov = min(ny0 + h, parent.gy1) - max(ny0, parent.gy0)
+            else:
+                nx0 = ((parent.gx0 + parent.gx1 - w) // 2) & ~1
+                ov = min(nx0 + w, parent.gx1) - max(nx0, parent.gx0)
+            if ov < 6:
+                continue
+
+        if _can_place_in(rooms, nx0, ny0, nx0 + w, ny0 + h, gap=margin_other, parent_id=parent.room_id):
+            _make_room(rooms, nx0, ny0, w, h)
+
+
+def _attach_satellite_wing(
+    rooms: list[RoomMeta],
+    host_room: RoomMeta,
+    config: MapConfig,
+    rng: random.Random,
+    mp: _MacroPlacement,
+    count: int = 3,
+) -> bool:
+    """Attach a detached 2-3 room satellite wing linked via a bidirectional teleport edge."""
+    if not config.include_teleporters or config.size in ("tiny", "small"):
+        return False
+    dirs = [(1, 0), (0, 1), (-1, 0), (0, -1)]
+    rng.shuffle(dirs)
+    sat_sizes = [(12, 12), (12, 10), (14, 12), (10, 12)]
+    max_x = max(r.gx1 for r in rooms)
+    min_x = min(r.gx0 for r in rooms)
+    max_y = max(r.gy1 for r in rooms)
+    min_y = min(r.gy0 for r in rooms)
+    for dx, dy in dirs:
+        off = rng.choice((14, 16, 18))
+        w0, h0 = rng.choice(sat_sizes)
+        if dx > 0:
+            gx0 = (max_x + off) & ~1
+            gy0 = ((host_room.gy0 + host_room.gy1 - h0) // 2) & ~1
+        elif dx < 0:
+            gx0 = (min_x - off - w0) & ~1
+            gy0 = ((host_room.gy0 + host_room.gy1 - h0) // 2) & ~1
+        elif dy > 0:
+            gx0 = ((host_room.gx0 + host_room.gx1 - w0) // 2) & ~1
+            gy0 = (max_y + off) & ~1
+        else:
+            gx0 = ((host_room.gx0 + host_room.gx1 - w0) // 2) & ~1
+            gy0 = (min_y - off - h0) & ~1
+
+        if not _can_place_in(rooms, gx0, gy0, gx0 + w0, gy0 + h0, gap=10):
+            continue
+
+        s0 = _make_room(rooms, gx0, gy0, w0, h0, name="Satellite Entry")
+        mp.satellite_room_ids.add(s0.room_id)
+        mp.preferred_mst_edges.append((host_room.room_id, s0.room_id, {"is_teleport": True}))
+
+        # Attach 1-2 tightly interlocking companion rooms (gap=1)
+        prev = s0
+        sat_dirs = [(dx, dy), (-dy, dx), (dy, -dx)]
+        for k in range(1, count):
+            placed = False
+            wk, hk = rng.choice(((12, 10), (10, 12), (10, 10), (12, 12)))
+            for sdx, sdy in sat_dirs:
+                if sdx != 0:
+                    nx0 = prev.gx1 + 1 if sdx > 0 else prev.gx0 - 1 - wk
+                    ny0 = ((prev.gy0 + prev.gy1 - hk) // 2) & ~1
+                else:
+                    ny0 = prev.gy1 + 1 if sdy > 0 else prev.gy0 - 1 - hk
+                    nx0 = ((prev.gx0 + prev.gx1 - wk) // 2) & ~1
+                if _can_place_in(rooms, nx0, ny0, nx0 + wk, ny0 + hk, gap=1, parent_id=prev.room_id):
+                    # Verify satellite wing stays well separated from main compound (>= 8 cells)
+                    too_close = any(
+                        r.room_id not in mp.satellite_room_ids
+                        and _rooms_overlap(nx0, ny0, nx0 + wk, ny0 + hk, r.gx0, r.gy0, r.gx1, r.gy1, 8)
+                        for r in rooms
+                    )
+                    if too_close:
+                        continue
+                    sk = _make_room(rooms, nx0, ny0, wk, hk, name=f"Satellite {k + 1}")
+                    mp.satellite_room_ids.add(sk.room_id)
+                    mp.preferred_mst_edges.append((prev.room_id, sk.room_id, {}))
+                    prev = sk
+                    placed = True
+                    break
+            if not placed:
+                break
+        return True
+    return False
+
+
+def _place_grand_courtyard(config: MapConfig, rng: random.Random) -> _MacroPlacement:
+    """Monumental Grand Plaza anchor with 3 parallel south rooms, 2x2 subdivided block, and feature wing."""
+    target = SIZE_ROOM_COUNTS[config.size]
+    rooms: list[RoomMeta] = []
+    mp = _MacroPlacement(rooms=rooms)
+
+    if config.size == "tiny":
+        pw, ph = 24, 24
+    elif config.size == "small":
+        pw, ph = 28, 26
+    else:
+        pw, ph = 32, 28
+    px0, py0 = -(pw // 2) & ~1, -(ph // 2) & ~1
+    plaza = _make_room(rooms, px0, py0, pw, ph, name="Grand Plaza", role="grand_plaza")
+    mp.preset_roles[plaza.room_id] = ("grand_plaza", "Grand Plaza")
+    mp.anchor_room_ids.add(plaza.room_id)
+
+    # Parallel southern facade rooms (3 on small+, 2 on tiny)
+    n_par = 2 if config.size == "tiny" else 3
+    sub_w = ((pw - (n_par - 1)) // n_par) & ~1
+    sub_w = max(8, min(10, sub_w))
+    total_w = n_par * sub_w + (n_par - 1)
+    start_x = (px0 + (pw - total_w) // 2) & ~1
+    sh = 10 if config.size == "tiny" else 12
+    sy0 = py0 - 1 - sh
+    par_ids: list[int] = []
+    for i in range(n_par):
+        rx0 = start_x + i * (sub_w + 1)
+        if _can_place_in(rooms, rx0, sy0, rx0 + sub_w, sy0 + sh, gap=1):
+            rm = _make_room(rooms, rx0, sy0, sub_w, sh, name=f"Court Entry {i + 1}")
+            par_ids.append(rm.room_id)
+            mp.preferred_mst_edges.append((plaza.room_id, rm.room_id, {}))
+    for i in range(len(par_ids) - 1):
+        mp.blueprint_loop_edges.append((par_ids[i], par_ids[i + 1], {}))
+
+    # Compact 2x2 4-quadrant subdivided block on East or West flank
+    if len(rooms) + 4 <= target and config.size != "tiny":
+        east = rng.random() < 0.5
+        bw = 10 if config.size in ("large", "huge") else 8
+        bh = 10 if config.size in ("large", "huge") else 8
+        bx_base = (plaza.gx1 + 1) if east else (plaza.gx0 - 1 - (2 * bw + 1))
+        by_base = (plaza.gy0 + (ph - (2 * bh + 1)) // 2) & ~1
+        q_ids: list[int] = []
+        for qi in range(2):
+            for qj in range(2):
+                qx0 = bx_base + qi * (bw + 1)
+                qy0 = by_base + qj * (bh + 1)
+                if _can_place_in(rooms, qx0, qy0, qx0 + bw, qy0 + bh, gap=1):
+                    rm = _make_room(rooms, qx0, qy0, bw, bh, name=f"Quad {qi * 2 + qj + 1}")
+                    q_ids.append(rm.room_id)
+        if len(q_ids) == 4:
+            entry_q = q_ids[0] if east else q_ids[2]
+            mp.preferred_mst_edges.append((plaza.room_id, entry_q, {}))
+            mp.preferred_mst_edges.append((q_ids[0], q_ids[1], {}))
+            mp.preferred_mst_edges.append((q_ids[0], q_ids[2], {}))
+            mp.preferred_mst_edges.append((q_ids[2], q_ids[3], {}))
+            mp.blueprint_loop_edges.append((q_ids[1], q_ids[3], {}))
+            # Second doorway into plaza for the adjacent quadrant
+            entry_q2 = q_ids[1] if east else q_ids[3]
+            mp.blueprint_loop_edges.append((plaza.room_id, entry_q2, {}))
+
+    # Symmetrical feature arena off North flank
+    if len(rooms) < target and config.size != "tiny":
+        feat_role = rng.choice(("watchtower_court", "flared_bastion"))
+        fw, fh = (20, 20) if feat_role == "watchtower_court" else (18, 18)
+        fx0 = (plaza.gx0 + (pw - fw) // 2) & ~1
+        fy0 = plaza.gy1 + 2
+        if _can_place_in(rooms, fx0, fy0, fx0 + fw, fy0 + fh, gap=1):
+            feat = _make_room(
+                rooms, fx0, fy0, fw, fh,
+                name="Watchtower Court" if feat_role == "watchtower_court" else "Flared Bastion",
+                role=feat_role,
+            )
+            mp.preset_roles[feat.room_id] = (feat_role, feat.name)
+            mp.preferred_mst_edges.append((plaza.room_id, feat.room_id, {}))
+
+    _expand_organic_rooms(rooms, target, config, rng, mp, allow_diag_jumps=True)
+    return mp
+
+
+def _place_concentric_citadel(config: MapConfig, rng: random.Random) -> _MacroPlacement:
+    """Monumental concentric octagonal ring arena with bilaterally symmetrical twin-loop shrine wing."""
+    target = SIZE_ROOM_COUNTS[config.size]
+    rooms: list[RoomMeta] = []
+    mp = _MacroPlacement(rooms=rooms)
+
+    if config.size == "tiny":
+        cw = ch = 24
+    elif config.size in ("small", "medium"):
+        cw = ch = 28
+    else:
+        cw = ch = 30
+    cx0, cy0 = -(cw // 2) & ~1, -(ch // 2) & ~1
+    ring = _make_room(rooms, cx0, cy0, cw, ch, name="Concentric Citadel", role="concentric_ring")
+    mp.preset_roles[ring.room_id] = ("concentric_ring", "Concentric Citadel")
+    mp.anchor_room_ids.add(ring.room_id)
+
+    # Bilaterally symmetrical twin-loop shrine wing along N or E axis (exact >=6-cell overlap with both galleries)
+    axis = rng.choice(("N", "E"))
+    if axis == "N":
+        vs = 8 if config.size == "tiny" else 10
+        vx0, vy0 = (ring.gx0 + (cw - vs) // 2) & ~1, ring.gy1 + 1
+        vest = _make_room(rooms, vx0, vy0, vs, vs, name="Twin Vestibule")
+        mp.preferred_mst_edges.append((ring.room_id, vest.room_id, {}))
+        lw, lh = (8, 10) if config.size == "tiny" else (10, 12)
+        left = _make_room(rooms, vest.gx0 - 1 - lw, vest.gy0, lw, lh, name="West Gallery")
+        right = _make_room(rooms, vest.gx1 + 1, vest.gy0, lw, lh, name="East Gallery")
+        mp.preferred_mst_edges.append((vest.room_id, left.room_id, {}))
+        mp.preferred_mst_edges.append((vest.room_id, right.room_id, {}))
+        sw, sh = (22, 14) if config.size == "tiny" else (24, 18)
+        sx0 = vest.gx0 - 7
+        sy0 = left.gy1 + 1
+        if _can_place_in(rooms, sx0, sy0, sx0 + sw, sy0 + sh, gap=1):
+            shrine_role = "flared_bastion" if (sw >= 18 and sh >= 18) else "octagon"
+            shrine = _make_room(rooms, sx0, sy0, sw, sh, name="Climax Shrine", role=shrine_role)
+            mp.preset_roles[shrine.room_id] = (shrine_role, "Climax Shrine")
+            mp.preferred_mst_edges.append((left.room_id, shrine.room_id, {}))
+            mp.blueprint_loop_edges.append((right.room_id, shrine.room_id, {}))
+    else:
+        vs = 8 if config.size == "tiny" else 10
+        vx0, vy0 = ring.gx1 + 1, (ring.gy0 + (ch - vs) // 2) & ~1
+        vest = _make_room(rooms, vx0, vy0, vs, vs, name="Twin Vestibule")
+        mp.preferred_mst_edges.append((ring.room_id, vest.room_id, {}))
+        lw, lh = (10, 8) if config.size == "tiny" else (12, 10)
+        left = _make_room(rooms, vest.gx0, vest.gy1 + 1, lw, lh, name="North Gallery")
+        right = _make_room(rooms, vest.gx0, vest.gy0 - 1 - lh, lw, lh, name="South Gallery")
+        mp.preferred_mst_edges.append((vest.room_id, left.room_id, {}))
+        mp.preferred_mst_edges.append((vest.room_id, right.room_id, {}))
+        sw, sh = (14, 22) if config.size == "tiny" else (18, 24)
+        sx0 = left.gx1 + 1
+        sy0 = vest.gy0 - 7
+        if _can_place_in(rooms, sx0, sy0, sx0 + sw, sy0 + sh, gap=1):
+            shrine_role = "flared_bastion" if (sw >= 18 and sh >= 18) else "octagon"
+            shrine = _make_room(rooms, sx0, sy0, sw, sh, name="Climax Shrine", role=shrine_role)
+            mp.preset_roles[shrine.room_id] = (shrine_role, "Climax Shrine")
+            mp.preferred_mst_edges.append((left.room_id, shrine.room_id, {}))
+            mp.blueprint_loop_edges.append((right.room_id, shrine.room_id, {}))
+
+    # Colonnaded causeway nave on the opposite cardinal face (medium+)
+    if config.size in ("medium", "large", "huge") and len(rooms) < target:
+        if axis == "N":
+            nw, nh = 16, 18
+            nx0 = (ring.gx0 + (cw - nw) // 2) & ~1
+            ny0 = ring.gy0 - 2 - nh
+        else:
+            nw, nh = 18, 16
+            nx0 = ring.gx0 - 2 - nw
+            ny0 = (ring.gy0 + (ch - nh) // 2) & ~1
+        if _can_place_in(rooms, nx0, ny0, nx0 + nw, ny0 + nh, gap=1):
+            nave = _make_room(rooms, nx0, ny0, nw, nh, name="Causeway Nave", role="causeway_nave")
+            mp.preset_roles[nave.room_id] = ("causeway_nave", "Causeway Nave")
+            mp.preferred_mst_edges.append((ring.room_id, nave.room_id, {}))
+
+    # Compact side chambers hugging remaining cardinal faces of central ring
+    for side in (("E", "W") if axis == "N" else ("N", "S")):
+        if len(rooms) >= target:
+            break
+        rw, rh = (12, 14) if side in ("E", "W") else (14, 12)
+        if side == "E":
+            rx0, ry0 = ring.gx1 + 1, (ring.gy0 + (ch - rh) // 2) & ~1
+        elif side == "W":
+            rx0, ry0 = ring.gx0 - 1 - rw, (ring.gy0 + (ch - rh) // 2) & ~1
+        elif side == "N":
+            rx0, ry0 = (ring.gx0 + (cw - rw) // 2) & ~1, ring.gy1 + 1
+        else:
+            rx0, ry0 = (ring.gx0 + (cw - rw) // 2) & ~1, ring.gy0 - 1 - rh
+        if _can_place_in(rooms, rx0, ry0, rx0 + rw, ry0 + rh, gap=1):
+            sr = _make_room(rooms, rx0, ry0, rw, rh)
+            mp.preferred_mst_edges.append((ring.room_id, sr.room_id, {}))
+
+    _expand_organic_rooms(rooms, target, config, rng, mp, allow_diag_jumps=True)
+    return mp
+
+
+def _place_cross_bridge_fortress(config: MapConfig, rng: random.Random) -> _MacroPlacement:
+    """Sunken cross-bridge hall with twin horseshoe basilica loop, watchtower court, diagonal flanks & optional satellite wing."""
+    target = SIZE_ROOM_COUNTS[config.size]
+    rooms: list[RoomMeta] = []
+    mp = _MacroPlacement(rooms=rooms)
+
+    if config.size == "tiny":
+        bw, bh = 22, 22
+    elif config.size == "small":
+        bw, bh = 26, 24
+    else:
+        bw, bh = 28, 26
+    bx0, by0 = -(bw // 2) & ~1, -(bh // 2) & ~1
+    hall = _make_room(rooms, bx0, by0, bw, bh, name="Cross-Bridge Hall", role="cross_bridge_hall")
+    mp.preset_roles[hall.room_id] = ("cross_bridge_hall", "Cross-Bridge Hall")
+    mp.anchor_room_ids.add(hall.room_id)
+
+    # Twin horseshoe loop on East flank -> Causeway Nave basilica (nh = bh - 4 ensures 8-cell overlap on both arms!)
+    arm_h = 10
+    arm_w = 10
+    arm_n = _make_room(rooms, hall.gx1 + 1, hall.gy1 - arm_h, arm_w, arm_h, name="North Horseshoe")
+    arm_s = _make_room(rooms, hall.gx1 + 1, hall.gy0, arm_w, arm_h, name="South Horseshoe")
+    mp.preferred_mst_edges.append((hall.room_id, arm_n.room_id, {}))
+    mp.blueprint_loop_edges.append((hall.room_id, arm_s.room_id, {}))
+
+    nw = 16 if config.size == "tiny" else 18
+    nh = bh - 4
+    nx0 = arm_n.gx1 + 1
+    ny0 = hall.gy0 + 2
+    if _can_place_in(rooms, nx0, ny0, nx0 + nw, ny0 + nh, gap=1):
+        n_role = "causeway_nave" if nw >= 18 and nh >= 16 else "pillar_hall"
+        nave = _make_room(rooms, nx0, ny0, nw, nh, name="Basilica Nave" if n_role == "causeway_nave" else "Basilica Hall", role=n_role)
+        if n_role == "causeway_nave":
+            mp.preset_roles[nave.room_id] = (n_role, nave.name)
+        mp.preferred_mst_edges.append((arm_n.room_id, nave.room_id, {}))
+        mp.preferred_mst_edges.append((arm_s.room_id, nave.room_id, {}))
+
+    # Opposite West flank: Watchtower Court or Flared Bastion
+    if config.size != "tiny" and len(rooms) < target:
+        w_role = "watchtower_court" if rng.random() < 0.6 else "flared_bastion"
+        ww, wh = (20, 20) if w_role == "watchtower_court" else (18, 18)
+        wx0 = hall.gx0 - 2 - ww
+        wy0 = (hall.gy0 + (bh - wh) // 2) & ~1
+        if _can_place_in(rooms, wx0, wy0, wx0 + ww, wy0 + wh, gap=1):
+            wc = _make_room(
+                rooms, wx0, wy0, ww, wh,
+                name="Watchtower Court" if w_role == "watchtower_court" else "Flared Bastion",
+                role=w_role,
+            )
+            mp.preset_roles[wc.room_id] = (w_role, wc.name)
+            mp.preferred_mst_edges.append((hall.room_id, wc.room_id, {}))
+
+    # Unobstructed symmetrical 45-degree Y-fork flank galleries off North face
+    if config.size != "tiny":
+        y_fork = (hall.gy1 + 8) & ~1
+        diag_specs = [
+            ((hall.gx0 - 10) & ~1, y_fork, 12, 12, "NW Flank Gallery"),
+            ((hall.gx1 - 2) & ~1, y_fork, 12, 12, "NE Flank Gallery"),
+        ]
+        for dx0, dy0, dw, dh, dname in diag_specs:
+            if len(rooms) >= target:
+                break
+            if _can_place_in(rooms, dx0, dy0, dx0 + dw, dy0 + dh, gap=2):
+                dr = _make_room(rooms, dx0, dy0, dw, dh, name=dname)
+                mp.preferred_mst_edges.append((hall.room_id, dr.room_id, {"prefer_diagonal": True}))
+
+    # Optional detached teleport satellite wing on medium+
+    sat_reserve = 3 if (config.include_teleporters and config.size in ("medium", "large", "huge")) else 0
+    _expand_organic_rooms(rooms, max(len(rooms), target - sat_reserve), config, rng, mp, allow_diag_jumps=True)
+    if sat_reserve > 0 and len(rooms) < target:
+        _attach_satellite_wing(rooms, hall, config, rng, mp, count=min(3, target - len(rooms)))
+    _expand_organic_rooms(rooms, target, config, rng, mp, allow_diag_jumps=True)
+    return mp
+
+
+def _place_dense_compound(config: MapConfig, rng: random.Random) -> _MacroPlacement:
+    """BSP-subdivided multi-room compound with 1-cell shared walls, diagonal bastion wing & optional teleport satellite."""
+    target = SIZE_ROOM_COUNTS[config.size]
+    rooms: list[RoomMeta] = []
+    mp = _MacroPlacement(rooms=rooms)
+
+    dims_map = {
+        "tiny": (26, 22),
+        "small": (34, 26),
+        "medium": (42, 32),
+        "large": (50, 38),
+        "huge": (58, 44),
+    }
+    fw, fh = dims_map[config.size]
+    sat_reserve = 3 if (config.include_teleporters and config.size in ("medium", "large", "huge")) else 0
+    feat_reserve = 1 if config.size != "tiny" else 0
+    bsp_target = max(4, target - sat_reserve - feat_reserve)
+
+    # Start with single rectangle and BSP-split along longer axis with 1-cell solid partition wall
+    rects: list[tuple[int, int, int, int]] = [(-(fw // 2) & ~1, -(fh // 2) & ~1, fw, fh)]
+    keep_focal_idx = 0
+    guard = 0
+    while len(rects) < bsp_target and guard < 200:
+        guard += 1
+        # Split the largest rectangle first (skip keeping a focal hall only after we have >= 4 rooms)
+        splittable = []
+        for idx, (rx, ry, rw, rh) in enumerate(rects):
+            if rw >= 18 or rh >= 18:
+                splittable.append((rw * rh, idx))
+        if not splittable:
+            break
+        splittable.sort(reverse=True)
+        # Preserve one focal hall (>= 18x16) unsplit once we already have several partitioned blocks
+        chosen_idx = splittable[0][1]
+        if len(rects) >= 4 and len(splittable) >= 2:
+            rx0, ry0, rw0, rh0 = rects[splittable[0][1]]
+            if rw0 >= 18 and rh0 >= 16 and rw0 <= 24 and rh0 <= 22:
+                chosen_idx = splittable[1][1]
+        rx, ry, rw, rh = rects[chosen_idx]
+        split_x = (rw > rh) if rw != rh else rng.random() < 0.5
+        if split_x and rw < 18:
+            split_x = False
+        elif not split_x and rh < 18:
+            split_x = True
+
+        if split_x:
+            if rw < 18:
+                break
+            valid_w1 = [w1 for w1 in range(8, rw - 8, 2) if (rw - 1 - w1) >= 8]
+            if not valid_w1:
+                break
+            mid = rw // 2
+            valid_w1.sort(key=lambda v: abs(v - mid))
+            w1 = rng.choice(valid_w1[:3])
+            w2 = rw - 1 - w1
+            if w1 < 8 or w2 < 8:
+                break
+            rects.pop(chosen_idx)
+            rects.append((rx, ry, w1, rh))
+            rects.append((rx + w1 + 1, ry, w2, rh))
+        else:
+            if rh < 18:
+                break
+            valid_h1 = [h1 for h1 in range(8, rh - 8, 2) if (rh - 1 - h1) >= 8]
+            if not valid_h1:
+                break
+            mid = rh // 2
+            valid_h1.sort(key=lambda v: abs(v - mid))
+            h1 = rng.choice(valid_h1[:3])
+            h2 = rh - 1 - h1
+            if h1 < 8 or h2 < 8:
+                break
+            rects.pop(chosen_idx)
+            rects.append((rx, ry, rw, h1))
+            rects.append((rx, ry + h1 + 1, rw, h2))
+
+    for idx, (rx, ry, rw, rh) in enumerate(rects):
+        rm = _make_room(rooms, rx, ry, rw, rh, name=f"Block {idx + 1}")
+        if idx == keep_focal_idx:
+            pass
+
+    # Promote largest compound room to a focal courtyard/bastion/nave
+    if rooms:
+        largest = max(rooms, key=lambda r: (r.width_cells * r.height_cells))
+        if largest.width_cells >= 18 and largest.height_cells >= 18:
+            frole = rng.choice(("watchtower_court", "flared_bastion")) if (largest.width_cells >= 20 and largest.height_cells >= 20) else "flared_bastion"
+            fname = "Watchtower Court" if frole == "watchtower_court" else "Flared Bastion"
+            largest.role = frole
+            largest.name = fname
+            mp.preset_roles[largest.room_id] = (frole, fname)
+            mp.anchor_room_ids.add(largest.room_id)
+        elif (largest.width_cells >= 18 and largest.height_cells >= 16) or (largest.width_cells >= 16 and largest.height_cells >= 18):
+            largest.role = "causeway_nave"
+            largest.name = "Central Nave"
+            mp.preset_roles[largest.room_id] = ("causeway_nave", "Central Nave")
+            mp.anchor_room_ids.add(largest.room_id)
+
+    # Seed dense shared-wall adjacency loops inside the compound
+    for i in range(len(rooms)):
+        for j in range(i + 1, len(rooms)):
+            g, ov = _shared_wall_metrics(rooms[i], rooms[j])
+            if g <= 2 and ov >= 6 and rng.random() < 0.65:
+                mp.blueprint_loop_edges.append((i, j, {}))
+
+    # Attach 1 exterior architectural bastion across a 45-degree diagonal connector
+    if config.size != "tiny" and len(rooms) < target:
+        c_max_x = max(r.gx1 for r in rooms)
+        c_max_y = max(r.gy1 for r in rooms)
+        c_min_x = min(r.gx0 for r in rooms)
+        c_min_y = min(r.gy0 for r in rooms)
+        bw, bh = 18, 18
+        diag_cands = [
+            (c_max_x + 6, c_max_y + 6, max(rooms, key=lambda r: r.gx1 + r.gy1)),
+            (c_min_x - 6 - bw, c_max_y + 6, max(rooms, key=lambda r: -r.gx0 + r.gy1)),
+            (c_max_x + 6, c_min_y - 6 - bh, max(rooms, key=lambda r: r.gx1 - r.gy0)),
+            (c_min_x - 6 - bw, c_min_y - 6 - bh, max(rooms, key=lambda r: -r.gx0 - r.gy0)),
+        ]
+        rng.shuffle(diag_cands)
+        for bx0, by0, corner_rm in diag_cands:
+            bx0 &= ~1
+            by0 &= ~1
+            if _can_place_in(rooms, bx0, by0, bx0 + bw, by0 + bh, gap=2):
+                bast = _make_room(rooms, bx0, by0, bw, bh, name="Outer Bastion", role="flared_bastion")
+                mp.preset_roles[bast.room_id] = ("flared_bastion", "Outer Bastion")
+                mp.preferred_mst_edges.append((corner_rm.room_id, bast.room_id, {"prefer_diagonal": True}))
+                break
+
+    # Optional detached teleport-linked satellite wing
+    if sat_reserve > 0 and rooms and len(rooms) < target:
+        host = max((r for r in rooms if r.room_id not in mp.satellite_room_ids), key=lambda r: r.width_cells * r.height_cells)
+        _attach_satellite_wing(rooms, host, config, rng, mp, count=min(3, target - len(rooms)))
+
+    _expand_organic_rooms(rooms, target, config, rng, mp, allow_diag_jumps=True)
+    return mp
+
+
+def _place_rooms_macro(config: MapConfig, rng: random.Random) -> _MacroPlacement:
+    if config.layout == "grand_courtyard":
+        return _place_grand_courtyard(config, rng)
+    if config.layout == "concentric_citadel":
+        return _place_concentric_citadel(config, rng)
+    if config.layout == "cross_bridge_fortress":
+        return _place_cross_bridge_fortress(config, rng)
+    if config.layout == "dense_compound":
+        return _place_dense_compound(config, rng)
+    return _MacroPlacement(rooms=_place_rooms(config, rng))
+
+
+def _build_mst(
+    rooms: list[RoomMeta],
+    rng: random.Random,
+    preferred_edges: list[tuple[int, int, dict[str, bool]]] | None = None,
+    satellite_ids: set[int] | None = None,
+    allow_teleport: bool = True,
+) -> list[LayoutEdge]:
     n = len(rooms)
     if n <= 1:
         return []
-    visited = {0}
+    sat = satellite_ids or set()
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> bool:
+        ra, rb = find(a), find(b)
+        if ra == rb:
+            return False
+        parent[rb] = ra
+        return True
+
     edges: list[LayoutEdge] = []
-    while len(visited) < n:
-        best_pair: tuple[int, int] | None = None
-        best_cost = float("inf")
-        for u in visited:
-            for v in range(n):
-                if v in visited:
+    if preferred_edges:
+        for u, v, flags in preferred_edges:
+            if u == v or not (0 <= u < n and 0 <= v < n):
+                continue
+            is_tp = bool(flags.get("is_teleport", False)) and allow_teleport
+            is_diag = bool(flags.get("prefer_diagonal", False))
+            if is_diag and not is_tp:
+                ru, rv = rooms[u], rooms[v]
+                ux, uy = (ru.gx0 + ru.gx1) * 0.5, (ru.gy0 + ru.gy1) * 0.5
+                vx, vy = (rv.gx0 + rv.gx1) * 0.5, (rv.gy0 + rv.gy1) * 0.5
+                blocked_by_other = False
+                for s_idx in range(1, 8):
+                    t = s_idx / 8.0
+                    sx = ux + (vx - ux) * t
+                    sy = uy + (vy - uy) * t
+                    for k, rk in enumerate(rooms):
+                        if k == u or k == v:
+                            continue
+                        if rk.gx0 - 1 <= sx <= rk.gx1 + 1 and rk.gy0 - 1 <= sy <= rk.gy1 + 1:
+                            blocked_by_other = True
+                            break
+                    if blocked_by_other:
+                        break
+                if blocked_by_other:
                     continue
-                d = _room_center_dist(rooms[u], rooms[v]) + rng.uniform(0.0, 2.5)
+            if union(u, v):
+                edges.append(LayoutEdge(a=u, b=v, is_mst=True, is_teleport=is_tp, prefer_diagonal=is_diag))
+
+    # Connect remaining components with minimum cost (avoid non-teleport bridges into satellites)
+    while len({find(i) for i in range(n)}) > 1:
+        best_pair: tuple[int, int, bool] | None = None
+        best_cost = float("inf")
+        for u in range(n):
+            fu = find(u)
+            for v in range(u + 1, n):
+                if fu == find(v):
+                    continue
+                cross_sat = (u in sat) != (v in sat)
+                if cross_sat and sat:
+                    d = 100_000.0 + _room_center_dist(rooms[u], rooms[v])
+                else:
+                    d = _room_center_dist(rooms[u], rooms[v]) + rng.uniform(0.0, 2.5)
                 if d < best_cost:
                     best_cost = d
-                    best_pair = (u, v)
+                    best_pair = (u, v, cross_sat and allow_teleport)
         assert best_pair is not None
-        u, v = best_pair
-        visited.add(v)
-        edges.append(LayoutEdge(a=u, b=v, is_mst=True))
+        u, v, is_tp = best_pair
+        union(u, v)
+        edges.append(LayoutEdge(a=u, b=v, is_mst=True, is_teleport=is_tp))
     return edges
 
 
@@ -368,15 +1037,38 @@ def _assign_start_exit_and_zones(
     mst_edges: list[LayoutEdge],
     config: MapConfig,
     rng: random.Random,
+    anchor_room_ids: set[int] | None = None,
+    satellite_ids: set[int] | None = None,
 ) -> tuple[int, int, dict[str, int], int]:
     """Select start/exit rooms and partition MST into K+1 single-bridge progression zones."""
     n = len(rooms)
     adj = _tree_adj(n, mst_edges)
+    anchors = anchor_room_ids or set()
+    sat = satellite_ids or set()
 
-    if config.layout == "arena_hub":
-        # Start in an outer room or keep hub central in zone 0; pick farthest room as exit
-        start_id, _ = _farthest_node(adj, 0)
-        exit_id, spine = _farthest_node(adj, start_id)
+    def _dist_map(src: int) -> dict[int, int]:
+        dist: dict[int, int] = {src: 0}
+        q = deque([src])
+        while q:
+            u = q.popleft()
+            for v in adj[u]:
+                if v not in dist:
+                    dist[v] = dist[u] + 1
+                    q.append(v)
+        return dist
+
+    if config.layout in ("arena_hub", "grand_courtyard", "concentric_citadel", "cross_bridge_fortress") or anchors:
+        d0 = _dist_map(0)
+        start_cands = [r.room_id for r in rooms if r.room_id not in sat and r.room_id not in anchors]
+        if not start_cands:
+            start_cands = [r.room_id for r in rooms if r.room_id not in anchors] or [0]
+        start_id = max(start_cands, key=lambda rid: d0.get(rid, 0))
+        ds = _dist_map(start_id)
+        exit_cands = [r.room_id for r in rooms if r.room_id != start_id and r.room_id not in sat and r.room_id not in anchors]
+        if not exit_cands:
+            exit_cands = [r.room_id for r in rooms if r.room_id != start_id and r.room_id not in anchors] or [r.room_id for r in rooms if r.room_id != start_id] or [start_id]
+        exit_id = max(exit_cands, key=lambda rid: ds.get(rid, 0))
+        spine = _bfs_path(adj, start_id, exit_id)
     else:
         # Diameter endpoints make great Start and Exit rooms
         end_a, _ = _farthest_node(adj, 0)
@@ -390,25 +1082,36 @@ def _assign_start_exit_and_zones(
             r.zone = 0
         return start_id, exit_id, {}, 0
 
-    # Pick K evenly-spaced bridge edges along the spine from start to exit
-    spine_edge_count = len(spine) - 1
-    chosen_indices: list[int] = []
-    for k in range(eff_keys):
-        idx = int(round((k + 1) * spine_edge_count / (eff_keys + 1)))
-        idx = max(0, min(spine_edge_count - 1, idx))
-        if chosen_indices and idx <= chosen_indices[-1]:
-            idx = chosen_indices[-1] + 1
-        if idx >= spine_edge_count:
-            break
-        chosen_indices.append(idx)
-
-    # Re-adjust backwards if bumped past end
-    eff_keys = len(chosen_indices)
     edge_lookup: dict[tuple[int, int], LayoutEdge] = {}
     for e in mst_edges:
         edge_lookup[(e.a, e.b)] = e
         edge_lookup[(e.b, e.a)] = e
 
+    # Pick K evenly-spaced non-teleport bridge edges along the spine from start to exit
+    spine_edge_count = len(spine) - 1
+    eligible_spine = [
+        idx for idx in range(spine_edge_count)
+        if not edge_lookup[(spine[idx], spine[idx + 1])].is_teleport
+    ]
+    eff_keys = min(eff_keys, len(eligible_spine))
+    if eff_keys == 0:
+        for r in rooms:
+            r.zone = 0
+        return start_id, exit_id, {}, 0
+
+    chosen_indices: list[int] = []
+    for k in range(eff_keys):
+        pos = int(round((k + 1) * len(eligible_spine) / (eff_keys + 1))) - 1
+        pos = max(0, min(len(eligible_spine) - 1, pos))
+        idx = eligible_spine[pos]
+        if chosen_indices and idx <= chosen_indices[-1]:
+            nxt = next((si for si in eligible_spine if si > chosen_indices[-1]), None)
+            if nxt is None:
+                break
+            idx = nxt
+        chosen_indices.append(idx)
+
+    eff_keys = len(chosen_indices)
     bridge_pairs: set[frozenset[int]] = set()
     active_colors = KEY_COLORS[:eff_keys]
     for i, s_idx in enumerate(chosen_indices):
@@ -434,7 +1137,7 @@ def _assign_start_exit_and_zones(
         r.zone = zone_map.get(r.room_id, 0)
 
     # Place key i inside zone i (so player acquires key before crossing bridge to zone i+1)
-    # Prefer side/leaf rooms away from start & exit for engaging exploration!
+    # Prefer side/leaf rooms away from start, exit, and centerpiece anchors!
     spine_set = set(spine)
     keys_placed: dict[str, int] = {}
     for i, color in enumerate(active_colors):
@@ -447,9 +1150,9 @@ def _assign_start_exit_and_zones(
             candidates = [r for r in rooms if r.zone == i and r.room_id != exit_id]
         if not candidates:
             candidates = [r for r in rooms if r.zone == i]
-        # Rank: prefer off-spine leaves, then off-spine, then farthest from bridge
         candidates.sort(
             key=lambda r: (
+                1 if r.room_id in anchors else 0,
                 0 if len(adj[r.room_id]) == 1 and r.room_id not in spine_set else
                 1 if r.room_id not in spine_set else 2,
                 -len(adj[r.room_id]),
@@ -538,7 +1241,7 @@ def _assign_switch_bars(
 
     candidates = [
         e for e in mst_edges
-        if e.key_color is None and not e.is_secret and e.switch_bar_id is None
+        if e.key_color is None and not e.is_secret and not e.is_teleport and e.switch_bar_id is None
     ]
     # Prefer unlocked spine edges or edges connected to key/exit rooms for dramatic bar gates
     candidates.sort(
@@ -608,7 +1311,7 @@ def _mark_lift_edges(
     if not config.include_lifts or config.verticality == "flat":
         return
     rooms_by_id = {r.room_id: r for r in rooms}
-    eligible = [e for e in mst_edges if not e.is_secret]
+    eligible = [e for e in mst_edges if not e.is_secret and not e.is_teleport and not e.prefer_diagonal]
     # Prefer long wing connectors so lifts land inside dedicated shafts instead of 1-cell archways
     def _lift_rank(e: LayoutEdge) -> tuple[int, int, float]:
         gap, ov = _shared_wall_metrics(rooms_by_id[e.a], rooms_by_id[e.b])
@@ -651,15 +1354,40 @@ def _add_same_zone_loops(
     edges: list[LayoutEdge],
     config: MapConfig,
     rng: random.Random,
+    blueprint_loop_edges: list[tuple[int, int, dict[str, bool]]] | None = None,
+    satellite_ids: set[int] | None = None,
 ) -> None:
-    if config.loop_factor <= 0.0:
-        return
     sub_zones = _compute_subzones(rooms, edges)
     existing = {frozenset((e.a, e.b)) for e in edges}
-    candidates: list[tuple[int, float, int, int]] = []
+    sat = satellite_ids or set()
     n = len(rooms)
+
+    # First honor authored symmetrical / subdivided blueprint loop edges within the same sub-zone
+    if blueprint_loop_edges:
+        for u, v, flags in blueprint_loop_edges:
+            if u == v or not (0 <= u < n and 0 <= v < n):
+                continue
+            if frozenset((u, v)) in existing:
+                continue
+            if (u in sat) != (v in sat):
+                continue
+            if sub_zones[rooms[u].room_id] != sub_zones[rooms[v].room_id]:
+                continue
+            edges.append(
+                LayoutEdge(
+                    a=u, b=v, is_mst=False, is_loop=True,
+                    prefer_diagonal=bool(flags.get("prefer_diagonal", False)),
+                )
+            )
+            existing.add(frozenset((u, v)))
+
+    if config.loop_factor <= 0.0:
+        return
+    candidates: list[tuple[int, float, int, int]] = []
     for i in range(n):
         for j in range(i + 1, n):
+            if (i in sat) != (j in sat):
+                continue  # NEVER bridge void gaps into detached teleport satellite wings!
             if sub_zones[rooms[i].room_id] != sub_zones[rooms[j].room_id]:
                 continue  # NEVER bypass a key lock OR switch-bar gate!
             if frozenset((i, j)) in existing:
@@ -693,8 +1421,10 @@ def _assign_room_roles(
     config: MapConfig,
     rng: random.Random,
     map_index: int = 0,
+    preset_roles: dict[int, tuple[str, str]] | None = None,
 ) -> None:
     key_rooms = set(keys_placed.values())
+    preset_map = preset_roles or {}
     setpiece_count = 0
     role_counts: dict[str, int] = {}
     used_names: set[str] = set()
@@ -723,6 +1453,18 @@ def _assign_room_roles(
             pool = ["Overlook Hall", "Gallery Deck", "Upper Promenade"]
         elif role == "boss_arena":
             return "Boss Arena"
+        elif role == "grand_plaza":
+            pool = ["Grand Plaza", "Great Courtyard", "Citadel Yard"]
+        elif role == "concentric_ring":
+            pool = ["Concentric Citadel", "Ring Arena", "Sanctum Ring"]
+        elif role == "cross_bridge_hall":
+            pool = ["Cross-Bridge Hall", "Canyon Span", "Causeway Crossing"]
+        elif role == "watchtower_court":
+            pool = ["Watchtower Court", "Bastion Yard", "Keep Courtyard"]
+        elif role == "flared_bastion":
+            pool = ["Flared Bastion", "Trapezoid Keep", "Iron Prow"]
+        elif role == "causeway_nave":
+            pool = ["Causeway Nave", "Pillared Basilica", "Procession Hall"]
         elif role == "courtyard":
             pool = ["Courtyard", "Sky Atrium", "Outer Yard", "Central Plaza"]
         elif role == "hazard_chamber":
@@ -753,6 +1495,19 @@ def _assign_room_roles(
         elif config.layout == "arena_hub" and r.room_id == 0:
             r.role = "hub"
             r.name = "Central Hub"
+        elif r.room_id in preset_map and preset_map[r.room_id][0] in compatible_roles_for_room(r.width_cells, r.height_cells):
+            p_role, p_name = preset_map[r.room_id]
+            r.role = p_role
+            r.name = p_name
+            used_names.add(p_name)
+            role_counts[r.role] = role_counts.get(r.role, 0) + 1
+            if r.role in (
+                "tiered_arena", "spiral_tower", "nukage_bridge", "computer_lab",
+                "overlook_hall", "boss_arena",
+                "grand_plaza", "concentric_ring", "cross_bridge_hall",
+                "watchtower_court", "flared_bastion", "causeway_nave",
+            ):
+                setpiece_count += 1
         else:
             options: list[str] = ["standard", "standard", "standard"]
             setpiece_opts: list[str] = []
@@ -776,6 +1531,12 @@ def _assign_room_roles(
                         setpiece_opts.append("spiral_tower")
                     if role_counts.get("overlook_hall", 0) < 2:
                         setpiece_opts.append("overlook_hall")
+                if ((r.width_cells >= 18 and r.height_cells >= 16) or (r.width_cells >= 16 and r.height_cells >= 18)) and role_counts.get("causeway_nave", 0) < 1:
+                    setpiece_opts.append("causeway_nave")
+                if r.width_cells >= 18 and r.height_cells >= 18 and role_counts.get("flared_bastion", 0) < 1:
+                    setpiece_opts.append("flared_bastion")
+                if config.include_outdoor and r.width_cells >= 20 and r.height_cells >= 20 and role_counts.get("watchtower_court", 0) < 1:
+                    setpiece_opts.append("watchtower_court")
                 if config.include_hazards and r.width_cells >= 14 and r.height_cells >= 14 and role_counts.get("nukage_bridge", 0) < 2:
                     setpiece_opts.append("nukage_bridge")
                 if r.width_cells >= 12 and r.height_cells >= 12 and role_counts.get("computer_lab", 0) < 2:
@@ -799,13 +1560,42 @@ def _assign_room_roles(
             if r.role == "boss_arena":
                 r.is_boss_arena = True
 
-            if r.role in ("tiered_arena", "spiral_tower", "nukage_bridge", "computer_lab", "overlook_hall", "boss_arena"):
+            if r.role in (
+                "tiered_arena", "spiral_tower", "nukage_bridge", "computer_lab",
+                "overlook_hall", "boss_arena",
+                "grand_plaza", "concentric_ring", "cross_bridge_hall",
+                "watchtower_court", "flared_bastion", "causeway_nave",
+            ):
                 setpiece_count += 1
 
         # Apply feature flags
         if r.role == "courtyard":
             r.is_outdoor = True
             r.has_pillars = config.include_pillars and rng.random() < 0.45
+        elif r.role == "grand_plaza":
+            r.is_outdoor = True
+            r.is_octagon = False
+            r.has_pillars = False
+        elif r.role == "watchtower_court":
+            r.is_outdoor = True
+            r.is_octagon = False
+            r.has_pillars = False
+        elif r.role == "concentric_ring":
+            r.is_outdoor = config.include_outdoor and rng.random() < 0.35
+            r.is_octagon = False
+            r.has_pillars = False
+        elif r.role == "cross_bridge_hall":
+            r.is_outdoor = config.include_outdoor and rng.random() < 0.25
+            r.is_octagon = False
+            r.has_pillars = False
+        elif r.role == "flared_bastion":
+            r.is_outdoor = config.include_outdoor and rng.random() < 0.30
+            r.is_octagon = False
+            r.has_pillars = False
+        elif r.role == "causeway_nave":
+            r.is_outdoor = False
+            r.is_octagon = False
+            r.has_pillars = False
         elif r.role == "arena":
             r.is_outdoor = config.include_outdoor and rng.random() < 0.45
             r.is_octagon = config.include_octagons and r.width_cells >= 14 and r.height_cells >= 14 and rng.random() < 0.5
@@ -1096,7 +1886,7 @@ def _apply_room_overrides(
             r.has_pillars = False
             r.has_hazard = False
             r.is_boss_arena = (r.role == "boss_arena")
-            if r.role == "courtyard":
+            if r.role in ("courtyard", "grand_plaza", "watchtower_court"):
                 r.is_outdoor = True
             elif r.role == "octagon":
                 r.is_octagon = True
@@ -1112,11 +1902,16 @@ def _apply_room_overrides(
         elif ov.theme_name is not None and r.role in ("computer_lab", "nukage_bridge"):
             r.name = _role_display_name(r.role, r.theme_name)
 
-        if ov.is_outdoor is not None and r.role not in ("secret", "spiral_tower"):
+        _self_struct = (
+            "secret", "spiral_tower", "nukage_bridge", "overlook_hall", "boss_arena",
+            "grand_plaza", "concentric_ring", "cross_bridge_hall",
+            "watchtower_court", "flared_bastion", "causeway_nave",
+        )
+        if ov.is_outdoor is not None and r.role not in ("secret", "spiral_tower", "causeway_nave"):
             r.is_outdoor = bool(ov.is_outdoor)
-        if ov.has_pillars is not None and not r.is_boss_arena and r.role not in ("secret", "spiral_tower", "nukage_bridge", "overlook_hall", "boss_arena"):
+        if ov.has_pillars is not None and not r.is_boss_arena and r.role not in _self_struct:
             r.has_pillars = bool(ov.has_pillars)
-        if ov.is_octagon is not None and not r.is_boss_arena and r.role not in ("secret", "spiral_tower", "nukage_bridge", "computer_lab", "overlook_hall", "boss_arena"):
+        if ov.is_octagon is not None and not r.is_boss_arena and r.role not in (_self_struct + ("computer_lab",)):
             r.is_octagon = bool(ov.is_octagon)
         if ov.custom_name:
             r.name = ov.custom_name.strip()
@@ -1149,7 +1944,7 @@ def _apply_edge_overrides_layout(
         return True
 
     for e in target_edges:
-        if e.is_secret:
+        if e.is_secret or e.is_teleport:
             continue
         ek = canonical_edge_key(e.a, e.b)
         ov = edge_overrides.get(ek)
@@ -1366,10 +2161,22 @@ def generate_layout(
     e_ov = edge_overrides if edge_overrides is not None else config.edge_overrides
     edge_warnings: dict[str, str] = {}
 
-    rooms = _place_rooms(config, rng)
-    mst_edges = _build_mst(rooms, rng)
+    mp = _place_rooms_macro(config, rng)
+    rooms = mp.rooms
+    mst_edges = _build_mst(
+        rooms,
+        rng,
+        preferred_edges=mp.preferred_mst_edges,
+        satellite_ids=mp.satellite_room_ids,
+        allow_teleport=config.include_teleporters,
+    )
     start_id, exit_id, keys_placed, max_zone = _assign_start_exit_and_zones(
-        rooms, mst_edges, config, rng
+        rooms,
+        mst_edges,
+        config,
+        rng,
+        anchor_room_ids=mp.anchor_room_ids,
+        satellite_ids=mp.satellite_room_ids,
     )
     switch_bar_rooms = _assign_switch_bars(
         rooms, mst_edges, start_id, exit_id, keys_placed, config, rng
@@ -1380,14 +2187,31 @@ def generate_layout(
             rooms, mst_edges, mst_edges, start_id, exit_id, keys_placed, switch_bar_rooms, e_ov, edge_warnings
         )
     edges = list(mst_edges)
-    _add_same_zone_loops(rooms, edges, config, rng)
+    _add_same_zone_loops(
+        rooms,
+        edges,
+        config,
+        rng,
+        blueprint_loop_edges=mp.blueprint_loop_edges,
+        satellite_ids=mp.satellite_room_ids,
+    )
     if e_ov:
         loop_edges = [e for e in edges if e.is_loop]
         if loop_edges:
             _apply_edge_overrides_layout(
                 rooms, loop_edges, edges, start_id, exit_id, keys_placed, switch_bar_rooms, e_ov, edge_warnings
             )
-    _assign_room_roles(rooms, start_id, exit_id, keys_placed, max_zone, config, d_rng, map_index=map_index)
+    _assign_room_roles(
+        rooms,
+        start_id,
+        exit_id,
+        keys_placed,
+        max_zone,
+        config,
+        d_rng,
+        map_index=map_index,
+        preset_roles=mp.preset_roles,
+    )
     secret_ids = _attach_secret_rooms(rooms, edges, config, rng)
     if config.enabled_prefabs:
         _apply_prefabs_to_rooms(rooms, config, r_ov, d_rng)
@@ -1403,6 +2227,7 @@ def generate_layout(
         secret_room_ids=secret_ids,
         switch_bar_rooms=switch_bar_rooms,
         edge_warnings=edge_warnings,
+        satellite_room_ids=sorted(mp.satellite_room_ids),
     )
     if not verify_solvability(plan):
         raise RuntimeError("Generated layout failed BFS solvability check.")

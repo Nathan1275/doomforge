@@ -44,6 +44,18 @@ def _room_color_for_sheet(rm: RoomMeta, map_data: MapData, heatmap_mode: str) ->
         return "#2c3c54"
     if rm.role == "overlook_hall":
         return "#33475e"
+    if rm.role == "grand_plaza":
+        return "#3e5949"
+    if rm.role == "concentric_ring":
+        return "#4c3857"
+    if rm.role == "cross_bridge_hall":
+        return "#324957"
+    if rm.role == "watchtower_court":
+        return "#405445"
+    if rm.role == "flared_bastion":
+        return "#473c4f"
+    if rm.role == "causeway_nave":
+        return "#37435c"
     if rm.role == "boss_arena" or rm.is_boss_arena:
         return "#522129"
     if rm.is_outdoor:

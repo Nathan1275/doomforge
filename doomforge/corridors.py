@@ -28,7 +28,9 @@ class CorridorStrip:
     room_b_id: int = 0
     step_heights: list[int] = field(default_factory=list)  # floor_h per slice
     slice_ceils: list[int] = field(default_factory=list)   # ceil_h per slice
-    connection_type: str = "corridor"  # archway, threshold, foyer, corridor
+    connection_type: str = "corridor"  # archway, threshold, foyer, corridor, diagonal
+    is_diagonal: bool = False
+    diag_triangles: list[tuple[tuple[int, int], str, int]] = field(default_factory=list)  # ((gx, gy), tri_kind, slice_idx)
 
 
 @dataclass
@@ -142,14 +144,19 @@ def assign_room_elevations(
             locked_floor_ids.add(r.room_id)
 
         if ov is not None and ov.ceil_delta is not None:
-            min_cd = 224 if (r.role == "boss_arena" or r.is_boss_arena) else (192 if r.role in ("spiral_tower", "overlook_hall") else 128)
+            if r.role == "boss_arena" or r.is_boss_arena or r.role in ("grand_plaza", "concentric_ring", "cross_bridge_hall", "watchtower_court"):
+                min_cd = 224
+            elif r.role in ("spiral_tower", "overlook_hall", "flared_bastion", "causeway_nave"):
+                min_cd = 192
+            else:
+                min_cd = 128
             r.ceil_h = r.floor_h + max(ov.ceil_delta, min_cd)
             locked_ceil_ids.add(r.room_id)
-        elif r.is_outdoor:
+        elif r.is_outdoor or r.role in ("grand_plaza", "watchtower_court"):
             r.ceil_h = r.floor_h + 256
-        elif r.role == "boss_arena" or r.is_boss_arena:
+        elif r.role == "boss_arena" or r.is_boss_arena or r.role in ("concentric_ring", "cross_bridge_hall"):
             r.ceil_h = r.floor_h + 224
-        elif r.role in ("arena", "hub", "tiered_arena", "overlook_hall"):
+        elif r.role in ("arena", "hub", "tiered_arena", "overlook_hall", "flared_bastion", "causeway_nave"):
             r.ceil_h = r.floor_h + rng.choice((192, 224))
         elif r.role == "spiral_tower":
             r.ceil_h = r.floor_h + rng.choice((192, 224))
@@ -169,12 +176,15 @@ def assign_room_elevations(
             elif eov.lift_mode == "force_stairs":
                 forced_stairs_keys.add(ek)
 
-    # Direct shared-wall edges should stay steppable rather than requesting lifts (unless explicitly forced)
+    # Direct shared-wall edges and diagonal edges should stay steppable rather than requesting lifts (unless forced)
     for e in plan.edges:
-        if e.is_secret:
+        if e.is_secret or e.is_teleport:
             continue
         ek = canonical_edge_key(e.a, e.b)
         if ek in forced_lift_keys:
+            continue
+        if e.prefer_diagonal:
+            e.prefer_lift = False
             continue
         ra = rooms_by_id[e.a]
         rb = rooms_by_id[e.b]
@@ -185,7 +195,7 @@ def assign_room_elevations(
     if (config.include_lifts and config.verticality != "flat") or forced_lift_keys:
         lift_target = 64 if config.verticality in ("flat", "low", "medium") else 96
         for e in plan.edges:
-            if e.is_secret:
+            if e.is_secret or e.is_teleport:
                 continue
             ek = canonical_edge_key(e.a, e.b)
             is_forced = ek in forced_lift_keys
@@ -214,7 +224,7 @@ def assign_room_elevations(
 
     # Promote high-delta edges involving custom-height rooms to lifts when possible
     for e in plan.edges:
-        if e.is_secret:
+        if e.is_secret or e.is_teleport:
             continue
         ek = canonical_edge_key(e.a, e.b)
         if ek in forced_stairs_keys:
@@ -226,39 +236,61 @@ def assign_room_elevations(
             if abs(rb.floor_h - ra.floor_h) > 64 and (config.include_lifts or ek in forced_lift_keys):
                 e.prefer_lift = True
 
+    def _edge_max_delta(e: LayoutEdge, ra: RoomMeta, rb: RoomMeta) -> int:
+        ek = canonical_edge_key(e.a, e.b)
+        is_forced_lift = ek in forced_lift_keys
+        is_forced_stairs = ek in forced_stairs_keys
+        involves_locked = (ra.room_id in locked_floor_ids or rb.room_id in locked_floor_ids)
+        direct_info = direct_shared_wall_gap(ra, rb, max_gap=3, min_overlap=6)
+        if direct_info is not None:
+            d_gap = direct_info[2]
+            has_portal_mech = (e.key_color is not None or e.switch_bar_id is not None)
+            if d_gap == 1:
+                return 0 if has_portal_mech else 16
+            if d_gap == 2:
+                return 16 if has_portal_mech else 32
+            return 32 if has_portal_mech else 48
+        if (not is_forced_stairs) and e.prefer_lift and (is_forced_lift or (config.include_lifts and (config.verticality != "flat" or involves_locked))):
+            return 160 if (involves_locked or is_forced_lift) else 96
+        return 64
+
     # Clamp adjacent floor deltas so stairs always fit (<= 64) and lifts fit (<= 96, or <= 160 if locked)
-    for _ in range(24):
+    for pass_idx in range(96):
         changed = False
         for e in plan.edges:
-            if e.is_secret:
+            if e.is_secret or e.is_teleport:
                 continue
             ek = canonical_edge_key(e.a, e.b)
             is_forced_lift = ek in forced_lift_keys
-            is_forced_stairs = ek in forced_stairs_keys
             ra = rooms_by_id[e.a]
             rb = rooms_by_id[e.b]
-            involves_locked = (ra.room_id in locked_floor_ids or rb.room_id in locked_floor_ids)
-            direct_info = direct_shared_wall_gap(ra, rb, max_gap=3, min_overlap=6)
-            if direct_info is not None:
-                d_gap = direct_info[2]
-                has_portal_mech = (e.key_color is not None or e.switch_bar_id is not None)
-                if d_gap == 1:
-                    max_delta = 0 if has_portal_mech else 16
-                elif d_gap == 2:
-                    max_delta = 16 if has_portal_mech else 32
-                else:
-                    max_delta = 32 if has_portal_mech else 48
-            elif (not is_forced_stairs) and e.prefer_lift and (is_forced_lift or (config.include_lifts and (config.verticality != "flat" or involves_locked))):
-                max_delta = 160 if (involves_locked or is_forced_lift) else 96
-            else:
-                max_delta = 64
+            max_delta = _edge_max_delta(e, ra, rb)
             diff = rb.floor_h - ra.floor_h
             if abs(diff) <= max_delta:
                 continue
             shift = ((abs(diff) - max_delta) // 16) * 16
             if shift == 0:
                 continue
-            if rb.room_id not in locked_floor_ids:
+            ra_locked = ra.room_id in locked_floor_ids
+            rb_locked = rb.room_id in locked_floor_ids
+            if not ra_locked and not rb_locked:
+                # Split shift evenly and alternate the odd 16u remainder so dense shared-wall meshes converge
+                half_units = (shift // 16) // 2
+                if pass_idx % 2 == 0:
+                    sa = half_units * 16
+                    sb = shift - sa
+                else:
+                    sb = half_units * 16
+                    sa = shift - sb
+                sgn = 1 if diff > 0 else -1
+                if sa:
+                    ra.floor_h += sgn * sa
+                    ra.ceil_h += sgn * sa
+                if sb:
+                    rb.floor_h -= sgn * sb
+                    rb.ceil_h -= sgn * sb
+                changed = True
+            elif not rb_locked:
                 if diff > 0:
                     rb.floor_h -= shift
                     rb.ceil_h -= shift
@@ -266,7 +298,7 @@ def assign_room_elevations(
                     rb.floor_h += shift
                     rb.ceil_h += shift
                 changed = True
-            elif ra.room_id not in locked_floor_ids:
+            elif not ra_locked:
                 if diff > 0:
                     ra.floor_h += shift
                     ra.ceil_h += shift
@@ -282,6 +314,33 @@ def assign_room_elevations(
                 else:
                     rb.floor_h += shift
                     rb.ceil_h += shift
+                changed = True
+        if not changed:
+            break
+
+    # Monotone pull-down pass guarantees termination with zero remaining unlocked edge violations
+    for _ in range(len(plan.rooms) + 4):
+        changed = False
+        for e in plan.edges:
+            if e.is_secret or e.is_teleport:
+                continue
+            ra = rooms_by_id[e.a]
+            rb = rooms_by_id[e.b]
+            max_delta = _edge_max_delta(e, ra, rb)
+            diff = rb.floor_h - ra.floor_h
+            if abs(diff) <= max_delta:
+                continue
+            shift = ((abs(diff) - max_delta) // 16) * 16
+            if shift == 0:
+                continue
+            hi_r, lo_r = (rb, ra) if diff > 0 else (ra, rb)
+            if hi_r.room_id not in locked_floor_ids:
+                hi_r.floor_h -= shift
+                hi_r.ceil_h -= shift
+                changed = True
+            elif lo_r.room_id not in locked_floor_ids:
+                lo_r.floor_h += shift
+                lo_r.ceil_h += shift
                 changed = True
         if not changed:
             break
@@ -308,6 +367,7 @@ def _astar_corridor(
     *,
     allow_cells: set[tuple[int, int]] | None = None,
     use_halo_block: bool = False,
+    max_expansions: int = 8000,
 ) -> list[tuple[int, int]] | None:
     """Route a non-overlapping corridor anchor path across the micro-grid using A*."""
     # Start 1 cell ahead of start_anchor and end 1 cell ahead of end_anchor so portals remain flat
@@ -325,7 +385,7 @@ def _astar_corridor(
                     continue
                 if pt in room_blocked:
                     return False
-                if use_halo_block and pt in corridor_used:
+                if use_halo_block and (pt in corridor_used or pt in corridor_halo):
                     return False
         return True
 
@@ -337,9 +397,9 @@ def _astar_corridor(
                 if pt in exempt:
                     continue
                 if pt in corridor_used:
-                    pen += 120
+                    pen += 2000
                 elif pt in corridor_halo:
-                    pen += 40
+                    pen += 400
         return pen
 
     # State: (cx, cy, prev_dx, prev_dy)
@@ -351,7 +411,6 @@ def _astar_corridor(
 
     dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)]
     expansions = 0
-    max_expansions = 6500
     goal_state = None
 
     while open_heap and expansions < max_expansions:
@@ -501,6 +560,204 @@ def _build_slices_from_path(
     return slices
 
 
+def _try_diagonal_corridor(
+    ra: RoomMeta,
+    rb: RoomMeta,
+    anc_a: tuple[int, int],
+    anc_b: tuple[int, int],
+    dir_a: tuple[int, int],
+    dir_b: tuple[int, int],
+    slice_a: list[tuple[int, int]],
+    slice_b: list[tuple[int, int]],
+    w_cells: int,
+    strict_blocked: set[tuple[int, int]],
+    corridor_used: set[tuple[int, int]],
+    exempt: set[tuple[int, int]],
+    bounds: tuple[int, int, int, int],
+    *,
+    corridor_halo: set[tuple[int, int]] | None = None,
+    is_loop: bool = False,
+) -> tuple[list[tuple[int, int]], list[list[tuple[int, int]]], list[tuple[tuple[int, int], str, int]]] | None:
+    """Attempt a clean 45-degree diagonal corridor with continuous exterior flank triangles."""
+    landing_a = [(c[0] + dir_a[0], c[1] + dir_a[1]) for c in slice_a]
+    landing_b = [(c[0] + dir_b[0], c[1] + dir_b[1]) for c in slice_b]
+    p1 = (anc_a[0] + dir_a[0], anc_a[1] + dir_a[1])
+    p2 = (anc_b[0] + dir_b[0], anc_b[1] + dir_b[1])
+    q1 = (anc_a[0] + 2 * dir_a[0], anc_a[1] + 2 * dir_a[1])
+    q2 = (anc_b[0] + 2 * dir_b[0], anc_b[1] + 2 * dir_b[1])
+    dx = q2[0] - q1[0]
+    dy = q2[1] - q1[1]
+    if abs(dx) < 3 or abs(dy) < 3:
+        return None
+    d_diag = min(abs(dx), abs(dy))
+    if d_diag < 3:
+        return None
+    sx = 1 if dx > 0 else -1
+    sy = 1 if dy > 0 else -1
+    rem_x = abs(dx) - d_diag
+    rem_y = abs(dy) - d_diag
+
+    # Build lead-in / lead-out aligned with exit directions so corridors never hug room walls
+    if rem_x > 0:
+        if dir_a[0] == sx and dir_b[0] == -sx:
+            lead_a = rem_x // 2
+        elif dir_a[0] == sx:
+            lead_a = rem_x
+        elif dir_b[0] == -sx:
+            lead_a = 0
+        else:
+            lead_a = rem_x // 2
+        lead_b = rem_x - lead_a
+        lead_pts = [(q1[0] + sx * i, q1[1]) for i in range(lead_a + 1)]
+        d_start = (q1[0] + sx * lead_a, q1[1])
+        d_end = (d_start[0] + sx * d_diag, d_start[1] + sy * d_diag)
+        tail_pts = [(d_end[0] + sx * i, d_end[1]) for i in range(1, lead_b + 1)]
+    elif rem_y > 0:
+        if dir_a[1] == sy and dir_b[1] == -sy:
+            lead_a = rem_y // 2
+        elif dir_a[1] == sy:
+            lead_a = rem_y
+        elif dir_b[1] == -sy:
+            lead_a = 0
+        else:
+            lead_a = rem_y // 2
+        lead_b = rem_y - lead_a
+        lead_pts = [(q1[0], q1[1] + sy * i) for i in range(lead_a + 1)]
+        d_start = (q1[0], q1[1] + sy * lead_a)
+        d_end = (d_start[0] + sx * d_diag, d_start[1] + sy * d_diag)
+        tail_pts = [(d_end[0], d_end[1] + sy * i) for i in range(1, lead_b + 1)]
+    else:
+        lead_pts = [q1]
+        d_start = q1
+        d_end = q2
+        tail_pts = []
+
+    half_candidates = [2, 1] if w_cells >= 4 else [1]
+    for half in half_candidates:
+        slices: list[list[tuple[int, int]]] = [list(slice_a), list(landing_a)]
+        path_pts: list[tuple[int, int]] = [anc_a, p1]
+        tris: list[tuple[tuple[int, int], str, int]] = []
+        used_local: set[tuple[int, int]] = set(slice_a) | set(landing_a)
+
+        def _append_orth_slice(pt: tuple[int, int], axis_x: bool) -> None:
+            if axis_x:
+                sl = [(pt[0], pt[1] + oy) for oy in range(-half, half)] if half == 2 else [(pt[0], pt[1] + oy) for oy in range(-1, 1)]
+            else:
+                sl = [(pt[0] + ox, pt[1]) for ox in range(-half, half)] if half == 2 else [(pt[0] + ox, pt[1]) for ox in range(-1, 1)]
+            slices.append(sl)
+            path_pts.append(pt)
+            used_local.update(sl)
+
+        def _append_junction(pt: tuple[int, int]) -> None:
+            sq = [(pt[0] + ox, pt[1] + oy) for ox in range(-half, half + 1) for oy in range(-half, half + 1) if abs(ox) + abs(oy) <= half + 1]
+            slices.append(sq)
+            path_pts.append(pt)
+            used_local.update(sq)
+
+        # Orthogonal lead-in (excluding d_start)
+        for i in range(len(lead_pts) - 1):
+            pt = lead_pts[i]
+            _append_orth_slice(pt, axis_x=(rem_x > 0))
+        _append_junction(d_start)
+
+        # Pure 45° diagonal band with exact exterior flank triangles
+        if sx * sy > 0:
+            u0 = d_start[0] - d_start[1]
+            p_start = d_start[0] + d_start[1]
+            p_end = d_end[0] + d_end[1]
+            step_p = 1 if sx > 0 else -1
+            for p in range(p_start + step_p, p_end, step_p):
+                band: list[tuple[int, int]] = []
+                for u in range(u0 - half, u0 + half + 1):
+                    if (p + u) % 2 == 0:
+                        band.append(((p + u) // 2, (p - u) // 2))
+                cx = (p + u0) // 2
+                cy = (p - u0) // 2
+                s_idx = len(slices)
+                if band:
+                    slices.append(band)
+                    path_pts.append((cx, cy))
+                    used_local.update(band)
+                    u_nw = u0 - (half + 1)
+                    if (p + u_nw) % 2 == 0:
+                        tris.append((((p + u_nw) // 2, (p - u_nw) // 2), "SE", s_idx))
+                    u_se = u0 + (half + 1)
+                    if (p + u_se) % 2 == 0:
+                        tris.append((((p + u_se) // 2, (p - u_se) // 2), "NW", s_idx))
+        else:
+            u0 = d_start[0] + d_start[1]
+            p_start = d_start[0] - d_start[1]
+            p_end = d_end[0] - d_end[1]
+            step_p = 1 if sx > 0 else -1
+            for p in range(p_start + step_p, p_end, step_p):
+                band = []
+                for u in range(u0 - half, u0 + half + 1):
+                    if (u + p) % 2 == 0:
+                        band.append(((u + p) // 2, (u - p) // 2))
+                cx = (u0 + p) // 2
+                cy = (u0 - p) // 2
+                s_idx = len(slices)
+                if band:
+                    slices.append(band)
+                    path_pts.append((cx, cy))
+                    used_local.update(band)
+                    u_ne = u0 + (half + 1)
+                    if (u_ne + p) % 2 == 0:
+                        tris.append((((u_ne + p) // 2, (u_ne - p) // 2), "SW", s_idx))
+                    u_sw = u0 - (half + 1)
+                    if (u_sw + p) % 2 == 0:
+                        tris.append((((u_sw + p) // 2, (u_sw - p) // 2), "NE", s_idx))
+
+        _append_junction(d_end)
+        for pt in tail_pts:
+            _append_orth_slice(pt, axis_x=(rem_x > 0))
+        slices.append(list(landing_b))
+        path_pts.append(p2)
+        used_local.update(landing_b)
+        slices.append(list(slice_b))
+        path_pts.append(anc_b)
+
+        if len(slices) > (24 if is_loop else 40):
+            continue
+        if _slice_touches_room(slices[0], rb) or _slice_touches_room(slices[-1], ra):
+            continue
+
+        halo_set = corridor_halo or set()
+        # Validate every full cell (outside exempt) and every triangle flank cell
+        ok = True
+        for sl in slices[1:-1]:
+            for pt in sl:
+                if not (bounds[0] <= pt[0] <= bounds[2] and bounds[1] <= pt[1] <= bounds[3]):
+                    ok = False
+                    break
+                if pt in exempt:
+                    continue
+                if pt in strict_blocked or pt in corridor_used or pt in halo_set:
+                    ok = False
+                    break
+            if not ok:
+                break
+        if not ok:
+            continue
+
+        valid_tris: list[tuple[tuple[int, int], str, int]] = []
+        seen_t: set[tuple[int, int]] = set()
+        for pt, tk, s_idx in tris:
+            if pt in used_local or pt in seen_t:
+                continue
+            if not (bounds[0] <= pt[0] <= bounds[2] and bounds[1] <= pt[1] <= bounds[3]):
+                continue
+            if pt in strict_blocked or pt in corridor_used or pt in halo_set:
+                continue
+            seen_t.add(pt)
+            valid_tris.append((pt, tk, s_idx))
+
+        if len(valid_tris) < 2:
+            continue
+        return path_pts, slices, valid_tris
+    return None
+
+
 def _is_straight_slice(path: list[tuple[int, int]], idx: int) -> bool:
     if idx <= 0 or idx >= len(path) - 1:
         return False
@@ -635,7 +892,7 @@ def _assign_doors_and_stairs(
     # Update connection_type accurately if a door/bar/lock was placed on a 1-cell transition
     if n == 1:
         strip.connection_type = "threshold" if (strip.door_indices or strip.bar_indices) else "archway"
-    elif n in (2, 3):
+    elif n in (2, 3) and strip.connection_type != "diagonal":
         strip.connection_type = "foyer"
 
     diff = rb.floor_h - ra.floor_h
@@ -715,7 +972,7 @@ def _assign_doors_and_stairs(
         return False
 
     placed_lift = False
-    allow_lift = (lift_mode == "force_lift") or (config.include_lifts and lift_mode != "force_stairs")
+    allow_lift = (lift_mode == "force_lift") or (config.include_lifts and lift_mode != "force_stairs" and not strip.is_diagonal)
     want_lift = (lift_mode == "force_lift") or strip.edge.prefer_lift or abs(diff) > 64
     if allow_lift and want_lift and abs(diff) >= 48:
         placed_lift = _try_place_lift(min_len=6, allow_single=False)
@@ -945,6 +1202,8 @@ def route_corridors(
     )
 
     for e in ordered_edges:
+        if e.is_teleport:
+            continue
         ra = rooms_by_id[e.a]
         rb = rooms_by_id[e.b]
 
@@ -1076,6 +1335,8 @@ def route_corridors(
                         _add_neighbors_4(protected_portal_cells, sl_list[0])
                         _add_neighbors_4(protected_portal_cells, sl_list[-1])
                         continue
+            elif e.is_loop:
+                continue
 
         # Block ALL room interiors AND 1-cell solid shells (including ra/rb except at their portal entries)
         all_shells: set[tuple[int, int]] = set()
@@ -1118,11 +1379,15 @@ def route_corridors(
                 w_cells = 2
                 pa = _pick_clear_portal(ra, rb, side_a, 2, t_a, forbidden_portals, other_shells | room_blocked)
                 pb = _pick_clear_portal(rb, ra, side_b, 2, t_b, forbidden_portals, other_shells | room_blocked)
+        if pa is None:
+            pa = _pick_clear_portal(ra, rb, side_a, w_cells, t_a, forbidden_portals, room_blocked)
+        if pb is None:
+            pb = _pick_clear_portal(rb, ra, side_b, w_cells, t_b, forbidden_portals, room_blocked)
         if pa is None or pb is None:
+            if e.is_loop:
+                continue
             anc_a, dir_a, slice_a = _room_side_portal(ra, side_a, w_cells, t_a)
             anc_b, dir_b, slice_b = _room_side_portal(rb, side_b, w_cells, t_b)
-            if e.is_loop and any(c in protected_portal_cells for c in slice_a + slice_b):
-                continue
         else:
             anc_a, dir_a, slice_a, _sa = pa
             anc_b, dir_b, slice_b, _sb = pb
@@ -1140,13 +1405,69 @@ def route_corridors(
 
         exempt = _portal_exempt(slice_a, slice_b, dir_a, dir_b)
 
+        # Attempt crisp 45-degree stepped-chamfer diagonal gallery before orthogonal A*
+        try_diag = (
+            (not e.prefer_lift)
+            and (edge_ov is None or edge_ov.lift_mode != "force_lift")
+            and (
+                e.prefer_diagonal
+                or config.layout in ("grand_courtyard", "concentric_citadel", "cross_bridge_fortress", "dense_compound")
+                or (config.include_shaped_rooms and rng.random() < 0.45)
+            )
+        )
+        if try_diag:
+            diag_res = _try_diagonal_corridor(
+                ra, rb, anc_a, anc_b, dir_a, dir_b, slice_a, slice_b,
+                w_cells, strict_blocked, corridor_used, exempt, bounds,
+                corridor_halo=corridor_halo,
+                is_loop=e.is_loop,
+            )
+            if diag_res is not None:
+                d_path, d_slices, d_tris = diag_res
+                d_strip = CorridorStrip(
+                    edge=e,
+                    cells=d_path,
+                    width_cells=w_cells,
+                    dir_start=dir_a,
+                    dir_end=dir_b,
+                    footprints=d_slices,
+                    is_secret=False,
+                    room_a_id=ra.room_id,
+                    room_b_id=rb.room_id,
+                    connection_type="diagonal",
+                    is_diagonal=True,
+                    diag_triangles=d_tris,
+                )
+                ok_diag = _assign_doors_and_stairs(
+                    d_strip, ra, rb, config, rng, edge_ov=edge_ov, edge_warnings=plan.edge_warnings, routed_rooms=routed_rooms
+                )
+                if ok_diag:
+                    strips.append(d_strip)
+                    routed_rooms.add(ra.room_id)
+                    routed_rooms.add(rb.room_id)
+                    for sl in d_slices:
+                        for c in sl:
+                            corridor_used.add(c)
+                        _add_neighbors_4(corridor_halo, sl)
+                    for pt, _tk, _si in d_tris:
+                        corridor_used.add(pt)
+                        _add_neighbors_4(corridor_halo, [pt])
+                    for c in slice_a:
+                        portal_cells[ra.room_id].add(c)
+                    for c in slice_b:
+                        portal_cells[rb.room_id].add(c)
+                    _add_neighbors_4(protected_portal_cells, slice_a)
+                    _add_neighbors_4(protected_portal_cells, slice_b)
+                    continue
+
         path = _astar_corridor(
             anc_a, anc_b, dir_a, dir_b, half_neg, half_pos,
             strict_blocked, corridor_used, corridor_halo, bounds,
-            allow_cells=exempt, use_halo_block=True,
+            allow_cells=exempt, use_halo_block=True, max_expansions=8000,
         )
         if path is None and w_cells > 2:
             w_cells = 2
+            half_neg, half_pos = 1, 0
             pa2 = _pick_clear_portal(ra, rb, side_a, 2, t_a, forbidden_portals, other_shells | room_blocked)
             pb2 = _pick_clear_portal(rb, ra, side_b, 2, t_b, forbidden_portals, other_shells | room_blocked)
             if pa2 is not None and pb2 is not None:
@@ -1159,23 +1480,30 @@ def route_corridors(
             path = _astar_corridor(
                 anc_a, anc_b, dir_a, dir_b, 1, 0,
                 strict_blocked, corridor_used, corridor_halo, bounds,
-                allow_cells=exempt, use_halo_block=True,
+                allow_cells=exempt, use_halo_block=True, max_expansions=12000,
             )
         if path is None:
             if e.is_loop:
                 continue
-            # Relax non-door corridor overlap for MST edges, still guarding rooms & existing doors/bars
+            # Pass 3 (MST only): keep 1-cell solid wall from unrelated rooms AND existing corridors
             path = _astar_corridor(
-                anc_a, anc_b, dir_a, dir_b, 0, 0,
-                strict_blocked, corridor_used, corridor_halo, bounds,
-                allow_cells=exempt, use_halo_block=False,
+                anc_a, anc_b, dir_a, dir_b, half_neg, half_pos,
+                other_shells | room_blocked | protected_portal_cells, corridor_used, corridor_halo, bounds,
+                allow_cells=exempt, use_halo_block=True, max_expansions=16000,
             )
             if path is None:
-                # Absolute fallback keeping unrelated room interiors blocked
+                # Pass 4 (MST fallback): relax corridor halo with high soft penalties, keeping shells blocked
+                path = _astar_corridor(
+                    anc_a, anc_b, dir_a, dir_b, half_neg, half_pos,
+                    other_shells | room_blocked | protected_portal_cells, corridor_used, corridor_halo, bounds,
+                    allow_cells=exempt, use_halo_block=False, max_expansions=12000,
+                )
+            if path is None:
+                # Pass 5 (last resort): 1-cell clearance keeping unrelated room interiors & portals blocked
                 path = _astar_corridor(
                     anc_a, anc_b, dir_a, dir_b, 0, 0,
-                    room_blocked | protected_portal_cells, set(), set(), bounds,
-                    allow_cells=exempt, use_halo_block=False,
+                    room_blocked | protected_portal_cells, corridor_used, corridor_halo, bounds,
+                    allow_cells=exempt, use_halo_block=False, max_expansions=12000,
                 )
             if path is None:
                 continue
