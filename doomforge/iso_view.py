@@ -666,7 +666,7 @@ def render_iso_png(
             draw.ellipse([mx - 9, my - 9, mx + 9, my + 9], fill="#ffc043", outline="#0b0d12")
 
     title = map_data.map_title or map_data.slot
-    draw.text((20, 20), f"{title} — Isometric 3D ({int(round(angle_deg)) % 360} deg)", fill="#f2b84b")
+    draw.text((20, 20), f"{title} - Isometric 3D ({int(round(angle_deg)) % 360} deg)", fill="#f2b84b")
     if map_data.stats:
         draw.text((20, height - 28), map_data.stats.summary_text(), fill="#edf1f7")
 

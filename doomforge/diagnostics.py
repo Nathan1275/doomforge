@@ -408,3 +408,88 @@ def analyze_map(map_data: MapData) -> dict[str, Any]:
         "sightlines": sightlines,
         "summary": summary,
     }
+
+
+def compute_balance_autofix(
+    config: Any,
+    map_data: MapData,
+    map_index: int = 0,
+) -> tuple[Any, list[str]]:
+    """Return a tuned copy of MapConfig and human-readable change list addressing diagnostics alerts."""
+    from .config import PROTECTED_ROOM_ROLES, RoomOverride
+
+    fixed = config.copy().validate()
+    diag = map_data.diagnostics or analyze_map(map_data)
+    summary = diag.get("summary") or {}
+    zone_summaries = diag.get("zone_summaries") or []
+    chokepoints = diag.get("chokepoints") or []
+    room_metrics = diag.get("room_metrics") or {}
+    changes: list[str] = []
+
+    ammo_steps = ("scarce", "standard", "generous")
+    health_steps = ("scarce", "standard", "generous")
+    total_hp_hard = int(summary.get("total_hp_hard", 0))
+
+    # 1. Ammo economy tuning
+    if total_hp_hard > 0:
+        low_zone_ammo = any(
+            int(zs.get("monster_hp_hard", 0)) >= 300 and float(zs.get("ammo_ratio_hard", 0.0)) < 1.15
+            for zs in zone_summaries
+        )
+        if float(summary.get("ammo_ratio_hard", 0.0)) < 1.70 or low_zone_ammo:
+            if fixed.ammo_balance in ammo_steps and fixed.ammo_balance != "generous":
+                old_ammo = fixed.ammo_balance
+                new_ammo = ammo_steps[ammo_steps.index(old_ammo) + 1]
+                fixed.ammo_balance = new_ammo
+                changes.append(f"Ammo balance: {old_ammo} -> {new_ammo}")
+
+        # 2. Health economy tuning
+        heal_per_1k = float(summary.get("heal_per_1k_hp", 0.0))
+        if heal_per_1k < 55.0:
+            if fixed.health_balance in health_steps and fixed.health_balance != "generous":
+                old_hp = fixed.health_balance
+                new_hp = health_steps[health_steps.index(old_hp) + 1]
+                fixed.health_balance = new_hp
+                changes.append(f"Health balance: {old_hp} -> {new_hp}")
+        elif heal_per_1k > 450.0 and fixed.health_balance == "generous":
+            fixed.health_balance = "standard"
+            changes.append("Health balance: generous -> standard")
+
+    # 3. Chokepoint relief (widen narrow 64u corridors or add loops)
+    high_chokes = [cp for cp in chokepoints if cp.get("severity") == "high"]
+    has_narrow = any("Narrow 64u" in str(cp.get("reason", "")) for cp in chokepoints)
+    if len(high_chokes) >= 4 or has_narrow:
+        if fixed.corridor_width < 128:
+            fixed.corridor_width = 128
+            changes.append("Corridor width: 64u -> 128u")
+        elif fixed.loop_factor < 0.35:
+            old_loop = fixed.loop_factor
+            fixed.loop_factor = min(0.45, round(old_loop + 0.12, 2))
+            changes.append(f"Loop factor: {old_loop:.2f} -> {fixed.loop_factor:.2f}")
+
+    # 4. Extreme hotspot relief on the hottest non-protected room
+    if total_hp_hard > 0 and room_metrics:
+        candidates = [
+            m for m in room_metrics.values()
+            if m.get("role") not in PROTECTED_ROOM_ROLES and float(m.get("hp_density", 0.0)) > 700.0
+        ]
+        if candidates:
+            hottest = max(candidates, key=lambda m: float(m.get("hp_density", 0.0)))
+            rid = int(hottest["room_id"])
+            r_ovs = fixed.get_room_overrides(map_index)
+            existing = r_ovs.get(rid)
+            cur_scale = float(existing.monster_scale) if existing is not None else 1.0
+            target_scale = min(cur_scale, 0.75)
+            if target_scale < cur_scale - 1e-6 or existing is None:
+                if existing is not None:
+                    ov = existing.copy()
+                else:
+                    ov = RoomOverride(room_id=rid)
+                ov.monster_scale = target_scale
+                ov.normalize()
+                fixed.set_room_override(map_index, ov)
+                changes.append(f"Reduced monster scale in {hottest['name']} to {target_scale:.2f}x")
+
+    fixed.validate()
+    return fixed, changes
+

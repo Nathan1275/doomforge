@@ -35,15 +35,18 @@ class PlayabilityDiagnosticsDialog(tk.Toplevel):
         map_data: MapData,
         *,
         on_jump: Callable[[str, Any], None] | None = None,
+        on_autofix: Callable[[], None] | None = None,
         ui_font: str = "DejaVu Sans",
         mono_font: str = "DejaVu Sans Mono",
     ) -> None:
         super().__init__(parent)
         self.map_data = map_data
         self.on_jump = on_jump
+        self.on_autofix = on_autofix
         self.ui_font = ui_font
         self.mono_font = mono_font
         self._jump_targets: dict[str, tuple[str, Any]] = {}
+        self._autofix_btn: ttk.Button | None = None
 
         title_slot = map_data.map_title or map_data.slot
         self.title(f"Playability Diagnostics — {title_slot}")
@@ -97,7 +100,15 @@ class PlayabilityDiagnosticsDialog(tk.Toplevel):
             style="Accent.TButton",
             command=self._on_jump_clicked,
         )
-        self._jump_btn.pack(side="right")
+        self._jump_btn.pack(side="right", padx=(6, 0))
+        if self.on_autofix is not None:
+            self._autofix_btn = ttk.Button(
+                footer,
+                text="Auto-Fix Balance",
+                style="Header.TButton",
+                command=self._on_autofix_clicked,
+            )
+            self._autofix_btn.pack(side="right")
         tk.Label(
             footer,
             text="Tip: Double-click any hotspot or chokepoint row to focus it in the viewport.",
@@ -274,6 +285,15 @@ class PlayabilityDiagnosticsDialog(tk.Toplevel):
                 prefix = "WARN: " if sev == "warn" else "INFO: "
                 self._alerts_text.insert("end", prefix + str(al.get("message", "")) + "\n", sev)
         self._alerts_text.configure(state="disabled")
+        if self._autofix_btn is not None:
+            needs_fix = (grade != "A") or bool(alerts)
+            self._autofix_btn.configure(state="normal" if needs_fix else "disabled")
+
+    def _on_autofix_clicked(self) -> None:
+        cb = self.on_autofix
+        self.destroy()
+        if cb is not None:
+            cb()
 
     def _on_jump_clicked(self) -> None:
         sel = self._hs_tree.selection()

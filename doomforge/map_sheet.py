@@ -1,0 +1,364 @@
+"""Combined high-resolution Map Sheet PNG poster exporter (2D + Iso 3D + Diagnostics)."""
+
+from __future__ import annotations
+
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from .diagnostics_dialog import GRADE_COLORS
+from .iso_view import render_iso_png
+from .map_data import ML_TWO_SIDED, MapData, RoomMeta
+from .themes import get_theme
+from .things_catalog import get_thing_def
+
+
+def _load_font(path_candidates: tuple[str, ...], size: int) -> Any:
+    from PIL import ImageFont
+
+    for fp in path_candidates:
+        if Path(fp).is_file():
+            try:
+                return ImageFont.truetype(fp, size=size)
+            except OSError:
+                continue
+    return ImageFont.load_default()
+
+
+def _room_color_for_sheet(rm: RoomMeta, map_data: MapData, heatmap_mode: str) -> str:
+    hm = heatmap_mode.lower()
+    if hm in ("combat", "resources"):
+        rm_m = (map_data.diagnostics or {}).get("room_metrics", {}).get(rm.room_id)
+        if rm_m is not None:
+            return str(rm_m["heat_color"] if hm == "combat" else rm_m["resource_color"])
+    t = get_theme(rm.theme_name)
+    if rm.role == "secret":
+        return "#3e2b5e"
+    if rm.role == "tiered_arena":
+        return "#3f3852"
+    if rm.role == "spiral_tower":
+        return "#364659"
+    if rm.role == "nukage_bridge":
+        return "#2c463d"
+    if rm.role == "computer_lab":
+        return "#2c3c54"
+    if rm.is_outdoor:
+        return t.preview_outdoor
+    if rm.role == "start":
+        return "#244732"
+    if rm.role == "exit":
+        return "#592222"
+    return t.preview_floor
+
+
+def _draw_2d_panel(
+    panel_w: int,
+    panel_h: int,
+    md: MapData,
+    *,
+    heatmap_mode: str,
+    show_flow: bool,
+    font_small: Any,
+) -> Any:
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (panel_w, panel_h), (11, 13, 18))
+    draw = ImageDraw.Draw(img)
+
+    min_x, min_y, max_x, max_y = md.bounds
+    span_x = max(256, max_x - min_x)
+    span_y = max(256, max_y - min_y)
+    scale = min((panel_w - 64) / span_x, (panel_h - 64) / span_y)
+    cx_w = (min_x + max_x) * 0.5
+    cy_w = (min_y + max_y) * 0.5
+
+    def pt(x: float, y: float) -> tuple[float, float]:
+        return (panel_w * 0.5 + (x - cx_w) * scale, panel_h * 0.5 - (y - cy_w) * scale)
+
+    # Subtle background grid
+    step = 256 if scale < 0.14 else 128
+    gx0 = (int(min_x) // step - 1) * step
+    gx1 = (int(max_x) // step + 2) * step
+    gy0 = (int(min_y) // step - 1) * step
+    gy1 = (int(max_y) // step + 2) * step
+    for gx in range(gx0, gx1, step):
+        p0, p1 = pt(gx, gy0), pt(gx, gy1)
+        draw.line([p0, p1], fill="#141924", width=1)
+    for gy in range(gy0, gy1, step):
+        p0, p1 = pt(gx0, gy), pt(gx1, gy)
+        draw.line([p0, p1], fill="#141924", width=1)
+
+    for rm in md.rooms:
+        fill_col = _room_color_for_sheet(rm, md, heatmap_mode)
+        if rm.is_octagon:
+            ch = (2 if min(rm.width_cells, rm.height_cells) < 18 else 3) * 32
+            poly = [
+                pt(rm.x0 + ch, rm.y0), pt(rm.x1 - ch, rm.y0),
+                pt(rm.x1, rm.y0 + ch), pt(rm.x1, rm.y1 - ch),
+                pt(rm.x1 - ch, rm.y1), pt(rm.x0 + ch, rm.y1),
+                pt(rm.x0, rm.y1 - ch), pt(rm.x0, rm.y0 + ch),
+            ]
+            draw.polygon(poly, fill=fill_col)
+        else:
+            x0, y0 = pt(rm.x0, rm.y0)
+            x1, y1 = pt(rm.x1, rm.y1)
+            draw.rectangle([x0, y1, x1, y0], fill=fill_col)
+
+    for ld in md.linedefs:
+        a, b = md.vertices[ld.v1], md.vertices[ld.v2]
+        if ld.kind == "door":
+            col = {"blue": "#339af0", "yellow": "#fcc419", "red": "#ff4d4d"}.get(ld.key_color, "#ff9f1c")
+            w = 3
+        elif ld.kind == "secret_door":
+            col, w = "#b197fc", 2
+        elif ld.kind == "exit_switch":
+            col, w = "#ff3b30", 4
+        elif ld.kind in ("bar", "bar_switch"):
+            col, w = "#f72585", 3
+        elif ld.kind in ("bridge", "bridge_switch"):
+            col, w = "#2a9d8f", 3
+        elif ld.kind in ("crusher", "crusher_trigger"):
+            col, w = "#e63946", 3
+        elif ld.kind == "lift":
+            col, w = "#2ec4b6", 3
+        elif ld.kind == "teleporter":
+            col, w = "#00e5ff", 2
+        elif ld.kind in ("trap_door", "trap_trigger"):
+            col, w = "#ff6b35", 2
+        elif ld.flags & ML_TWO_SIDED:
+            col, w = "#3a4559", 1
+        else:
+            col, w = "#cbd5e1", 2
+        draw.line([pt(a.x, a.y), pt(b.x, b.y)], fill=col, width=w)
+
+    for tp in md.teleporter_links:
+        draw.line([pt(*tp["src"]), pt(*tp["dst"])], fill="#00e5ff", width=2)
+    for sb in md.switch_bar_links:
+        draw.line([pt(*sb["switch_pos"]), pt(*sb["bar_pos"])], fill="#f72585", width=2)
+    for tr in md.trap_markers:
+        draw.line([pt(*tr["trigger_pos"]), pt(*tr["closet_pos"])], fill="#ff6b35", width=2)
+    for br in md.bridge_links:
+        draw.line([pt(*br["switch_pos"]), pt(*br["bridge_pos"])], fill="#2a9d8f", width=2)
+    for cr in md.crusher_markers:
+        cx_p, cy_p = pt(cr["x"], cr["y"])
+        draw.rectangle([cx_p - 5, cy_p - 5, cx_p + 5, cy_p + 5], fill="#e63946", outline="#0b0d12")
+
+    for th in md.things:
+        tdef = get_thing_def(th.type_id)
+        px, py = pt(th.x, th.y)
+        r = max(2.2, min(6.0, (tdef.radius if tdef else 16) * scale * 0.55))
+        if th.type_id == 1:
+            draw.ellipse([px - 6, py - 6, px + 6, py + 6], fill="#39ff14", outline="#0b0d12")
+        elif tdef and tdef.category == "key":
+            d = 6
+            draw.polygon([(px, py - d), (px + d, py), (px, py + d), (px - d, py)], fill=tdef.color, outline="#ffffff")
+        elif tdef and tdef.category in ("monster", "weapon"):
+            draw.ellipse([px - r, py - r, px + r, py + r], fill=tdef.color)
+
+    if show_flow and md.progression_flow:
+        for seg in md.progression_flow.get("segments", ()):
+            draw.line([pt(*seg["from"]), pt(*seg["to"])], fill="#ffc043", width=3)
+        ms_colors = {
+            "start": "#2ecc71",
+            "switch": "#f72585",
+            "key_blue": "#339af0",
+            "key_yellow": "#fcc419",
+            "key_red": "#ff4d4d",
+            "exit": "#ff4d4d",
+        }
+        for ms in md.progression_flow.get("milestones", ()):
+            mx, my = pt(ms["x"], ms["y"])
+            fill = ms_colors.get(ms["kind"], "#ffc043")
+            draw.ellipse([mx - 10, my - 10, mx + 10, my + 10], fill=fill, outline="#0b0d12", width=2)
+            draw.text((mx - 4, my - 6), str(ms["order"]), fill="#0b0d12" if ms["kind"] == "key_yellow" else "#ffffff", font=font_small)
+
+    if md.exit_pos:
+        ex, ey = pt(md.exit_pos[0], md.exit_pos[1])
+        draw.text((ex - 14, ey - 18), "EXIT", fill="#ff6b6b", font=font_small)
+
+    # Compact corner legend
+    legend = [
+        ("#39ff14", "Start"),
+        ("#ff4d4d", "Exit"),
+        ("#2ec4b6", "Lift"),
+        ("#00e5ff", "Teleporter"),
+        ("#ff6b35", "Trap"),
+        ("#f72585", "Bar"),
+        ("#2a9d8f", "Bridge"),
+        ("#e63946", "Crusher"),
+    ]
+    bw = 108
+    bh = 12 + len(legend) * 16 + (24 if heatmap_mode in ("combat", "resources") else 0)
+    lx0, ly0 = 12, panel_h - bh - 12
+    draw.rectangle([lx0, ly0, lx0 + bw, ly0 + bh], fill="#131720", outline="#2a3140", width=1)
+    for idx, (col, lbl) in enumerate(legend):
+        ry = ly0 + 10 + idx * 16
+        draw.rectangle([lx0 + 8, ry - 4, lx0 + 17, ry + 4], fill=col, outline="#0b0d12")
+        draw.text((lx0 + 23, ry - 6), lbl, fill="#edf1f7", font=font_small)
+    if heatmap_mode in ("combat", "resources"):
+        ramp_y = ly0 + 10 + len(legend) * 16
+        cols = (
+            ["#202a38", "#2d5a7b", "#d98a1e", "#e03131"]
+            if heatmap_mode == "combat"
+            else ["#1c2430", "#1e6073", "#20a87b", "#40d97b"]
+        )
+        sw = (bw - 16) / len(cols)
+        for i, rc in enumerate(cols):
+            draw.rectangle([lx0 + 8 + i * sw, ramp_y, lx0 + 8 + (i + 1) * sw, ramp_y + 7], fill=rc)
+        draw.text((lx0 + 8, ramp_y + 9), f"{heatmap_mode.title()} Heat", fill="#909ab0", font=font_small)
+
+    return img
+
+
+def render_map_sheet_png(
+    map_data: MapData,
+    path: str | Path,
+    *,
+    heatmap_mode: str = "off",
+    angle_deg: float = 35.0,
+    cutaway: bool = True,
+    show_flow: bool = False,
+    width: int = 1920,
+    height: int = 1080,
+) -> Path:
+    """Export a combined 2D Blueprint + Iso 3D Cutaway + Diagnostics poster PNG."""
+    from PIL import Image, ImageDraw
+
+    sans_bold = (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "DejaVuSans-Bold.ttf",
+    )
+    sans = (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "DejaVuSans.ttf",
+    )
+    mono_bold = (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+        "DejaVuSansMono-Bold.ttf",
+    )
+    mono = (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "DejaVuSansMono.ttf",
+    )
+
+    f_title = _load_font(sans_bold, 28)
+    f_sub = _load_font(mono, 15)
+    f_hdr = _load_font(mono_bold, 14)
+    f_kpi_lbl = _load_font(sans, 12)
+    f_kpi_val = _load_font(mono_bold, 16)
+    f_badge = _load_font(mono_bold, 18)
+    f_small = _load_font(mono, 11)
+
+    canvas = Image.new("RGB", (width, height), (11, 13, 18))
+    draw = ImageDraw.Draw(canvas)
+
+    st = map_data.stats
+    diag = map_data.diagnostics or {}
+    summary = diag.get("summary") or {}
+    grade = str(summary.get("grade", "-"))
+    grade_col = GRADE_COLORS.get(grade, "#334155")
+
+    # 1. Header Banner
+    draw.rectangle([16, 16, width - 16, 96], fill="#151821", outline="#2a3140", width=2)
+    title = map_data.map_title or map_data.slot
+    draw.text((34, 24), f"DOOMFORGE  •  {title}", fill="#f2b84b", font=f_title)
+    subtitle = (
+        f"{map_data.game.upper()}  •  {map_data.slot}  •  Seed {map_data.seed}  •  "
+        f"{map_data.theme}  •  {map_data.layout}"
+    )
+    draw.text((36, 62), subtitle, fill="#909ab0", font=f_sub)
+
+    # Right-aligned VALIDATED & Grade pills
+    draw.rectangle([width - 332, 34, width - 178, 78], fill="#1f8c4d", outline="#0b0d12", width=1)
+    draw.text((width - 314, 45), "VALIDATED", fill="#ffffff", font=f_badge)
+    draw.rectangle([width - 166, 34, width - 34, 78], fill=grade_col, outline="#0b0d12", width=1)
+    draw.text((width - 146, 45), f"Grade {grade}", fill="#ffffff", font=f_badge)
+
+    # 2. Left & Right Cards (2D Blueprint + Iso 3D Cutaway)
+    mid_y0, mid_y1 = 112, 876
+    panel_h = mid_y1 - mid_y0
+    left_x0, left_x1 = 16, width // 2 - 8
+    right_x0, right_x1 = width // 2 + 8, width - 16
+    left_w = left_x1 - left_x0
+    right_w = right_x1 - right_x0
+
+    draw.rectangle([left_x0, mid_y0, left_x1, mid_y1], fill="#151821", outline="#2a3140", width=2)
+    hm_label = f"  •  {heatmap_mode.upper()} HEATMAP" if heatmap_mode in ("combat", "resources") else ""
+    draw.text((left_x0 + 16, mid_y0 + 10), f"2D BLUEPRINT{hm_label}", fill="#f2b84b", font=f_hdr)
+    img_2d = _draw_2d_panel(
+        left_w - 16,
+        panel_h - 44,
+        map_data,
+        heatmap_mode=heatmap_mode,
+        show_flow=show_flow,
+        font_small=f_small,
+    )
+    canvas.paste(img_2d, (left_x0 + 8, mid_y0 + 36))
+
+    draw.rectangle([right_x0, mid_y0, right_x1, mid_y1], fill="#151821", outline="#2a3140", width=2)
+    iso_mode = "CUTAWAY" if cutaway else "FULL WALLS"
+    draw.text(
+        (right_x0 + 16, mid_y0 + 10),
+        f"ISOMETRIC 3D {iso_mode}  •  {int(round(angle_deg)) % 360}°",
+        fill="#f2b84b",
+        font=f_hdr,
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_iso = Path(tmp) / "iso.png"
+        render_iso_png(
+            map_data,
+            tmp_iso,
+            width=right_w - 16,
+            height=panel_h - 44,
+            angle_deg=angle_deg,
+            cutaway=cutaway,
+            show_flow=show_flow,
+            heatmap_mode=heatmap_mode,
+        )
+        img_iso = Image.open(tmp_iso).convert("RGB")
+        canvas.paste(img_iso, (right_x0 + 8, mid_y0 + 36))
+
+    # 3. Bottom Diagnostics & Stats Strip
+    bot_y0, bot_y1 = 892, height - 16
+    draw.rectangle([16, bot_y0, width - 16, bot_y1], fill="#151821", outline="#2a3140", width=2)
+
+    if st is not None:
+        geom_val = f"{st.rooms}rm • {st.sectors}sec • {st.linedefs}ld"
+        mon_val = f"{st.monsters_easy}/{st.monsters_medium}/{st.monsters_hard}"
+        mech_val = f"L:{st.lifts} T:{st.teleporters} Tr:{st.traps} B:{st.switch_bars} Br:{st.bridges} C:{st.crushers}"
+    else:
+        geom_val = f"{len(map_data.rooms)}rm • {len(map_data.sectors)}sec"
+        mon_val = "-"
+        mech_val = "-"
+
+    kpis = [
+        ("GEOMETRY", geom_val),
+        ("MONSTERS (E/M/H)", mon_val),
+        ("MECHANICS", mech_val),
+        ("AMMO RATIO (M/H)", f"{summary.get('ammo_ratio_med', 0.0):.2f} / {summary.get('ammo_ratio_hard', 0.0):.2f}x"),
+        ("HEAL / 1K HP", f"{summary.get('heal_per_1k_hp', 0.0):.0f}"),
+        ("DENSITY / SIGHT / CHOKE", f"{summary.get('avg_hp_density', 0.0):.0f} • {summary.get('max_sightline', 0)}u • {summary.get('chokepoint_count', 0)}"),
+    ]
+    inner_w = width - 64
+    gap = 12
+    card_w = (inner_w - gap * (len(kpis) - 1)) // len(kpis)
+    for i, (lbl, val) in enumerate(kpis):
+        kx0 = 32 + i * (card_w + gap)
+        kx1 = kx0 + card_w
+        draw.rectangle([kx0, bot_y0 + 18, kx1, bot_y0 + 102], fill="#1b202b", outline="#2a3140", width=1)
+        draw.text((kx0 + 14, bot_y0 + 28), lbl, fill="#909ab0", font=f_kpi_lbl)
+        draw.text((kx0 + 14, bot_y0 + 56), val, fill="#edf1f7", font=f_kpi_val)
+
+    alerts = summary.get("alerts") or []
+    if alerts:
+        alert_str = "  |  ".join(str(a.get("message", "")) for a in alerts[:2])
+        alert_col = "#ffd43b" if all(a.get("severity") != "warn" for a in alerts[:2]) else "#ff8787"
+    else:
+        alert_str = "No playability issues detected — balanced progression, ammo, healing, and pacing."
+        alert_col = "#69db7c"
+    draw.text((34, bot_y0 + 122), f"DIAGNOSTICS:  {alert_str}", fill=alert_col, font=f_sub)
+
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(dest, "PNG")
+    return dest

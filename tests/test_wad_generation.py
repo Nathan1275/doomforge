@@ -894,6 +894,51 @@ class TestWadGeneration(unittest.TestCase):
             self.assertTrue(out_png.is_file())
             self.assertGreater(out_png.stat().st_size, 1000)
 
+    def test_phase6_autofix_seed_batch_and_map_sheet(self) -> None:
+        """Verify compute_balance_autofix, evaluate_seed_candidates, and render_map_sheet_png."""
+        import tempfile
+        from doomforge.diagnostics import compute_balance_autofix
+        from doomforge.map_sheet import render_map_sheet_png
+        from doomforge.seed_browser import evaluate_seed_candidates
+
+        # 1. Auto-fix balance on an intentionally imbalanced config
+        imbal = MapConfig(
+            game="doom2",
+            size="medium",
+            corridor_width=64,
+            monster_density="high",
+            ammo_balance="scarce",
+            health_balance="scarce",
+            seed=42,
+        )
+        gw = generate_wad(imbal)
+        fixed_cfg, changes = compute_balance_autofix(imbal, gw.maps[0].map_data)
+        self.assertTrue(changes, "Expected auto-fix to suggest at least one tuning change.")
+        self.assertNotEqual(fixed_cfg.corridor_width, 64)
+        fixed_wad = generate_wad(fixed_cfg)
+        self.assertTrue(validate_wad(fixed_wad.wad_bytes, game="doom2").ok)
+
+        # 2. Batch seed browser ranking helper
+        small_cfg = MapConfig(game="doom2", size="small", seed=10)
+        ranked = evaluate_seed_candidates(small_cfg, [101, 202, 303, 404])
+        self.assertEqual(len(ranked), 4)
+        self.assertTrue(all(r["ok"] for r in ranked))
+        scores = [r["score"] for r in ranked]
+        self.assertEqual(scores, sorted(scores, reverse=True))
+
+        # 3. Combined 1920x1080 Map Sheet poster PNG
+        try:
+            import PIL  # noqa: F401
+        except ImportError:
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            sheet_default = Path(tmp) / "sheet_default.png"
+            sheet_heat = Path(tmp) / "sheet_heat.png"
+            render_map_sheet_png(gw.maps[0].map_data, sheet_default)
+            render_map_sheet_png(gw.maps[0].map_data, sheet_heat, heatmap_mode="combat", show_flow=True)
+            self.assertGreater(sheet_default.stat().st_size, 20_000)
+            self.assertGreater(sheet_heat.stat().st_size, 20_000)
+
 
 if __name__ == "__main__":
     unittest.main()

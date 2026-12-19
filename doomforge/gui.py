@@ -43,6 +43,7 @@ from .config import (
 )
 from .campaign import CampaignSettings
 from .campaign_editor import CampaignEditorDialog
+from .diagnostics import compute_balance_autofix
 from .diagnostics_dialog import GRADE_COLORS, PlayabilityDiagnosticsDialog
 from .generator import GeneratedMap, GeneratedWad, generate_wad
 from .iso_view import draw_iso_canvas, hit_test_iso, render_iso_png
@@ -55,7 +56,9 @@ from .launcher import (
     save_launcher_settings,
 )
 from .map_data import ML_TWO_SIDED, MapData, RoomMeta, Thing
+from .map_sheet import render_map_sheet_png
 from .prefab_library import PrefabLibraryDialog
+from .seed_browser import SeedBrowserDialog
 from .prefabs import (
     BUILTIN_PREFAB_NAMES,
     CUSTOM_PREFABS,
@@ -276,10 +279,20 @@ class DoomForgeApp:
         self.hover_var = tk.StringVar(value="Hover map to inspect  •  Click room or corridor")
         self.sel_summary_var = tk.StringVar(value="")
         self.badge_var = tk.StringVar(value="PENDING")
+        self._undo_stack: list[dict[str, Any]] = []
+        self._redo_stack: list[dict[str, Any]] = []
+        self._in_history_restore: bool = False
+        self._seed_browser_win: SeedBrowserDialog | None = None
 
         self._init_config_vars()
         self._build_layout()
         self._load_config_into_vars(self.config)
+        self._update_history_buttons()
+        self.root.bind("<Control-z>", self._on_undo_key)
+        self.root.bind("<Control-Z>", self._on_undo_key)
+        self.root.bind("<Control-y>", self._on_redo_key)
+        self.root.bind("<Control-Y>", self._on_redo_key)
+        self.root.bind("<Control-Shift-Z>", self._on_redo_key)
         self._poll_results()
 
         if auto_generate:
@@ -718,7 +731,12 @@ class DoomForgeApp:
         self._insp_toggle_btn = ttk.Button(vbar_top, text="Inspector", style="Header.TButton", command=self._toggle_inspector)
         self._insp_toggle_btn.pack(side="right", padx=(1, 0))
         ttk.Button(vbar_top, text="Fit", style="Header.TButton", command=self.fit_view).pack(side="right", padx=1)
+        ttk.Button(vbar_top, text="Sheet", style="Header.TButton", command=self._on_export_sheet).pack(side="right", padx=1)
         ttk.Button(vbar_top, text="PNG", style="Header.TButton", command=self._on_export_png).pack(side="right", padx=1)
+        self._redo_btn = ttk.Button(vbar_top, text="↷", style="Header.TButton", command=self.redo)
+        self._redo_btn.pack(side="right", padx=1)
+        self._undo_btn = ttk.Button(vbar_top, text="↶", style="Header.TButton", command=self.undo)
+        self._undo_btn.pack(side="right", padx=1)
 
         self._cutaway_chk = ttk.Checkbutton(
             vbar_top, text="Cutaway", variable=self._iso_cutaway_var,
@@ -789,7 +807,13 @@ class DoomForgeApp:
             text="Diagnostics…",
             style="Header.TButton",
             command=self._open_diagnostics,
-        ).pack(side="right", padx=(3, 0))
+        ).pack(side="right", padx=(2, 0))
+        ttk.Button(
+            self._vbar_diag,
+            text="Seeds…",
+            style="Header.TButton",
+            command=self._open_seed_browser,
+        ).pack(side="right", padx=(2, 1))
         self._grade_label = tk.Label(
             self._vbar_diag,
             textvariable=self._grade_var,
@@ -1480,12 +1504,90 @@ class DoomForgeApp:
         finally:
             self._inspector_loading = False
 
+    # ------------------------------------------------------------------ Undo / Redo History
+    def _capture_history_snapshot(self) -> dict[str, Any]:
+        return {
+            "config": self._read_config_from_vars().to_dict(),
+            "preset": self.preset_var.get(),
+            "active_map_index": self.active_map_index,
+            "selected_room_id": self.selected_room_id,
+            "selected_edge_key": self.selected_edge_key,
+        }
+
+    def _update_history_buttons(self) -> None:
+        if hasattr(self, "_undo_btn"):
+            self._undo_btn.configure(state="normal" if self._undo_stack else "disabled")
+        if hasattr(self, "_redo_btn"):
+            self._redo_btn.configure(state="normal" if self._redo_stack else "disabled")
+
+    def _push_undo_snapshot(self) -> None:
+        if self._in_history_restore:
+            return
+        try:
+            snap = self._capture_history_snapshot()
+        except Exception:
+            return
+        self._undo_stack.append(snap)
+        if len(self._undo_stack) > 40:
+            self._undo_stack = self._undo_stack[-40:]
+        self._redo_stack.clear()
+        self._update_history_buttons()
+
+    def _restore_history_snapshot(self, snap: dict[str, Any]) -> None:
+        self._in_history_restore = True
+        try:
+            cfg = MapConfig.from_dict(snap["config"])
+            self._load_config_into_vars(cfg)
+            self.preset_var.set(str(snap.get("preset", "Custom")))
+            self.active_map_index = min(int(snap.get("active_map_index", 0)), max(0, cfg.map_count - 1))
+            self.selected_room_id = snap.get("selected_room_id")
+            self.selected_edge_key = snap.get("selected_edge_key")
+            self._preserve_camera = True
+            self._update_counts_label()
+            self._update_history_buttons()
+            self.trigger_generate(immediate=True)
+        finally:
+            self._in_history_restore = False
+
+    def undo(self) -> bool:
+        if not self._undo_stack:
+            return False
+        cur = self._capture_history_snapshot()
+        snap = self._undo_stack.pop()
+        self._redo_stack.append(cur)
+        self._restore_history_snapshot(snap)
+        self.status_var.set(f"Undid last edit ({len(self._undo_stack)} undo step(s) left)")
+        return True
+
+    def redo(self) -> bool:
+        if not self._redo_stack:
+            return False
+        cur = self._capture_history_snapshot()
+        snap = self._redo_stack.pop()
+        self._undo_stack.append(cur)
+        self._restore_history_snapshot(snap)
+        self.status_var.set(f"Redid edit ({len(self._redo_stack)} redo step(s) left)")
+        return True
+
+    def _on_undo_key(self, _evt: Any = None) -> str | None:
+        if isinstance(self.root.focus_get(), tk.Text):
+            return None
+        self.undo()
+        return "break"
+
+    def _on_redo_key(self, _evt: Any = None) -> str | None:
+        if isinstance(self.root.focus_get(), tk.Text):
+            return None
+        self.redo()
+        return "break"
+
     def _apply_corridor_override(self, _field: str = "") -> None:
         if self._inspector_loading or not self.selected_edge_key:
             return
         cm = self._corridor_by_key(self.selected_edge_key)
         if cm is None:
             return
+        self._push_undo_snapshot()
         ov = EdgeOverride(
             room_a=cm["room_a"],
             room_b=cm["room_b"],
@@ -1503,6 +1605,7 @@ class DoomForgeApp:
     def _reset_selected_corridor(self) -> None:
         if not self.selected_edge_key:
             return
+        self._push_undo_snapshot()
         self.config.remove_edge_override(self.active_map_index, self.selected_edge_key)
         self._preserve_camera = True
         self._update_counts_label()
@@ -1519,6 +1622,7 @@ class DoomForgeApp:
         self._stamp_prefab_on_room(rm.room_id, None if chosen == "(None)" else chosen)
 
     def _stamp_prefab_on_room(self, room_id: int, prefab_name: str | None) -> None:
+        self._push_undo_snapshot()
         ov = self._ensure_override(room_id)
         ov.prefab_name = prefab_name
         if prefab_name:
@@ -1547,6 +1651,7 @@ class DoomForgeApp:
         rm = self._room_by_id(self.selected_room_id)
         if rm is None:
             return
+        self._push_undo_snapshot()
         want_pin = bool(self._insp_pin_var.get())
         if want_pin:
             self._snapshot_room_into_override(rm, pinned=True)
@@ -1565,6 +1670,12 @@ class DoomForgeApp:
         rm = self._room_by_id(self.selected_room_id)
         if rm is None:
             return
+        pre_snap = None
+        if not self._in_history_restore:
+            try:
+                pre_snap = self._capture_history_snapshot()
+            except Exception:
+                pre_snap = None
         ov = self._ensure_override(rm.room_id)
         changed = False
 
@@ -1621,6 +1732,12 @@ class DoomForgeApp:
             changed = True
 
         if changed:
+            if pre_snap is not None:
+                self._undo_stack.append(pre_snap)
+                if len(self._undo_stack) > 40:
+                    self._undo_stack = self._undo_stack[-40:]
+                self._redo_stack.clear()
+                self._update_history_buttons()
             ov.normalize()
             self._update_counts_label()
             self._preserve_camera = True
@@ -1631,6 +1748,7 @@ class DoomForgeApp:
         rm = self._room_by_id(room_id)
         if rm is None:
             return
+        self._push_undo_snapshot()
         self._room_reroll_counter += 1
         r_rng = random.Random(self.config.seed ^ (room_id * 7919) ^ (self._room_reroll_counter * 104729))
         ov = self._ensure_override(rm.room_id)
@@ -1655,12 +1773,14 @@ class DoomForgeApp:
     def _reset_single_room(self, room_id: int | None) -> None:
         if room_id is None:
             return
+        self._push_undo_snapshot()
         self.config.remove_room_override(self.active_map_index, room_id)
         self._preserve_camera = True
         self._update_counts_label()
         self.trigger_generate(immediate=True)
 
     def _on_clear_all_overrides(self) -> None:
+        self._push_undo_snapshot()
         self.config.clear_map_overrides(self.active_map_index)
         if self.active_map_index == 0:
             self.config.variation_seed = 0
@@ -1698,6 +1818,7 @@ class DoomForgeApp:
     def _on_preset_selected(self, _e: Any = None) -> None:
         name = self.preset_var.get()
         if name in PRESETS:
+            self._push_undo_snapshot()
             preset_cfg = PRESETS[name].copy()
             preset_cfg.seed = parse_seed(self.seed_str_var.get())
             self._reset_designer_overrides()
@@ -1728,6 +1849,7 @@ class DoomForgeApp:
         if not path:
             return
         try:
+            self._push_undo_snapshot()
             cfg = MapConfig.load_json(path)
             self.selected_room_id = None
             self.selected_edge_key = None
@@ -1739,12 +1861,14 @@ class DoomForgeApp:
             messagebox.showerror("Load Preset Failed", str(exc))
 
     def _on_random_seed(self) -> None:
+        self._push_undo_snapshot()
         self._reset_designer_overrides()
         self._preserve_camera = False
         self.seed_str_var.set(str(random_seed()))
         self.trigger_generate(immediate=True)
 
     def _on_reroll_unpinned(self) -> None:
+        self._push_undo_snapshot()
         gm = self._active_map()
         idx = self.active_map_index
         r_ov = self.config.get_room_overrides(idx)
@@ -2079,9 +2203,72 @@ class DoomForgeApp:
             self.root,
             gm.map_data,
             on_jump=self._on_diagnostics_jump,
+            on_autofix=self._on_autofix_balance,
             ui_font=self.ui_font,
             mono_font=self.mono_font,
         )
+
+    def _on_autofix_balance(self) -> list[str]:
+        gm = self._active_map()
+        if not gm:
+            return []
+        cur_cfg = self._read_config_from_vars()
+        fixed_cfg, changes = compute_balance_autofix(cur_cfg, gm.map_data, map_index=self.active_map_index)
+        if not changes:
+            self.status_var.set("Map is already well-balanced — no auto-fix needed.")
+            return []
+        self._push_undo_snapshot()
+        self._load_config_into_vars(fixed_cfg)
+        self.preset_var.set("Custom")
+        self._preserve_camera = True
+        summary = "; ".join(changes[:3])
+        if len(changes) > 3:
+            summary += f" (+{len(changes) - 3} more)"
+        self.status_var.set(f"Auto-Fix applied: {summary}")
+        self.trigger_generate(immediate=True)
+        return changes
+
+    def _open_seed_browser(self) -> None:
+        if self._seed_browser_win is not None and self._seed_browser_win.winfo_exists():
+            self._seed_browser_win.lift()
+            self._seed_browser_win.focus_force()
+            return
+        self._seed_browser_win = SeedBrowserDialog(
+            self.root,
+            self._read_config_from_vars(),
+            on_select_seed=self._on_seed_browser_pick,
+            ui_font=self.ui_font,
+            mono_font=self.mono_font,
+        )
+
+    def _on_seed_browser_pick(
+        self,
+        seed: int,
+        gen_wad: GeneratedWad | None = None,
+        report: Any = None,
+    ) -> None:
+        self._push_undo_snapshot()
+        self._reset_designer_overrides()
+        self.seed_str_var.set(str(int(seed)))
+        self.config.seed = int(seed)
+        self.selected_room_id = None
+        self.selected_edge_key = None
+        self._preserve_camera = False
+        if self.config.map_count == 1 and gen_wad is not None and report is not None:
+            # Cancel any pending stale generation and display the pre-built candidate immediately
+            self._gen_job_id += 1
+            self._generating = False
+            self.current_wad = gen_wad
+            self.current_report = report
+            self.active_map_index = 0
+            self.warp_var.set(1)
+            self._rebuild_map_switcher()
+            self._update_status_badge()
+            self._populate_inspector()
+            self.fit_view()
+            self.status_var.set(f"Loaded seed {seed} from Seed Browser")
+        else:
+            self.trigger_generate(immediate=True)
 
     def _on_diagnostics_jump(self, kind: str, ident: Any) -> None:
         gm = self._active_map()
@@ -2950,6 +3137,44 @@ class DoomForgeApp:
             messagebox.showinfo("Pillow Required", "Install Pillow (`pip install pillow`) to export PNG previews.")
         except Exception as exc:
             messagebox.showerror("PNG Export Failed", str(exc))
+
+    def export_map_sheet(self, path: str | Path, width: int = 1920, height: int = 1080) -> Path:
+        """Export a combined 2D Blueprint + Iso 3D Cutaway + Diagnostics poster PNG."""
+        gm = self._active_map()
+        if not gm:
+            raise RuntimeError("No generated map to export.")
+        return render_map_sheet_png(
+            gm.map_data,
+            path,
+            heatmap_mode=self._heatmap_var.get().lower(),
+            angle_deg=self._iso_angle,
+            cutaway=self._iso_cutaway_var.get(),
+            show_flow=self._layer_vars["flow"].get(),
+            width=width,
+            height=height,
+        )
+
+    def _on_export_sheet(self) -> None:
+        gm = self._active_map()
+        if not gm:
+            messagebox.showwarning("No Map", "Generate a map before exporting a map sheet.")
+            return
+        default_name = f"doomforge_{gm.map_data.slot.lower()}_seed{gm.map_data.seed}_sheet.png"
+        path = filedialog.asksaveasfilename(
+            title="Export Combined Map Sheet PNG",
+            initialfile=default_name,
+            defaultextension=".png",
+            filetypes=[("PNG Image", "*.png"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            self.export_map_sheet(path)
+            self.status_var.set(f"Exported map sheet PNG: {Path(path).name}")
+        except ImportError:
+            messagebox.showinfo("Pillow Required", "Install Pillow (`pip install pillow`) to export map sheets.")
+        except Exception as exc:
+            messagebox.showerror("Map Sheet Export Failed", str(exc))
 
 
 def launch_gui() -> int:

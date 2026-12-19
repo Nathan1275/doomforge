@@ -80,6 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--campaign-name", help="Campaign title for UMAPINFO / MAPINFO metadata.")
     p.add_argument("--prefab", action="append", metavar="SLUG", help="Stamp a reusable room prefab into each map (repeatable).")
     p.add_argument("-o", "--output", default="doomforge_out.wad", help="Output PWAD file path.")
+    p.add_argument("--sheet", metavar="PNG_PATH", help="Export a combined 2D + Iso 3D + Diagnostics PNG map sheet for the first map.")
     p.add_argument("--validate", action="store_true", help="Run full binary WAD validation after generation.")
     return p
 
@@ -159,6 +160,11 @@ def main(argv: list[str] | None = None) -> int:
     for gm in gen.maps:
         if gm.map_data.stats:
             print("  " + gm.map_data.stats.summary_text())
+
+    if args.sheet and gen.maps:
+        from .map_sheet import render_map_sheet_png
+        sheet_path = render_map_sheet_png(gen.maps[0].map_data, args.sheet)
+        print(f"Exported map sheet PNG: {sheet_path}")
 
     if args.validate:
         report = validate_wad(gen.wad_bytes, game=cfg.game)

@@ -255,6 +255,78 @@ class TestGuiSmoke(unittest.TestCase):
             app._layer_vars["chokepoints"].set(False)
             app.set_view_mode("2d")
 
+            # Phase 6: Undo/Redo, Auto-Fix Balance, Batch Seed Browser, and Map Sheet export
+            from doomforge.seed_browser import SeedBrowserDialog, evaluate_seed_candidates
+
+            prev_seed = app.seed_str_var.get()
+            app._on_random_seed()
+            self._pump_until_ready(root, app)
+            new_seed = app.seed_str_var.get()
+            self.assertTrue(app._undo_stack)
+            self.assertTrue(app.undo())
+            self._pump_until_ready(root, app)
+            self.assertEqual(app.seed_str_var.get(), prev_seed)
+            self.assertTrue(app.redo())
+            self._pump_until_ready(root, app)
+            self.assertEqual(app.seed_str_var.get(), new_seed)
+
+            # Auto-Fix Balance smoke check (never raises)
+            app._on_autofix_balance()
+            self._pump_until_ready(root, app)
+
+            # Map Sheet export check
+            with tempfile.TemporaryDirectory() as tmp:
+                sheet_out = Path(tmp) / "map_sheet.png"
+                app._heatmap_var.set("Combat")
+                app._layer_vars["flow"].set(True)
+                app.export_map_sheet(sheet_out)
+                self.assertTrue(sheet_out.is_file())
+                self.assertGreater(sheet_out.stat().st_size, 20_000)
+                shot_sheet = os.environ.get("DOOMFORGE_GUI_SHOT_SHEET")
+                if shot_sheet:
+                    Path(shot_sheet).write_bytes(sheet_out.read_bytes())
+                app._heatmap_var.set("Off")
+                app._layer_vars["flow"].set(False)
+
+            # Seed Browser dialog check (deterministic 3-seed batch, no background hang)
+            seed_dlg = SeedBrowserDialog(
+                root,
+                app._read_config_from_vars(),
+                on_select_seed=app._on_seed_browser_pick,
+                auto_roll=False,
+                ui_font=app.ui_font,
+                mono_font=app.mono_font,
+            )
+            ranked = evaluate_seed_candidates(
+                app._read_config_from_vars(),
+                [101, 202, 303],
+            )
+            seed_dlg.populate_results(ranked)
+            seed_dlg._status_var.set(f"Ranked {len(ranked)} candidate seed(s)")
+            root.update_idletasks()
+            root.update()
+            shot_seeds = os.environ.get("DOOMFORGE_GUI_SHOT_SEEDS")
+            if shot_seeds:
+                seed_dlg.lift()
+                seed_dlg.focus_force()
+                root.update_idletasks()
+                root.update()
+                time.sleep(0.3)
+                os.system(f"scrot -u '{shot_seeds}' 2>/dev/null || scrot '{shot_seeds}'")
+            seed_dlg._on_load_selected()
+            self._pump_until_ready(root, app)
+            self.assertEqual(app.seed_str_var.get(), str(ranked[0]["seed"]))
+
+            shot_p6_toolbar = os.environ.get("DOOMFORGE_GUI_SHOT_P6")
+            if shot_p6_toolbar:
+                app._heatmap_var.set("Combat")
+                app._layer_vars["flow"].set(True)
+                app.fit_view()
+                root.update_idletasks()
+                root.update()
+                time.sleep(0.3)
+                os.system(f"scrot -u '{shot_p6_toolbar}' 2>/dev/null || scrot '{shot_p6_toolbar}'")
+
             # Optional legacy screenshot capture
             shot_path = os.environ.get("DOOMFORGE_GUI_SCREENSHOT")
             if shot_path:
