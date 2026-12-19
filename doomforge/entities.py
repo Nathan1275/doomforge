@@ -60,10 +60,10 @@ class PlacementTracker:
         sec_c = self.geom.sectors[center[-1]]
         if sec_c.ceil_h - sec_c.floor_h < 64:
             return False
-        # Verify clearance against already placed things
+        # Verify clearance against already placed things using Doom's square AABB collision
         for px, py, pr in self.placed:
-            min_d = radius + pr + 8
-            if (x - px) * (x - px) + (y - py) * (y - py) < min_d * min_d:
+            min_sep = radius + pr + 8
+            if abs(x - px) < min_sep and abs(y - py) < min_sep:
                 return False
         return True
 
@@ -209,9 +209,14 @@ def _place_weapons_and_secrets(
     tracker: PlacementTracker,
     things: list[Thing],
     rng: random.Random,
-) -> list[int]:
-    """Place progressive weapons across zones and generous rewards inside secret vaults."""
+) -> tuple[dict[int, int], list[int]]:
+    """Place progressive weapons across zones and generous rewards inside secret vaults.
+
+    Returns (main_weapon_min_zone, all_placed_weapons). Secret-room weapons are excluded
+    from main_weapon_min_zone so unfound secrets never starve main-path ammo.
+    """
     is_d2 = config.game == "doom2"
+    main_weapon_min_zone: dict[int, int] = {}
     placed_weapons: list[int] = []
 
     # Always give a shotgun (2001) near the start room!
@@ -221,6 +226,7 @@ def _place_weapons_and_secrets(
         things.append(Thing(sg_pos[0], sg_pos[1], 0, 2001, MTF_EASY | MTF_MEDIUM | MTF_HARD))
         tracker.register(sg_pos[0], sg_pos[1], 20)
         placed_weapons.append(2001)
+        main_weapon_min_zone[2001] = start_room.zone
 
     # Progression weapon sequence by zone
     if is_d2:
@@ -233,7 +239,6 @@ def _place_weapons_and_secrets(
     ]
     non_start_rooms.sort(key=lambda r: (r.zone, rng.random()))
 
-    # Decide how many weapons to scatter based on map size & monster density
     target_weapons = min(len(progression), max(2, len(non_start_rooms) // 4))
     if config.monster_density in ("high", "slaughter"):
         target_weapons = len(progression)
@@ -246,6 +251,9 @@ def _place_weapons_and_secrets(
             things.append(Thing(pos[0], pos[1], 0, w_id, MTF_EASY | MTF_MEDIUM | MTF_HARD))
             tracker.register(pos[0], pos[1], 20)
             placed_weapons.append(w_id)
+            prev_z = main_weapon_min_zone.get(w_id)
+            if prev_z is None or target_room.zone < prev_z:
+                main_weapon_min_zone[w_id] = target_room.zone
 
     # Secret rooms: high-value rewards on pedestals!
     secret_rewards_power = [2013, 2019, 8, 2026]  # Soulsphere, Blue Armor, Backpack, Computer Map
@@ -260,20 +268,18 @@ def _place_weapons_and_secrets(
         if tracker.is_clear(ped[0], ped[1], 18):
             things.append(Thing(ped[0], ped[1], 0, reward_id, MTF_EASY | MTF_MEDIUM | MTF_HARD))
             tracker.register(ped[0], ped[1], 22)
-        # Bonus weapon or ammo box
         bonus_w = secret_rewards_weapon[idx % len(secret_rewards_weapon)]
         bw_pos = _random_spot_in_room(r, tracker, 20, rng)
         if bw_pos:
             things.append(Thing(bw_pos[0], bw_pos[1], 0, bonus_w, MTF_EASY | MTF_MEDIUM | MTF_HARD))
             tracker.register(bw_pos[0], bw_pos[1], 20)
             placed_weapons.append(bonus_w)
-        # Extra cell pack / shell box
         ammo_pos = _random_spot_in_room(r, tracker, 20, rng)
         if ammo_pos:
             things.append(Thing(ammo_pos[0], ammo_pos[1], 0, 2049, MTF_EASY | MTF_MEDIUM | MTF_HARD))
             tracker.register(ammo_pos[0], ammo_pos[1], 20)
 
-    return placed_weapons
+    return main_weapon_min_zone, placed_weapons
 
 
 def _place_monsters(
@@ -285,38 +291,91 @@ def _place_monsters(
     things: list[Thing],
     rng: random.Random,
     room_overrides: dict[int, Any] | None = None,
-) -> tuple[int, int, int, int]:
-    """Populate monsters scaled by room area, zone, density, tier, and game.
+) -> tuple[int, int, int, int, dict[int, int], dict[int, int], dict[int, int]]:
+    """Populate monsters scaled by room area, zone, density, tier, and game with boss/Arch-Vile caps.
 
-    Returns (total_hp_budget, count_easy, count_medium, count_hard).
+    Returns (total_hp_hard, count_easy, count_medium, count_hard, room_hp_hard, zone_hp_med, zone_hp_hard).
     """
     from .prefabs import get_prefab
 
     r_ov_map = room_overrides if room_overrides is not None else config.room_overrides
     density_mult = DIFFICULTY_CURVE[config.monster_density]
     if density_mult <= 0.0:
-        return 0, 0, 0, 0
+        return 0, 0, 0, 0, {}, {}, {}
 
     if config.progressive_difficulty and map_index > 0:
         density_mult *= 1.0 + min(0.6, map_index * 0.12)
 
-    total_hp = 0
+    total_hp_hard = 0
     c_easy = 0
     c_med = 0
     c_hard = 0
+    room_hp_hard: dict[int, int] = {}
+    zone_hp_med: dict[int, int] = {}
+    zone_hp_hard: dict[int, int] = {}
 
-    # Place a pair of gentle guards in start room only on high/slaughter? Keep start room safe!
     start_room = next(r for r in plan.rooms if r.room_id == plan.start_room_id)
     start_pt = (start_room.cx, start_room.cy)
+    non_secret_rooms = [r for r in plan.rooms if r.role not in ("start", "secret")]
+    max_zone = max((r.zone for r in non_secret_rooms), default=0)
+
+    if not config.allow_cyber_spider:
+        max_huge_bosses = 0
+    elif config.monster_density == "slaughter" and config.monster_tier == "boss":
+        max_huge_bosses = 3
+    elif config.size in ("large", "huge"):
+        max_huge_bosses = 2
+    else:
+        max_huge_bosses = 1
+    max_archviles = 6 if config.monster_density == "slaughter" else 3
+    huge_bosses_placed = 0
+    archviles_placed = 0
+
+    def _spawn_one(r: RoomMeta, tdef: Any, flags: int) -> bool:
+        nonlocal total_hp_hard, c_easy, c_med, c_hard
+        if r.ceil_h - r.floor_h < tdef.height + 16:
+            return False
+        pos = _random_spot_in_room(r, tracker, tdef.radius, rng, attempts=24)
+        if pos is None:
+            return False
+        ang = _angle_deg(pos, start_pt)
+        things.append(Thing(pos[0], pos[1], ang, tdef.type_id, flags))
+        tracker.register(pos[0], pos[1], tdef.radius)
+        if flags & MTF_EASY:
+            c_easy += 1
+        if flags & MTF_MEDIUM:
+            c_med += 1
+            zone_hp_med[r.zone] = zone_hp_med.get(r.zone, 0) + tdef.hp
+        if flags & MTF_HARD:
+            c_hard += 1
+            total_hp_hard += tdef.hp
+            room_hp_hard[r.room_id] = room_hp_hard.get(r.room_id, 0) + tdef.hp
+            zone_hp_hard[r.zone] = zone_hp_hard.get(r.zone, 0) + tdef.hp
+        return True
+
+    # Guarantee 1 showcase boss in the biggest late arena/exit when explicitly enabled
+    showcase_room_id: int | None = None
+    if max_huge_bosses > 0 and config.monster_tier == "boss":
+        cands = [
+            r for r in non_secret_rooms
+            if r.width_cells >= 14 and r.height_cells >= 14
+            and (r.zone >= max(1, max_zone - 1) or r.role in ("arena", "tiered_arena", "exit"))
+        ]
+        if cands:
+            cands.sort(key=lambda r: (1 if r.role in ("arena", "tiered_arena", "exit") else 0, r.zone, r.area_units), reverse=True)
+            showcase_room_id = cands[0].room_id
 
     for r in plan.rooms:
         if r.role in ("start", "secret"):
             continue
-        # Rough area in 64x64 tiles
         tiles = r.area_units / (64.0 * 64.0)
         base_count = max(1, int(round(tiles * 0.08 * density_mult)))
         if r.role in ("arena", "hub", "key_shrine", "exit"):
             base_count = max(2, int(round(base_count * 1.45)))
+        elif r.role == "tiered_arena":
+            base_count = max(2, int(round(base_count * 1.40)))
+        elif r.role in ("nukage_bridge", "spiral_tower"):
+            base_count = max(2, int(round(base_count * 1.15)))
         if config.monster_density == "slaughter":
             base_count = min(22, max(6, int(round(base_count * 1.2))))
         else:
@@ -342,102 +401,233 @@ def _place_monsters(
         if not pool:
             continue
 
-        # Ensure at most one huge boss per room
-        placed_boss = False
-        for i in range(base_count):
-            tdef = rng.choice(pool)
-            if tdef.tier == 4 and placed_boss:
-                lower = [m for m in pool if m.tier < 4]
-                if not lower:
-                    continue
-                tdef = rng.choice(lower)
-            # Check room ceiling height vs monster height
-            if r.ceil_h - r.floor_h < tdef.height + 16:
-                continue
+        boss_pool = [m for m in pool if m.type_id in (16, 7)]
+        av_pool = [m for m in pool if m.type_id == 64]
+        regular_pool = [m for m in pool if m.type_id not in (16, 7, 64)]
+        if not regular_pool:
+            regular_pool = [m for m in get_monster_pool(config.game, "balanced", max(1, eff_zone), False) if m.type_id not in (16, 7, 64)]
+        if not regular_pool:
+            continue
 
-            pos = _random_spot_in_room(r, tracker, tdef.radius, rng, attempts=24)
-            if pos is None:
-                continue
-            ang = _angle_deg(pos, start_pt)
+        placed_boss_in_room = False
+        placed_av_in_room = False
+        room_boss_eligible = (
+            bool(boss_pool)
+            and huge_bosses_placed < max_huge_bosses
+            and r.width_cells >= 14
+            and r.height_cells >= 14
+            and (r.zone >= max(1, max_zone - 1) or r.role in ("arena", "tiered_arena", "exit"))
+        )
 
-            # Authentic Doom skill flag distribution!
+        # Optionally place showcase or rolled huge boss first while the room is open
+        if room_boss_eligible and (r.room_id == showcase_room_id or rng.random() < 0.20):
+            fit_bosses = [
+                b for b in boss_pool
+                if (b.type_id != 7 or (r.width_cells >= 18 and r.height_cells >= 18))
+                and (r.ceil_h - r.floor_h >= b.height + 16)
+            ]
+            if fit_bosses:
+                bdef = rng.choice(fit_bosses)
+                b_flags = MTF_EASY | MTF_MEDIUM | MTF_HARD if base_count <= 2 else MTF_MEDIUM | MTF_HARD
+                if _spawn_one(r, bdef, b_flags):
+                    placed_boss_in_room = True
+                    huge_bosses_placed += 1
+
+        start_idx = 1 if placed_boss_in_room else 0
+        for i in range(start_idx, base_count):
+            tdef = None
+            if (
+                av_pool
+                and not placed_av_in_room
+                and archviles_placed < max_archviles
+                and r.zone >= 1
+                and rng.random() < 0.08
+            ):
+                tdef = av_pool[0]
+            else:
+                tdef = rng.choice(regular_pool)
+
             if i < max(1, int(base_count * 0.50)):
                 flags = MTF_EASY | MTF_MEDIUM | MTF_HARD
-                c_easy += 1
-                c_med += 1
-                c_hard += 1
             elif i < max(1, int(base_count * 0.80)):
                 flags = MTF_MEDIUM | MTF_HARD
-                c_med += 1
-                c_hard += 1
             else:
                 flags = MTF_HARD
-                c_hard += 1
 
-            things.append(Thing(pos[0], pos[1], ang, tdef.type_id, flags))
-            tracker.register(pos[0], pos[1], tdef.radius)
-            total_hp += tdef.hp
-            if tdef.tier == 4:
-                placed_boss = True
+            if _spawn_one(r, tdef, flags):
+                if tdef.type_id == 64:
+                    placed_av_in_room = True
+                    archviles_placed += 1
 
-    return total_hp, c_easy, c_med, c_hard
+    return total_hp_hard, c_easy, c_med, c_hard, room_hp_hard, zone_hp_med, zone_hp_hard
 
 
 def _place_ammo_health_decor(
     plan: LayoutPlan,
     geom: BuiltGeometry,
     config: MapConfig,
-    placed_weapons: list[int],
-    total_monster_hp: int,
+    main_weapon_min_zone: dict[int, int],
+    total_hp_hard: int,
+    room_hp_hard: dict[int, int],
+    zone_hp_med: dict[int, int],
+    zone_hp_hard: dict[int, int],
     tracker: PlacementTracker,
     things: list[Thing],
     rng: random.Random,
 ) -> None:
-    """Place ammo proportional to HP budget, health/armor, radsuits near hazards, barrels, and decor."""
-    ammo_mult = {"scarce": 1.15, "standard": 1.75, "generous": 2.65}[config.ammo_balance]
-    health_mult = {"scarce": 0.6, "standard": 1.0, "generous": 1.65}[config.health_balance]
+    """Place starter cache, zone-balanced ammo, capped armors, scaled health, radsuits, barrels, and decor."""
+    ammo_mult = {"scarce": 1.35, "standard": 1.85, "generous": 2.60}[config.ammo_balance]
+    health_mult = {"scarce": 0.65, "standard": 1.0, "generous": 1.55}[config.health_balance]
 
     non_secret = [r for r in plan.rooms if r.role != "secret"]
     if not non_secret:
         return
 
-    # Ensure player gets at least a starter ammo cache even on 0-monster tours
-    target_ammo_value = max(600, int(total_monster_hp * ammo_mult))
-    ammo_choices: list[tuple[int, int]] = [(2007, 100), (2008, 240), (2048, 500), (2049, 1200)]
-    if 2003 in placed_weapons:
-        ammo_choices.extend([(2010, 180), (2046, 900)])
-    if 2004 in placed_weapons or 2006 in placed_weapons:
-        ammo_choices.extend([(2047, 360), (17, 1800)])
+    start_room = next((r for r in non_secret if r.role == "start"), non_secret[0])
+    by_zone: dict[int, list[RoomMeta]] = {}
+    for r in non_secret:
+        by_zone.setdefault(r.zone, []).append(r)
 
-    ammo_sum = 0
-    attempts = 0
-    while ammo_sum < target_ammo_value and attempts < 200:
-        attempts += 1
-        r = rng.choice(non_secret)
-        t_id, val = rng.choice(ammo_choices)
-        pos = _random_spot_in_room(r, tracker, 18, rng, attempts=12, prefer_edge=True)
-        if pos:
-            things.append(Thing(pos[0], pos[1], 0, t_id, MTF_EASY | MTF_MEDIUM | MTF_HARD))
-            tracker.register(pos[0], pos[1], 18)
-            ammo_sum += val
+    def _pick_combat_room(z_rooms: list[RoomMeta]) -> RoomMeta:
+        weights = [max(40, room_hp_hard.get(rm.room_id, 0)) for rm in z_rooms]
+        return rng.choices(z_rooms, weights=weights, k=1)[0]
 
-    # Health & Armor scaled by room count & monster HP
-    med_count = max(2, int(round((len(non_secret) * 0.75 + total_monster_hp / 900.0) * health_mult)))
-    med_count = min(48, med_count)
-    for i in range(med_count):
-        r = rng.choice(non_secret)
-        if i % 4 == 0:
-            t_id = 2012  # Medikit
-        elif i % 4 == 1:
-            t_id = 2011  # Stimpack
-        elif i % 4 == 2:
-            t_id = 2014  # Health bonus
+    def _ammo_pool_for_zone(z: int, target_val: int, *, basic_only: bool = False) -> list[tuple[int, int]]:
+        big = target_val > 4000
+        # Shells & bullets always usable with Shotgun/Pistol
+        if big:
+            choices: list[tuple[int, int]] = [(2049, 1200), (2049, 1200), (2048, 500), (2008, 240)]
         else:
-            t_id = 2018 if rng.random() < 0.7 else 2015  # Green armor or bonus
+            choices = [(2007, 100), (2008, 240), (2048, 500), (2049, 1200)]
+        if basic_only:
+            return choices
+        rl_z = main_weapon_min_zone.get(2003)
+        if rl_z is not None and rl_z <= z:
+            choices.extend([(2046, 900), (2046, 900), (2010, 180)] if big else [(2010, 180), (2046, 900)])
+        pl_z = main_weapon_min_zone.get(2004)
+        bfg_z = main_weapon_min_zone.get(2006)
+        has_cell_w = (pl_z is not None and pl_z <= z) or (bfg_z is not None and bfg_z <= z)
+        if has_cell_w:
+            choices.extend([(17, 1800), (17, 1800), (2047, 360)] if big else [(2047, 360), (17, 1800)])
+        return choices
+
+    # Guaranteed starter ammo cache in Start room / Zone 0 when combat is enabled
+    z0_ammo_placed = 0
+    if config.monster_density != "none":
+        for t_id, val in ((2049, 1200), (2007, 100)):
+            pos = _random_spot_in_room(start_room, tracker, 18, rng, attempts=18, prefer_edge=True)
+            if pos:
+                things.append(Thing(pos[0], pos[1], 0, t_id, MTF_EASY | MTF_MEDIUM | MTF_HARD))
+                tracker.register(pos[0], pos[1], 18)
+                z0_ammo_placed += val
+
+    # Per-zone ammo allocation matched to Hard monster HP (and playable weapons in that zone)
+    if total_hp_hard <= 0:
+        # 0-monster architecture tour: light ammo flavor only
+        for _ in range(max(2, len(non_secret) // 3)):
+            r = rng.choice(non_secret)
+            pos = _random_spot_in_room(r, tracker, 18, rng, attempts=10, prefer_edge=True)
+            if pos:
+                things.append(Thing(pos[0], pos[1], 0, 2008, MTF_EASY | MTF_MEDIUM | MTF_HARD))
+                tracker.register(pos[0], pos[1], 18)
+    else:
+        # Account for Doom's starting 50 bullets (500 dmg) + Shotgun 8 shells (560 dmg) roughly in Zone 0
+        for z in sorted(by_zone.keys()):
+            z_rooms = by_zone[z]
+            z_hp_h = zone_hp_hard.get(z, 0)
+            if z_hp_h <= 0 and z > 0:
+                continue
+            target_z = int(z_hp_h * ammo_mult)
+            if z == 0:
+                target_z = max(target_z, int(z_hp_h * 1.55))
+                placed_z = z0_ammo_placed
+                pool_z = _ammo_pool_for_zone(z, target_z, basic_only=True)
+            else:
+                placed_z = 0
+                pool_z = _ammo_pool_for_zone(z, target_z, basic_only=False)
+
+            max_attempts = max(160, target_z // 120)
+            attempts = 0
+            while placed_z < target_z and attempts < max_attempts:
+                attempts += 1
+                r = _pick_combat_room(z_rooms)
+                t_id, val = rng.choice(pool_z)
+                pos = _random_spot_in_room(r, tracker, 18, rng, attempts=12, prefer_edge=True)
+                if pos:
+                    things.append(Thing(pos[0], pos[1], 0, t_id, MTF_EASY | MTF_MEDIUM | MTF_HARD))
+                    tracker.register(pos[0], pos[1], 18)
+                    placed_z += val
+
+            # If tight rooms couldn't fit enough small boxes, top up with high-value packs in any room of z
+            if placed_z < target_z and z_rooms:
+                fallback_big = [(2049, 1200), (2048, 500)]
+                if any(w in main_weapon_min_zone and main_weapon_min_zone[w] <= z for w in (2004, 2006)):
+                    fallback_big.insert(0, (17, 1800))
+                for _ in range(40):
+                    if placed_z >= target_z:
+                        break
+                    r = rng.choice(non_secret if attempts >= max_attempts else z_rooms)
+                    t_id, val = fallback_big[0]
+                    pos = _random_spot_in_room(r, tracker, 18, rng, attempts=16)
+                    if pos:
+                        things.append(Thing(pos[0], pos[1], 0, t_id, MTF_EASY | MTF_MEDIUM | MTF_HARD))
+                        tracker.register(pos[0], pos[1], 18)
+                        placed_z += val
+
+    # Capped Green Armors (1 tiny/small, 2 medium, 3 large/huge) spread across distinct zones
+    armor_cap = 1 if config.size in ("tiny", "small") else (2 if config.size == "medium" else 3)
+    sorted_zones = sorted(by_zone.keys())
+    picked_armor_zones: list[int] = []
+    if sorted_zones:
+        for i in range(min(armor_cap, len(sorted_zones))):
+            z_idx = int(i * (len(sorted_zones) - 1) / max(1, armor_cap - 1)) if armor_cap > 1 else 0
+            picked_armor_zones.append(sorted_zones[z_idx])
+    for z in picked_armor_zones:
+        r = start_room if z == 0 else rng.choice(by_zone[z])
+        pos = _random_spot_in_room(r, tracker, 18, rng, attempts=18, prefer_edge=True)
+        if pos:
+            things.append(Thing(pos[0], pos[1], 0, 2018, MTF_EASY | MTF_MEDIUM | MTF_HARD))
+            tracker.register(pos[0], pos[1], 18)
+
+    # Late-zone Blue Armor / Soulsphere on high/slaughter density (when health_balance != scarce)
+    if config.monster_density in ("high", "slaughter") and config.health_balance != "scarce":
+        late_rooms = [r for r in non_secret if r.role in ("arena", "tiered_arena", "exit") or r.zone == max(sorted_zones, default=0)]
+        if late_rooms:
+            late_rooms.sort(key=lambda r: (r.zone, room_hp_hard.get(r.room_id, 0)), reverse=True)
+            for t_id in ((2019, 2013) if config.monster_density == "slaughter" else (2019,)):
+                pos = _random_spot_in_room(late_rooms[0], tracker, 18, rng, attempts=20, prefer_edge=True)
+                if pos:
+                    things.append(Thing(pos[0], pos[1], 0, t_id, MTF_EASY | MTF_MEDIUM | MTF_HARD))
+                    tracker.register(pos[0], pos[1], 18)
+
+    # Health scaled from room count + Hard monster HP (Medikits & Stimpacks)
+    target_heal_hp = min(1600, max(50, int(round((len(non_secret) * 12 + total_hp_hard * 0.022) * health_mult))))
+    placed_heal_hp = 0
+    heal_pickups = 0
+    attempts = 0
+    while placed_heal_hp < target_heal_hp and heal_pickups < 80 and attempts < 220:
+        attempts += 1
+        r = _pick_combat_room(non_secret) if total_hp_hard > 0 else rng.choice(non_secret)
+        if total_hp_hard > 18000 or rng.random() < 0.55:
+            t_id, val = 2012, 25  # Medikit
+        else:
+            t_id, val = 2011, 10  # Stimpack
         pos = _random_spot_in_room(r, tracker, 18, rng, attempts=12, prefer_edge=True)
         if pos:
             things.append(Thing(pos[0], pos[1], 0, t_id, MTF_EASY | MTF_MEDIUM | MTF_HARD))
             tracker.register(pos[0], pos[1], 18)
+            placed_heal_hp += val
+            heal_pickups += 1
+
+    # Light health/armor bonus flavor pickups (separate from Medikit/Stimpack budget)
+    bonus_count = min(12, max(2, len(non_secret) // 3))
+    for i in range(bonus_count):
+        r = rng.choice(non_secret)
+        t_id = 2014 if i % 2 == 0 else 2015
+        pos = _random_spot_in_room(r, tracker, 16, rng, attempts=8, prefer_edge=True)
+        if pos:
+            things.append(Thing(pos[0], pos[1], 0, t_id, MTF_EASY | MTF_MEDIUM | MTF_HARD))
+            tracker.register(pos[0], pos[1], 16)
 
     # Radiation suits beside every hazard chamber!
     for r in non_secret:
@@ -491,7 +681,6 @@ def _place_teleporter_dests(
     """Register clearance around all teleporter pads and place Thing 14 on destination pads."""
     rooms_by_id = {r.room_id: r for r in plan.rooms}
     for tp in geom.teleporters.values():
-        # Reserve 48-unit bubble so monsters/items never block entry or telefrag players
         tracker.register(tp.cx, tp.cy, 48)
         if tp.is_dest:
             rm = rooms_by_id[tp.room_id]
@@ -506,61 +695,110 @@ def _place_trap_monsters(
     tracker: PlacementTracker,
     things: list[Thing],
     rng: random.Random,
-) -> tuple[int, int, int, int]:
-    """Spawn 1-3 monsters (radius <= 30) inside every ambush trap closet facing the doorway."""
+) -> tuple[int, int, int, int, dict[int, int], dict[int, int], dict[int, int]]:
+    """Spawn 1-3 monsters strictly inside each ambush trap closet with wall clearance & zero AABB overlap."""
     density_mult = DIFFICULTY_CURVE[config.monster_density]
     if density_mult <= 0.0 or not geom.traps:
-        return 0, 0, 0, 0
+        return 0, 0, 0, 0, {}, {}, {}
 
     rooms_by_id = {r.room_id: r for r in plan.rooms}
-    total_hp = 0
+    total_hp_hard = 0
     c_easy = 0
     c_med = 0
     c_hard = 0
+    room_hp_hard: dict[int, int] = {}
+    zone_hp_med: dict[int, int] = {}
+    zone_hp_hard: dict[int, int] = {}
 
     for t_info in geom.traps:
         rm = rooms_by_id[t_info.room_id]
+        xs = sorted({c[0] for c in t_info.closet_cells})
+        ys = sorted({c[1] for c in t_info.closet_cells})
+        if not xs or not ys:
+            continue
+        x0 = xs[0] * MICRO_CELL
+        x1 = (xs[-1] + 1) * MICRO_CELL
+        y0 = ys[0] * MICRO_CELL
+        y1 = (ys[-1] + 1) * MICRO_CELL
+        cw = x1 - x0
+        ch = y1 - y0
+        max_rad = 30 if (cw >= 128 or ch >= 128) else 24
+
         pool = get_monster_pool(config.game, config.monster_tier, max(1, rm.zone), False)
-        closet_pool = [m for m in pool if m.radius <= 30 and m.height <= 64]
+        closet_pool = [m for m in pool if m.radius <= max_rad and m.height <= 64 and m.type_id not in (16, 7, 64)]
         if not closet_pool:
-            closet_pool = [m for m in get_monster_pool(config.game, "low", 0, False) if m.radius <= 30]
+            closet_pool = [m for m in get_monster_pool(config.game, "low", 0, False) if m.radius <= max_rad]
         if not closet_pool:
             continue
 
-        count = 1 if config.monster_density == "low" else (2 if config.monster_density == "medium" else 3)
-        # Pick spread-out closet cells
-        xs = sorted({c[0] for c in t_info.closet_cells})
-        ys = sorted({c[1] for c in t_info.closet_cells})
-        spots: list[tuple[int, int]] = []
-        if len(xs) >= 3 and len(ys) >= 3:
-            mx, my = xs[len(xs) // 2], ys[len(ys) // 2]
-            candidates = [(mx, my), (xs[0], my), (xs[-1], my)]
-            for gx, gy in candidates:
-                spots.append((gx * MICRO_CELL + 16, gy * MICRO_CELL + 16))
-        else:
-            for gx, gy in t_info.closet_cells:
-                spots.append((gx * MICRO_CELL + 16, gy * MICRO_CELL + 16))
+        desired = 1 if config.monster_density == "low" else (2 if config.monster_density == "medium" else 3)
+        placed_in_closet: list[tuple[int, int, int]] = []  # (px, py, radius)
 
-        for i in range(min(count, len(spots))):
+        for i in range(desired):
+            # Build candidate spots inside closet bounds depending on closet aspect
             tdef = rng.choice(closet_pool)
-            px, py = spots[i]
+            rad = tdef.radius
+            lo_x, hi_x = x0 + rad + 4, x1 - rad - 4
+            lo_y, hi_y = y0 + rad + 4, y1 - rad - 4
+            if hi_x < lo_x or hi_y < lo_y:
+                # Fallback to smaller radius monster (r<=20) if available
+                small_pool = [m for m in closet_pool if m.radius <= 20]
+                if not small_pool:
+                    break
+                tdef = rng.choice(small_pool)
+                rad = tdef.radius
+                lo_x, hi_x = x0 + rad + 4, x1 - rad - 4
+                lo_y, hi_y = y0 + rad + 4, y1 - rad - 4
+                if hi_x < lo_x or hi_y < lo_y:
+                    break
+
+            mx, my = (x0 + x1) // 2, (y0 + y1) // 2
+            candidates: list[tuple[int, int]] = []
+            if i == 0 and desired == 1:
+                candidates = [(mx, my)]
+            elif cw >= ch:
+                candidates = [(mx, my), (lo_x, my), (hi_x, my), (lo_x, lo_y), (hi_x, hi_y), (lo_x, hi_y), (hi_x, lo_y)]
+            else:
+                candidates = [(mx, my), (mx, lo_y), (mx, hi_y), (lo_x, lo_y), (hi_x, hi_y), (lo_x, hi_y), (hi_x, lo_y)]
+
+            chosen: tuple[int, int] | None = None
+            for px, py in candidates:
+                px = max(lo_x, min(hi_x, px))
+                py = max(lo_y, min(hi_y, py))
+                if px - x0 < rad + 4 or x1 - px < rad + 4 or py - y0 < rad + 4 or y1 - py < rad + 4:
+                    continue
+                if any(abs(px - ox) < (rad + orad + 4) and abs(py - oy) < (rad + orad + 4) for ox, oy, orad in placed_in_closet):
+                    continue
+                chosen = (px, py)
+                break
+
+            if chosen is None:
+                # Stop cleanly instead of forcing a stuck or overlapping ambush monster
+                break
+
+            px, py = chosen
             if i == 0:
                 flags = MTF_EASY | MTF_MEDIUM | MTF_HARD
                 c_easy += 1
                 c_med += 1
                 c_hard += 1
+                zone_hp_med[rm.zone] = zone_hp_med.get(rm.zone, 0) + tdef.hp
             elif i == 1:
                 flags = MTF_MEDIUM | MTF_HARD
                 c_med += 1
                 c_hard += 1
+                zone_hp_med[rm.zone] = zone_hp_med.get(rm.zone, 0) + tdef.hp
             else:
                 flags = MTF_HARD
                 c_hard += 1
             things.append(Thing(px, py, t_info.facing_angle, tdef.type_id, flags))
-            tracker.register(px, py, tdef.radius)
-            total_hp += tdef.hp
+            tracker.register(px, py, rad)
+            placed_in_closet.append((px, py, rad))
+            total_hp_hard += tdef.hp
+            room_hp_hard[rm.room_id] = room_hp_hard.get(rm.room_id, 0) + tdef.hp
+            zone_hp_hard[rm.zone] = zone_hp_hard.get(rm.zone, 0) + tdef.hp
 
-    return total_hp, c_easy, c_med, c_hard
+    return total_hp_hard, c_easy, c_med, c_hard, room_hp_hard, zone_hp_med, zone_hp_hard
 
 
 def _place_setpiece_rewards(
@@ -598,18 +836,28 @@ def populate_entities(
     _place_teleporter_dests(plan, geom, tracker, things)
     _place_keys(plan, geom, tracker, things)
     _place_setpiece_rewards(plan, geom, config, tracker, things)
-    placed_weapons = _place_weapons_and_secrets(plan, geom, config, tracker, things, rng)
-    total_hp, c_easy, c_med, c_hard = _place_monsters(
-        plan, geom, config, map_index, tracker, things, rng, room_overrides=room_overrides
-    )
-    trap_hp, t_easy, t_med, t_hard = _place_trap_monsters(
+    main_weapon_min_zone, _placed_weapons = _place_weapons_and_secrets(
         plan, geom, config, tracker, things, rng
     )
-    total_hp += trap_hp
+    total_hp_hard, c_easy, c_med, c_hard, room_hp_hard, zone_hp_med, zone_hp_hard = _place_monsters(
+        plan, geom, config, map_index, tracker, things, rng, room_overrides=room_overrides
+    )
+    trap_hp, t_easy, t_med, t_hard, t_room_hp, t_zone_med, t_zone_hard = _place_trap_monsters(
+        plan, geom, config, tracker, things, rng
+    )
+    total_hp_hard += trap_hp
     c_easy += t_easy
     c_med += t_med
     c_hard += t_hard
+    for rid, hp in t_room_hp.items():
+        room_hp_hard[rid] = room_hp_hard.get(rid, 0) + hp
+    for z, hp in t_zone_med.items():
+        zone_hp_med[z] = zone_hp_med.get(z, 0) + hp
+    for z, hp in t_zone_hard.items():
+        zone_hp_hard[z] = zone_hp_hard.get(z, 0) + hp
     _place_ammo_health_decor(
-        plan, geom, config, placed_weapons, total_hp, tracker, things, rng
+        plan, geom, config, main_weapon_min_zone,
+        total_hp_hard, room_hp_hard, zone_hp_med, zone_hp_hard,
+        tracker, things, rng,
     )
     return things, start_pos, c_easy, c_med, c_hard

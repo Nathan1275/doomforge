@@ -878,29 +878,34 @@ def _stamp_trap_closet(
     portal_cells: set[tuple[int, int]],
     room_wall_tex: str,
 ) -> TrapClosetInfo | None:
-    """Attach a 3x1 closed ambush trap door + 3x3 monster closet on a clear exterior wall."""
+    """Attach a 3x1 closed ambush trap door + 5x3 (or 3x3 fallback) monster closet on a clear exterior wall."""
     theme = get_theme(room.theme_name)
-    # 3 wide x 4 deep (depth 0 = closed trap door, depths 1..3 = monster closet)
-    niche = _find_exterior_wall_niche(room, cells, portal_cells, width=3, depth=4)
+    # Prefer wider 5x3 (160x96) closet with centered 3-cell doorframe; fallback to 3x3 (96x96)
+    niche = _find_exterior_wall_niche(room, cells, portal_cells, width=5, depth=4)
+    niche_w = 5
+    if niche is None:
+        niche = _find_exterior_wall_niche(room, cells, portal_cells, width=3, depth=4)
+        niche_w = 3
     if niche is None:
         return None
     side, all_cells, out_angle = niche
     if side == "N":
-        door_cells = [c for c in all_cells if c[1] == room.gy1]
+        door_all = sorted((c for c in all_cells if c[1] == room.gy1), key=lambda c: c[0])
         closet_cells = [c for c in all_cells if c[1] > room.gy1]
         face_into_room = 270
     elif side == "S":
-        door_cells = [c for c in all_cells if c[1] == room.gy0 - 1]
+        door_all = sorted((c for c in all_cells if c[1] == room.gy0 - 1), key=lambda c: c[0])
         closet_cells = [c for c in all_cells if c[1] < room.gy0 - 1]
         face_into_room = 90
     elif side == "E":
-        door_cells = [c for c in all_cells if c[0] == room.gx1]
+        door_all = sorted((c for c in all_cells if c[0] == room.gx1), key=lambda c: c[1])
         closet_cells = [c for c in all_cells if c[0] > room.gx1]
         face_into_room = 180
     else:
-        door_cells = [c for c in all_cells if c[0] == room.gx0 - 1]
+        door_all = sorted((c for c in all_cells if c[0] == room.gx0 - 1), key=lambda c: c[1])
         closet_cells = [c for c in all_cells if c[0] < room.gx0 - 1]
         face_into_room = 0
+    door_cells = door_all[1:4] if niche_w == 5 else door_all
 
     # Closed ambush door (ceil_h == floor_h) tagged with trap_tag
     door_sid = _new_sector(
@@ -1648,6 +1653,8 @@ def build_geometry(
             cl = st.slice_ceils[idx]
 
             if idx in st.bar_indices:
+                if any(c in cells and sectors[cells[c][-1]].role in ("door", "trap_door", "bar", "lift") for c in sl):
+                    continue
                 bar_id = st.bar_indices[idx]
                 bar_tag = tags.next_tag()
                 adj_ceil = max(cl, fl + 128)
@@ -1678,54 +1685,80 @@ def build_geometry(
                         lift_cells_all.append(c)
                 continue
 
+            stamped_door = False
             if idx in st.door_indices:
                 key_color = st.door_indices[idx]
-                d_sid = _new_sector(
-                    sectors, cell_theme, sector_wall_tex,
-                    floor_h=fl,
-                    ceil_h=fl,
-                    floor_tex=corr_floor,
-                    ceil_tex=corr_ceil,
-                    light=max(112, base_light - 8),
-                    role="door",
-                    room_id=ra.room_id,
-                    theme_name=theme_name,
-                    wall_tex=corr_wall,
-                )
-                if idx == 0:
-                    sectors[room_main_sector[ra.room_id]].ceil_h = max(
-                        sectors[room_main_sector[ra.room_id]].ceil_h, fl + 112
-                    )
-                if idx == len(st.footprints) - 1:
-                    sectors[room_main_sector[rb.room_id]].ceil_h = max(
-                        sectors[room_main_sector[rb.room_id]].ceil_h, fl + 112
-                    )
 
-                axis = "x" if (st.dir_start[0] != 0 if idx == 0 else st.dir_end[0] != 0) else "y"
-                parent_wall = room_wall_tex.get(ra.room_id, corr_wall)
-                d_info = DoorInfo(
-                    sector_id=d_sid,
-                    cells=list(sl),
-                    key_color=key_color,
-                    is_secret=st.is_secret,
-                    axis=axis,
-                    room_a_id=ra.room_id,
-                    room_b_id=rb.room_id,
-                    tex=parent_wall if st.is_secret else door_tex,
-                    normal_wall_tex=parent_wall,
-                )
-                doors[d_sid] = d_info
-                for c in sl:
-                    cells[c] = ("full", d_sid)
-                mx = int(sum((c[0] + 0.5) * MICRO_CELL for c in sl) / len(sl))
-                my = int(sum((c[1] + 0.5) * MICRO_CELL for c in sl) / len(sl))
-                door_markers.append({
-                    "x": mx,
-                    "y": my,
-                    "key_color": key_color,
-                    "is_secret": st.is_secret,
-                })
-            else:
+                def _door_slice_clear(cand_sl: list[tuple[int, int]]) -> bool:
+                    for cx, cy in cand_sl:
+                        if (cx, cy) in cells and sectors[cells[(cx, cy)][-1]].role in ("door", "trap_door", "bar", "lift"):
+                            return False
+                        for ox, oy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                            nb = cells.get((cx + ox, cy + oy))
+                            if nb is not None and sectors[nb[-1]].role in ("door", "trap_door"):
+                                return False
+                    return True
+
+                target_sl = sl
+                if not _door_slice_clear(target_sl):
+                    if key_color is not None:
+                        shifted_idx = idx + (1 if idx == 0 else -1)
+                        if 0 <= shifted_idx < len(st.footprints) and _door_slice_clear(st.footprints[shifted_idx]):
+                            target_sl = st.footprints[shifted_idx]
+                        else:
+                            target_sl = []
+                    else:
+                        target_sl = []
+
+                if target_sl:
+                    d_sid = _new_sector(
+                        sectors, cell_theme, sector_wall_tex,
+                        floor_h=fl,
+                        ceil_h=fl,
+                        floor_tex=corr_floor,
+                        ceil_tex=corr_ceil,
+                        light=max(112, base_light - 8),
+                        role="door",
+                        room_id=ra.room_id,
+                        theme_name=theme_name,
+                        wall_tex=corr_wall,
+                    )
+                    if idx == 0:
+                        sectors[room_main_sector[ra.room_id]].ceil_h = max(
+                            sectors[room_main_sector[ra.room_id]].ceil_h, fl + 112
+                        )
+                    if idx == len(st.footprints) - 1:
+                        sectors[room_main_sector[rb.room_id]].ceil_h = max(
+                            sectors[room_main_sector[rb.room_id]].ceil_h, fl + 112
+                        )
+
+                    axis = "x" if (st.dir_start[0] != 0 if idx == 0 else st.dir_end[0] != 0) else "y"
+                    parent_wall = room_wall_tex.get(ra.room_id, corr_wall)
+                    d_info = DoorInfo(
+                        sector_id=d_sid,
+                        cells=list(target_sl),
+                        key_color=key_color,
+                        is_secret=st.is_secret,
+                        axis=axis,
+                        room_a_id=ra.room_id,
+                        room_b_id=rb.room_id,
+                        tex=parent_wall if st.is_secret else door_tex,
+                        normal_wall_tex=parent_wall,
+                    )
+                    doors[d_sid] = d_info
+                    for c in target_sl:
+                        cells[c] = ("full", d_sid)
+                    mx = int(sum((c[0] + 0.5) * MICRO_CELL for c in target_sl) / len(target_sl))
+                    my = int(sum((c[1] + 0.5) * MICRO_CELL for c in target_sl) / len(target_sl))
+                    door_markers.append({
+                        "x": mx,
+                        "y": my,
+                        "key_color": key_color,
+                        "is_secret": st.is_secret,
+                    })
+                    stamped_door = (target_sl is sl)
+
+            if not stamped_door:
                 prev_fl = st.step_heights[idx - 1] if idx > 0 else fl
                 is_stair = (not lift_set) and (
                     (fl != prev_fl) or (idx + 1 < len(st.footprints) and st.step_heights[idx + 1] != fl)

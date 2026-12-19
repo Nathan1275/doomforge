@@ -84,9 +84,24 @@ def detect_source_ports() -> list[str]:
         for app in ("GZDoom.app/Contents/MacOS/gzdoom", "DSDA-Doom.app/Contents/MacOS/dsda-doom"):
             add(str(Path("/Applications") / app))
     elif sys.platform == "win32":
-        prog = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
-        for sub in ("GZDoom/gzdoom.exe", "dsda-doom/dsda-doom.exe", "PrBoom+/prboom-plus.exe"):
-            add(str(prog / sub))
+        roots = [
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")),
+            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")),
+        ]
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            roots.append(Path(local_app) / "Programs")
+        win_subs = (
+            "GZDoom/gzdoom.exe",
+            "dsda-doom/dsda-doom.exe",
+            "PrBoom+/prboom-plus.exe",
+            "Woof/woof.exe",
+            "Crispy Doom/crispy-doom.exe",
+            "Chocolate Doom/chocolate-doom.exe",
+        )
+        for root in roots:
+            for sub in win_subs:
+                add(str(root / sub))
     return found
 
 
@@ -107,8 +122,13 @@ def detect_iwads() -> list[str]:
         Path.cwd(),
     ])
     if sys.platform == "win32":
-        search_dirs.append(Path(r"C:\Program Files (x86)\Steam\steamapps\common\Ultimate Doom\base"))
-        search_dirs.append(Path(r"C:\Program Files (x86)\Steam\steamapps\common\Doom 2\base"))
+        pf86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+        search_dirs.extend([
+            pf86 / "Steam" / "steamapps" / "common" / "DOOM + DOOM II" / "rerelease",
+            pf86 / "Steam" / "steamapps" / "common" / "Ultimate Doom" / "base",
+            pf86 / "Steam" / "steamapps" / "common" / "Doom 2" / "base",
+            pf86 / "Steam" / "steamapps" / "common" / "Final Doom" / "base",
+        ])
 
     found: list[str] = []
     seen: set[str] = set()
@@ -168,4 +188,7 @@ def launch_wad(
         cmd.extend(["-warp", str(map_index + 1)])
     else:
         cmd.extend(["-warp", str(config.episode), str(map_index + 1)])
+    if sys.platform == "win32":
+        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        return subprocess.Popen(cmd, creationflags=flags)
     return subprocess.Popen(cmd, start_new_session=True)

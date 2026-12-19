@@ -669,6 +669,154 @@ class TestWadGeneration(unittest.TestCase):
             self.assertTrue(out.is_file())
             self.assertGreater(out.stat().st_size, 1000)
 
+    def test_no_monster_aabb_overlaps_or_wall_clips(self) -> None:
+        from doomforge.map_data import ML_TWO_SIDED
+        from doomforge.things_catalog import THINGS_BY_ID
+
+        cases = [(f"preset:{n}", c.copy()) for n, c in PRESETS.items()]
+        cases.append(("narrow_64", MapConfig(game="doom2", size="medium", corridor_width=64, verticality="high", seed=99)))
+
+        def _seg_pt_dist_sq(px: int, py: int, x1: int, y1: int, x2: int, y2: int) -> float:
+            dx, dy = x2 - x1, y2 - y1
+            l2 = dx * dx + dy * dy
+            if l2 == 0:
+                return float((px - x1) ** 2 + (py - y1) ** 2)
+            t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / l2))
+            nx, ny = x1 + t * dx, y1 + t * dy
+            return (px - nx) ** 2 + (py - ny) ** 2
+
+        for label, cfg in cases:
+            if label.startswith("preset:"):
+                cfg.seed = 42
+            gen = generate_wad(cfg)
+            md = gen.maps[0].map_data
+            rep = validate_wad(gen.wad_bytes, game=cfg.game)
+            self.assertTrue(rep.ok, f"{label}: {rep.errors}")
+
+            actors = [
+                t for t in md.things
+                if THINGS_BY_ID.get(t.type_id) and THINGS_BY_ID[t.type_id].category in ("monster", "start")
+            ]
+            for i in range(len(actors)):
+                t1 = actors[i]
+                r1 = THINGS_BY_ID[t1.type_id].radius
+                for j in range(i + 1, len(actors)):
+                    t2 = actors[j]
+                    if not (t1.flags & t2.flags & 7):
+                        continue
+                    r2 = THINGS_BY_ID[t2.type_id].radius
+                    overlaps = abs(t1.x - t2.x) < (r1 + r2) and abs(t1.y - t2.y) < (r1 + r2)
+                    self.assertFalse(
+                        overlaps,
+                        f"{label}: AABB overlap {THINGS_BY_ID[t1.type_id].name} vs {THINGS_BY_ID[t2.type_id].name} "
+                        f"at ({t1.x},{t1.y}) vs ({t2.x},{t2.y})",
+                    )
+
+            one_sided = [
+                (md.vertices[ld.v1].x, md.vertices[ld.v1].y, md.vertices[ld.v2].x, md.vertices[ld.v2].y)
+                for ld in md.linedefs
+                if not (ld.flags & ML_TWO_SIDED)
+            ]
+            for th in actors:
+                r_chk = THINGS_BY_ID[th.type_id].radius - 1
+                for x1, y1, x2, y2 in one_sided:
+                    if min(x1, x2) - r_chk > th.x or max(x1, x2) + r_chk < th.x:
+                        continue
+                    if min(y1, y2) - r_chk > th.y or max(y1, y2) + r_chk < th.y:
+                        continue
+                    d2 = _seg_pt_dist_sq(th.x, th.y, x1, y1, x2, y2)
+                    self.assertGreaterEqual(
+                        d2, r_chk * r_chk,
+                        f"{label}: {THINGS_BY_ID[th.type_id].name} clips wall at ({th.x},{th.y})",
+                    )
+
+    def test_no_jammed_doors_or_unwalkable_corridor_steps(self) -> None:
+        from doomforge.map_data import ML_TWO_SIDED
+
+        cases = [
+            ("Sprawling Citadel", PRESETS["Sprawling Citadel"].copy()),
+            ("Architecture Tour", PRESETS["Architecture Tour"].copy()),
+        ]
+        for l_style in LAYOUT_STYLES:
+            for seed in range(1, 6):
+                cases.append((
+                    f"{l_style}:{seed}",
+                    MapConfig(game="doom2", size="medium", layout=l_style, verticality="high", key_count=3, seed=seed),
+                ))
+
+        for label, cfg in cases:
+            if label in ("Sprawling Citadel", "Architecture Tour"):
+                cfg.seed = 42
+            gen = generate_wad(cfg)
+            rep = validate_wad(gen.wad_bytes, game=cfg.game)
+            self.assertTrue(rep.ok, f"{label}: {rep.errors}")
+            md = gen.maps[0].map_data
+            for ld in md.linedefs:
+                if not (ld.flags & ML_TWO_SIDED):
+                    continue
+                fs = md.sectors[md.sidedefs[ld.front_side].sector_id]
+                bs = md.sectors[md.sidedefs[ld.back_side].sector_id]
+                roles = {fs.role, bs.role}
+                # Cross-room / corridor / stair seams (excluding lift/door/bar/window/same-room setpiece ledges)
+                if roles <= {"room", "corridor", "stair"} and (fs.room_id != bs.room_id or roles & {"corridor"}):
+                    diff = abs(fs.floor_h - bs.floor_h)
+                    self.assertLessEqual(
+                        diff, 24,
+                        f"{label}: steep step diff={diff} between {fs.role}(h={fs.floor_h},r={fs.room_id}) "
+                        f"and {bs.role}(h={bs.floor_h},r={bs.room_id})",
+                    )
+
+    def test_combat_balance_ammo_health_and_boss_caps(self) -> None:
+        from doomforge.things_catalog import THINGS_BY_ID
+
+        combat_presets = ("Classic E1", "Hell on Earth", "Fast Skirmish", "Sprawling Citadel", "Slaughter Arena")
+        for pname in combat_presets:
+            cfg = PRESETS[pname].copy()
+            cfg.seed = 42
+            gen = generate_wad(cfg)
+            md = gen.maps[0].map_data
+            rep = validate_wad(gen.wad_bytes, game=cfg.game)
+            self.assertTrue(rep.ok, f"{pname}: {rep.errors}")
+
+            z0_rooms = [r for r in md.rooms if r.zone == 0 and r.role != "secret"]
+            mon_hp_med = mon_hp_hard = z0_mon_hp = 0
+            ammo_dmg = 500 + 560  # starting 50 bullets + shotgun 8 shells
+            z0_ammo_dmg = 500 + 560
+            green_armors = 0
+            huge_bosses = 0
+
+            for th in md.things:
+                td = THINGS_BY_ID.get(th.type_id)
+                if not td:
+                    continue
+                in_med = bool(th.flags & 2)
+                in_hard = bool(th.flags & 4)
+                in_z0 = any(r.x0 <= th.x <= r.x1 and r.y0 <= th.y <= r.y1 for r in z0_rooms)
+                if td.category == "monster":
+                    if in_med:
+                        mon_hp_med += td.hp
+                        if in_z0:
+                            z0_mon_hp += td.hp
+                    if in_hard:
+                        mon_hp_hard += td.hp
+                        if th.type_id in (16, 7):
+                            huge_bosses += 1
+                elif td.category == "ammo" and in_med:
+                    ammo_dmg += td.damage_value
+                    if in_z0 and th.type_id in (2007, 2008, 2048, 2049):
+                        z0_ammo_dmg += td.damage_value
+                elif th.type_id == 2018 and in_med:
+                    green_armors += 1
+
+            total_ratio = ammo_dmg / max(1, mon_hp_hard)
+            self.assertGreaterEqual(total_ratio, 1.25, f"{pname}: ammo ratio {total_ratio:.2f} too low")
+            self.assertLessEqual(total_ratio, 6.0, f"{pname}: ammo ratio {total_ratio:.2f} too high")
+            if z0_mon_hp > 0:
+                z0_ratio = z0_ammo_dmg / z0_mon_hp
+                self.assertGreaterEqual(z0_ratio, 1.30, f"{pname}: Zone 0 ammo ratio {z0_ratio:.2f} too low")
+            self.assertLessEqual(green_armors, 4, f"{pname}: too many green armors ({green_armors})")
+            self.assertLessEqual(huge_bosses, 3, f"{pname}: too many huge bosses ({huge_bosses})")
+
 
 if __name__ == "__main__":
     unittest.main()

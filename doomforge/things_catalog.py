@@ -165,10 +165,11 @@ def get_monster_pool(game: str, tier: str, max_zone: int, allow_boss: bool) -> l
     pool = [t for t in base if t.tier in allowed_tiers]
     if not allow_boss:
         pool = [t for t in pool if t.type_id not in (16, 7)]
-    elif tier == "boss" and max_zone >= 2:
-        # Ensure boss monsters stay in pool when explicitly enabled
-        pass
-    elif not (tier == "boss"):
+    elif tier in ("heavy", "boss") and max_zone >= 1:
+        for b in base:
+            if b.type_id in (16, 7) and b not in pool:
+                pool.append(b)
+    elif tier != "boss":
         pool = [t for t in pool if t.type_id not in (16, 7)]
 
     if not pool:

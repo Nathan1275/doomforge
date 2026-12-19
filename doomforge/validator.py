@@ -236,6 +236,27 @@ def _validate_map(
                 if not any(sectors[nb][1] >= d_fl + 96 for nb in sector_adj[si]):
                     report.error(p + f"Trap door sector {si} (tag {tag}) lacks >= 96 adjacent ceiling headroom.")
 
+    # Validate binary door clearance (Doom opens manual doors to lowest adjacent ceiling - 4)
+    checked_door_secs: set[int] = set()
+    door_specials = (1, 26, 27, 28, 31, 32, 33, 34)
+    for li, (_v1, _v2, _flags, special, _tag, fside, bside) in enumerate(linedefs):
+        if special not in door_specials or bside == 0xFFFF:
+            continue
+        f_sid = sidedefs[fside][5]
+        b_sid = sidedefs[bside][5]
+        d_sid = b_sid if sectors[b_sid][0] == sectors[b_sid][1] else (f_sid if sectors[f_sid][0] == sectors[f_sid][1] else -1)
+        if d_sid < 0 or d_sid in checked_door_secs:
+            continue
+        checked_door_secs.add(d_sid)
+        nbs = sector_adj[d_sid]
+        d_fl = sectors[d_sid][0]
+        if len(nbs) < 2:
+            report.error(p + f"Door sector {d_sid} (linedef {li}) has fewer than 2 adjacent sectors ({len(nbs)}).")
+            continue
+        open_h = min(sectors[nb][1] for nb in nbs) - 4 - d_fl
+        if open_h < 56:
+            report.error(p + f"Door sector {d_sid} (linedef {li}) is jammed (open headroom {open_h} < 56).")
+
     # Validate things
     has_p1 = False
     for ti, (_x, _y, _ang, type_id, _flags) in enumerate(things):
