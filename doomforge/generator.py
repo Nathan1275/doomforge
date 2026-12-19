@@ -80,6 +80,7 @@ def _build_corridor_meta(corridors: list, rooms_by_id: dict, edge_warnings: dict
             "has_bar": bool(st.bar_indices),
             "has_lift": bool(st.lift_slices),
             "door_count": len(st.door_indices),
+            "connection_type": st.connection_type,
             "slice_boxes": slice_boxes,
             "warning": edge_warnings.get(ek, ""),
         })
@@ -172,6 +173,8 @@ def generate_map(config: MapConfig, map_index: int = 0) -> GeneratedMap:
     est_minutes = max(1.0, round(non_secret_rooms * 0.45 + m_med * 0.06 + len(plan.keys_placed) * 0.8, 1))
     soundblock_lines = sum(1 for ld in map_data.linedefs if ld.flags & ML_SOUNDBLOCK)
     ambush_monsters = sum(1 for th in map_data.things if th.flags & MTF_AMBUSH)
+    direct_conns = sum(1 for st in corridors if not st.is_secret and st.connection_type in ("archway", "threshold", "foyer"))
+    hall_conns = sum(1 for st in corridors if not st.is_secret and st.connection_type == "corridor")
     map_data.stats = GenerationStats(
         slot=slot,
         seed=slot_cfg.seed,
@@ -207,6 +210,8 @@ def generate_map(config: MapConfig, map_index: int = 0) -> GeneratedMap:
         shaped_rooms=geom.shaped_room_count,
         overlooks=geom.overlook_count,
         boss_arenas=geom.boss_arena_count,
+        direct_connections=direct_conns,
+        corridor_connections=hall_conns,
         estimated_minutes=est_minutes,
         warnings=list(plan.edge_warnings.values()),
     )

@@ -18,6 +18,7 @@ class ThingDef:
     blocking: bool = False
     damage_value: int = 0  # health/armor value or ammo estimate
     color: str = "#ffffff"
+    combat_role: str = ""  # chaff, hitscan, rusher, skirmisher, turret, support, boss
 
 
 THING_DEFS: tuple[ThingDef, ...] = (
@@ -29,24 +30,24 @@ THING_DEFS: tuple[ThingDef, ...] = (
     ThingDef(11, "Deathmatch Start", "start", 16, 56, blocking=False, color="#00fa9a"),
     ThingDef(14, "Teleport Destination", "teleport", 16, 56, blocking=False, color="#00e5ff"),
     # Monsters — universal (Doom I & Doom II)
-    ThingDef(3004, "Zombieman", "monster", 20, 56, hp=20, tier=1, blocking=True, color="#e07a5f"),
-    ThingDef(9, "Shotgun Guy", "monster", 20, 56, hp=30, tier=1, blocking=True, color="#e07a5f"),
-    ThingDef(3001, "Imp", "monster", 20, 56, hp=60, tier=1, blocking=True, color="#eb5e28"),
-    ThingDef(3002, "Demon", "monster", 30, 56, hp=150, tier=2, blocking=True, color="#f06595"),
-    ThingDef(58, "Spectre", "monster", 30, 56, hp=150, tier=2, blocking=True, color="#d0bfff"),
-    ThingDef(3006, "Lost Soul", "monster", 16, 56, hp=100, tier=2, blocking=True, color="#ffd43b"),
-    ThingDef(3005, "Cacodemon", "monster", 31, 56, hp=400, tier=2, blocking=True, color="#ff4d4d"),
-    ThingDef(3003, "Baron of Hell", "monster", 24, 64, hp=1000, tier=3, blocking=True, color="#c92a2a"),
-    ThingDef(16, "Cyberdemon", "monster", 40, 110, hp=4000, tier=4, blocking=True, color="#ff0040"),
-    ThingDef(7, "Spider Mastermind", "monster", 128, 100, hp=3000, tier=4, blocking=True, color="#ff006e"),
+    ThingDef(3004, "Zombieman", "monster", 20, 56, hp=20, tier=1, blocking=True, color="#e07a5f", combat_role="chaff"),
+    ThingDef(9, "Shotgun Guy", "monster", 20, 56, hp=30, tier=1, blocking=True, color="#e07a5f", combat_role="hitscan"),
+    ThingDef(3001, "Imp", "monster", 20, 56, hp=60, tier=1, blocking=True, color="#eb5e28", combat_role="chaff"),
+    ThingDef(3002, "Demon", "monster", 30, 56, hp=150, tier=2, blocking=True, color="#f06595", combat_role="rusher"),
+    ThingDef(58, "Spectre", "monster", 30, 56, hp=150, tier=2, blocking=True, color="#d0bfff", combat_role="rusher"),
+    ThingDef(3006, "Lost Soul", "monster", 16, 56, hp=100, tier=2, blocking=True, color="#ffd43b", combat_role="rusher"),
+    ThingDef(3005, "Cacodemon", "monster", 31, 56, hp=400, tier=2, blocking=True, color="#ff4d4d", combat_role="skirmisher"),
+    ThingDef(3003, "Baron of Hell", "monster", 24, 64, hp=1000, tier=3, blocking=True, color="#c92a2a", combat_role="turret"),
+    ThingDef(16, "Cyberdemon", "monster", 40, 110, hp=4000, tier=4, blocking=True, color="#ff0040", combat_role="boss"),
+    ThingDef(7, "Spider Mastermind", "monster", 128, 100, hp=3000, tier=4, blocking=True, color="#ff006e", combat_role="boss"),
     # Monsters — Doom II ONLY
-    ThingDef(65, "Chaingunner", "monster", 20, 56, hp=70, doom2_only=True, tier=2, blocking=True, color="#ff7b00"),
-    ThingDef(69, "Hell Knight", "monster", 24, 64, hp=500, doom2_only=True, tier=2, blocking=True, color="#f59f00"),
-    ThingDef(66, "Revenant", "monster", 20, 56, hp=300, doom2_only=True, tier=3, blocking=True, color="#ffe066"),
-    ThingDef(67, "Mancubus", "monster", 48, 64, hp=600, doom2_only=True, tier=3, blocking=True, color="#d9480f"),
-    ThingDef(68, "Arachnotron", "monster", 64, 64, hp=500, doom2_only=True, tier=3, blocking=True, color="#e8590c"),
-    ThingDef(71, "Pain Elemental", "monster", 31, 56, hp=400, doom2_only=True, tier=3, blocking=True, color="#a61e4d"),
-    ThingDef(64, "Arch-Vile", "monster", 20, 56, hp=700, doom2_only=True, tier=4, blocking=True, color="#ffdd00"),
+    ThingDef(65, "Chaingunner", "monster", 20, 56, hp=70, doom2_only=True, tier=2, blocking=True, color="#ff7b00", combat_role="hitscan"),
+    ThingDef(69, "Hell Knight", "monster", 24, 64, hp=500, doom2_only=True, tier=2, blocking=True, color="#f59f00", combat_role="skirmisher"),
+    ThingDef(66, "Revenant", "monster", 20, 56, hp=300, doom2_only=True, tier=3, blocking=True, color="#ffe066", combat_role="skirmisher"),
+    ThingDef(67, "Mancubus", "monster", 48, 64, hp=600, doom2_only=True, tier=3, blocking=True, color="#d9480f", combat_role="turret"),
+    ThingDef(68, "Arachnotron", "monster", 64, 64, hp=500, doom2_only=True, tier=3, blocking=True, color="#e8590c", combat_role="turret"),
+    ThingDef(71, "Pain Elemental", "monster", 31, 56, hp=400, doom2_only=True, tier=3, blocking=True, color="#a61e4d", combat_role="support"),
+    ThingDef(64, "Arch-Vile", "monster", 20, 56, hp=700, doom2_only=True, tier=4, blocking=True, color="#ffdd00", combat_role="support"),
     # Keys (universal)
     ThingDef(5, "Blue Keycard", "key", 20, 16, color="#339af0"),
     ThingDef(6, "Yellow Keycard", "key", 20, 16, color="#fcc419"),
@@ -175,6 +176,32 @@ def get_monster_pool(game: str, tier: str, max_zone: int, allow_boss: bool) -> l
     if not pool:
         pool = [t for t in base if t.tier == 1]
     return pool
+
+
+def get_progressive_monster_pool(
+    game: str,
+    tier: str,
+    progress: float,
+    zone: int,
+    allow_boss: bool,
+) -> list[ThingDef]:
+    """Return monster pool blending continuous progression [0.0..1.0] with zone and tier."""
+    p = max(0.0, min(1.0, float(progress)))
+    eff_zone = zone
+    if tier == "balanced":
+        if p < 0.28:
+            eff_zone = 0
+        elif p < 0.62:
+            eff_zone = max(zone, 1)
+        else:
+            eff_zone = max(zone, 2)
+    elif tier == "low":
+        eff_zone = 0 if p < 0.45 else max(zone, 1)
+    elif tier == "heavy":
+        eff_zone = 0 if p < 0.18 else max(zone, 1)
+    else:  # boss
+        eff_zone = 0 if p < 0.15 else max(zone, 2 if p >= 0.65 else 1)
+    return get_monster_pool(game, tier, eff_zone, allow_boss)
 
 
 def get_key_thing_id(color: str, theme: str) -> int:

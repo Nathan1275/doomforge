@@ -23,6 +23,7 @@ from .prefabs import (
     save_custom_prefabs,
 )
 from .themes import get_theme, list_all_theme_names
+from .tooltips import attach_tooltip
 
 BG_ROOT = "#111318"
 BG_HEADER = "#171a22"
@@ -127,8 +128,12 @@ class PrefabLibraryDialog(tk.Toplevel):
         tk.Frame(self, height=1, bg=BORDER).pack(side="bottom", fill="x")
         ttk.Label(footer, textvariable=self._status_var, style="Status.TLabel").pack(side="left", fill="x", expand=True)
         ttk.Button(footer, text="Close", style="Dark.TButton", command=self.destroy).pack(side="right", padx=(6, 0))
-        ttk.Button(footer, text="Apply Auto-Stamp List", style="Dark.TButton", command=self._on_apply_enabled_clicked).pack(side="right", padx=(6, 0))
-        ttk.Button(footer, text="Save Prefab", style="Accent.TButton", command=self._on_save_prefab).pack(side="right")
+        b_auto = ttk.Button(footer, text="Apply Auto-Stamp List", style="Dark.TButton", command=self._on_apply_enabled_clicked)
+        b_auto.pack(side="right", padx=(6, 0))
+        attach_tooltip(b_auto, "Save which prefabs automatically stamp into newly generated maps.", title="Apply Auto-Stamp List")
+        b_svp = ttk.Button(footer, text="Save Prefab", style="Accent.TButton", command=self._on_save_prefab)
+        b_svp.pack(side="right")
+        attach_tooltip(b_svp, "Save changes to the selected custom room prefab.", title="Save Prefab")
 
         body = ttk.Frame(self, style="Root.TFrame")
         body.pack(side="top", fill="both", expand=True)
@@ -157,14 +162,20 @@ class PrefabLibraryDialog(tk.Toplevel):
         self._custom_list.pack(fill="both", expand=True, pady=(0, 8))
         self._custom_list.bind("<<ListboxSelect>>", self._on_custom_select)
 
-        ttk.Checkbutton(
+        auto_chk = ttk.Checkbutton(
             sidebar, text="Include in Future Seeds", variable=self._auto_var,
             style="Dark.TCheckbutton", command=self._on_toggle_auto,
-        ).pack(anchor="w", pady=(0, 6))
+        )
+        auto_chk.pack(anchor="w", pady=(0, 6))
+        attach_tooltip(auto_chk, "Allow this prefab to be randomly stamped into compatible rooms on new seeds.", title="Include in Future Seeds")
 
-        ttk.Button(sidebar, text="New / Clone Selected", style="Dark.TButton", command=self._on_clone).pack(fill="x", pady=2)
+        b_cln = ttk.Button(sidebar, text="New / Clone Selected", style="Dark.TButton", command=self._on_clone)
+        b_cln.pack(fill="x", pady=2)
+        attach_tooltip(b_cln, "Create an editable custom copy of the selected prefab.", title="New / Clone Selected")
         if self._selected_room is not None:
-            ttk.Button(sidebar, text="Capture Selected Room", style="Dark.TButton", command=self._capture_selected_room).pack(fill="x", pady=2)
+            b_cap = ttk.Button(sidebar, text="Capture Selected Room", style="Dark.TButton", command=self._capture_selected_room)
+            b_cap.pack(fill="x", pady=2)
+            attach_tooltip(b_cap, "Import the currently selected room's layout style and features as a reusable prefab.", title="Capture Selected Room")
         self._del_btn = ttk.Button(sidebar, text="Delete Custom", style="Dark.TButton", command=self._on_delete)
         self._del_btn.pack(fill="x", pady=2)
 
@@ -177,6 +188,7 @@ class PrefabLibraryDialog(tk.Toplevel):
             state="normal" if can_stamp else "disabled",
         )
         self._stamp_btn.pack(fill="x", pady=(8, 2))
+        attach_tooltip(self._stamp_btn, "Apply this prefab immediately onto the selected editable room.", title="Stamp into Selected Room")
 
         # Right preview + scrollable editor
         right = ttk.Frame(body, style="Panel.TFrame")

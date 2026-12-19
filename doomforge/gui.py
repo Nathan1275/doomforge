@@ -81,6 +81,7 @@ from .themes import (
     theme_to_dict,
 )
 from .things_catalog import get_thing_def
+from .tooltips import attach_notebook_tooltips, attach_tooltip
 from .validator import ValidationReport, validate_wad
 
 # Dark Doom-inspired studio palette
@@ -278,6 +279,7 @@ class DoomForgeApp:
         self._insp_header_var = tk.StringVar(value="INSPECTOR")
         self.hover_var = tk.StringVar(value="Hover map to inspect  •  Click room or corridor")
         self.sel_summary_var = tk.StringVar(value="")
+        self._overview_var = tk.StringVar(value="Generate a map to see live stats.")
         self.badge_var = tk.StringVar(value="PENDING")
         self._undo_stack: list[dict[str, Any]] = []
         self._redo_stack: list[dict[str, Any]] = []
@@ -318,8 +320,35 @@ class DoomForgeApp:
         style.configure("Status.TLabel", background=BG_HEADER, foreground=FG_PRIMARY, font=(self.mono_font, 8))
         style.configure("Hover.TLabel", background="#141820", foreground=FG_MUTED, font=(self.mono_font, 8))
         style.configure("HoverStrip.TFrame", background="#141820")
-        style.configure("CardTitle.TLabel", background=BG_CARD, foreground=GOLD, font=(self.ui_font, 9, "bold"))
+        style.configure("CardTitle.TLabel", background=BG_CARD, foreground=GOLD, font=(self.ui_font, 8, "bold"))
         style.configure("CardMuted.TLabel", background=BG_CARD, foreground=FG_MUTED, font=(self.ui_font, 8))
+        style.configure("CardField.TLabel", background=BG_CARD, foreground=FG_PRIMARY, font=(self.ui_font, 8))
+        style.configure(
+            "Card.TCheckbutton",
+            background=BG_CARD,
+            foreground=FG_PRIMARY,
+            indicatorcolor=BG_PANEL,
+            focuscolor=BG_CARD,
+            font=(self.ui_font, 8),
+        )
+        style.map(
+            "Card.TCheckbutton",
+            background=[("active", BG_CARD)],
+            indicatorcolor=[("selected", ACCENT)],
+        )
+        style.configure("Card.Horizontal.TScale", background=BG_CARD, troughcolor=BG_PANEL)
+
+        style.configure(
+            "Menu.TMenubutton",
+            background=BTN_DARK,
+            foreground=FG_PRIMARY,
+            borderwidth=1,
+            bordercolor=BORDER,
+            padding=(6, 3),
+            font=(self.ui_font, 8),
+            arrowcolor=FG_MUTED,
+        )
+        style.map("Menu.TMenubutton", background=[("active", BTN_DARK_ACTIVE)])
 
         style.configure(
             "Accent.TButton",
@@ -350,7 +379,7 @@ class DoomForgeApp:
             foreground=FG_PRIMARY,
             borderwidth=1,
             bordercolor=BORDER,
-            padding=(6, 3),
+            padding=(5, 3),
             width=0,
             font=(self.ui_font, 8),
         )
@@ -361,7 +390,7 @@ class DoomForgeApp:
             background=ACCENT,
             foreground="#ffffff",
             borderwidth=0,
-            padding=(7, 3),
+            padding=(6, 3),
             width=0,
             font=(self.ui_font, 8, "bold"),
         )
@@ -398,7 +427,7 @@ class DoomForgeApp:
             "TNotebook.Tab",
             background=BG_CARD,
             foreground=FG_MUTED,
-            padding=(9, 6),
+            padding=(9, 5),
             borderwidth=0,
             font=(self.ui_font, 8, "bold"),
         )
@@ -640,8 +669,8 @@ class DoomForgeApp:
 
     # ------------------------------------------------------------------ Layout
     def _build_layout(self) -> None:
-        # 1. Header bar
-        header = ttk.Frame(self.root, style="Header.TFrame", padding=(10, 7))
+        # 1. Header bar — clean divided groups
+        header = ttk.Frame(self.root, style="Header.TFrame", padding=(10, 6))
         header.pack(side="top", fill="x")
         tk.Frame(self.root, height=2, bg=ACCENT).pack(side="top", fill="x")
 
@@ -653,62 +682,121 @@ class DoomForgeApp:
         # Primary action buttons packed BEFORE expanding mid cluster so they never clip at 1200px
         actions = ttk.Frame(header, style="Header.TFrame")
         actions.pack(side="right")
-        self.gen_btn = ttk.Button(actions, text="Generate", style="Dark.TButton", command=lambda: self.trigger_generate(immediate=True))
+        self.gen_btn = ttk.Button(
+            actions, text="Generate", style="Dark.TButton",
+            command=lambda: self.trigger_generate(immediate=True),
+        )
         self.gen_btn.pack(side="left", padx=2)
+        attach_tooltip(self.gen_btn, "generate")
+
         self.export_btn = ttk.Button(actions, text="Export WAD", style="Accent.TButton", command=self._on_export_wad)
         self.export_btn.pack(side="left", padx=2)
+        attach_tooltip(self.export_btn, "export_wad")
+
         self.play_btn = ttk.Button(actions, text="Play", style="Dark.TButton", command=self._on_play)
         self.play_btn.pack(side="left", padx=(2, 0))
+        attach_tooltip(self.play_btn, "play")
 
-        # Presets + Seed + Designer cluster
+        # Presets | Seed | Studio / File / ? menus
         mid = ttk.Frame(header, style="Header.TFrame")
         mid.pack(side="left", fill="x", expand=True)
 
-        ttk.Label(mid, text="Preset:", style="Header.TLabel").pack(side="left", padx=(0, 2))
+        p_lbl = ttk.Label(mid, text="Preset:", style="Header.TLabel")
+        p_lbl.pack(side="left", padx=(0, 3))
+        attach_tooltip(p_lbl, "preset")
         self.preset_combo = ttk.Combobox(
             mid,
             textvariable=self.preset_var,
             values=["Custom", *PRESETS.keys()],
             state="readonly",
-            width=12,
+            width=13,
         )
-        self.preset_combo.pack(side="left", padx=(0, 3))
+        self.preset_combo.pack(side="left", padx=(0, 6))
         self.preset_combo.bind("<<ComboboxSelected>>", self._on_preset_selected)
+        attach_tooltip(self.preset_combo, "preset")
 
-        ttk.Button(mid, text="Save", style="Header.TButton", command=self._on_save_preset).pack(side="left", padx=1)
-        ttk.Button(mid, text="Load", style="Header.TButton", command=self._on_load_preset).pack(side="left", padx=(1, 6))
+        tk.Frame(mid, width=1, height=22, bg=BORDER).pack(side="left", padx=(0, 7))
 
-        ttk.Label(mid, text="Seed:", style="Header.TLabel").pack(side="left", padx=(0, 2))
+        s_lbl = ttk.Label(mid, text="Seed:", style="Header.TLabel")
+        s_lbl.pack(side="left", padx=(0, 3))
+        attach_tooltip(s_lbl, "seed")
         seed_entry = ttk.Entry(mid, textvariable=self.seed_str_var, width=8, font=(self.mono_font, 9))
         seed_entry.pack(side="left", padx=(0, 2))
         seed_entry.bind("<Return>", lambda _e: self.trigger_generate(immediate=True))
-        ttk.Button(mid, text="Rand", style="Header.TButton", command=self._on_random_seed).pack(side="left", padx=1)
-        ttk.Button(mid, text="Re-roll", style="Header.TButton", command=self._on_reroll_unpinned).pack(side="left", padx=1)
-        ttk.Button(mid, text="Themes", style="Header.TButton", command=self._on_open_theme_editor).pack(side="left", padx=(5, 1))
-        ttk.Button(mid, text="Prefabs", style="Header.TButton", command=self._on_open_prefab_library).pack(side="left", padx=1)
-        ttk.Button(mid, text="Campaign", style="Header.TButton", command=self._on_open_campaign_editor).pack(side="left", padx=1)
+        attach_tooltip(seed_entry, "seed")
+
+        rand_btn = ttk.Button(mid, text="Rand", style="Header.TButton", command=self._on_random_seed)
+        rand_btn.pack(side="left", padx=1)
+        attach_tooltip(rand_btn, "rand_seed")
+
+        reroll_btn = ttk.Button(mid, text="Re-roll", style="Header.TButton", command=self._on_reroll_unpinned)
+        reroll_btn.pack(side="left", padx=(1, 6))
+        attach_tooltip(reroll_btn, "reroll")
+
+        tk.Frame(mid, width=1, height=22, bg=BORDER).pack(side="left", padx=(0, 7))
+
+        # Studio ▾ dropdown menu
+        self._studio_btn = ttk.Menubutton(mid, text="Studio ▾", style="Menu.TMenubutton")
+        self._studio_menu = tk.Menu(
+            self._studio_btn, tearoff=0, bg=BG_CARD, fg=FG_PRIMARY,
+            activebackground=ACCENT, activeforeground="#ffffff",
+        )
+        self._studio_menu.add_command(label="Theme Editor…", command=self._on_open_theme_editor)
+        self._studio_menu.add_command(label="Prefab Library…", command=self._on_open_prefab_library)
+        self._studio_menu.add_command(label="Campaign Builder…", command=self._on_open_campaign_editor)
+        self._studio_menu.add_separator()
+        self._studio_menu.add_command(label="Batch Seed Browser…", command=self._open_seed_browser)
+        self._studio_menu.add_command(label="Playability Diagnostics…", command=self._open_diagnostics)
+        self._studio_btn.configure(menu=self._studio_menu)
+        self._studio_btn.pack(side="left", padx=2)
+        attach_tooltip(self._studio_btn, "studio_menu")
+
+        # File ▾ dropdown menu
+        self._file_btn = ttk.Menubutton(mid, text="File ▾", style="Menu.TMenubutton")
+        self._file_menu = tk.Menu(
+            self._file_btn, tearoff=0, bg=BG_CARD, fg=FG_PRIMARY,
+            activebackground=ACCENT, activeforeground="#ffffff",
+        )
+        self._file_menu.add_command(label="Save Preset…", command=self._on_save_preset)
+        self._file_menu.add_command(label="Load Preset…", command=self._on_load_preset)
+        self._file_menu.add_separator()
+        self._file_menu.add_command(label="Export WAD…", command=self._on_export_wad)
+        self._file_menu.add_command(label="Export 2D/3D PNG…", command=self._on_export_png)
+        self._file_menu.add_command(label="Export Map Sheet…", command=self._on_export_sheet)
+        self._file_btn.configure(menu=self._file_menu)
+        self._file_btn.pack(side="left", padx=2)
+        attach_tooltip(self._file_btn, "file_menu")
+
+        help_btn = ttk.Button(mid, text="?", style="Header.TButton", width=3, command=self._show_shortcuts_dialog)
+        help_btn.pack(side="left", padx=(2, 0))
+        attach_tooltip(help_btn, "help_btn")
 
         # 2. Main 3-Pane Split Container
         body = ttk.Frame(self.root, style="Root.TFrame")
         body.pack(side="top", fill="both", expand=True)
         self._body_frame = body
 
-        # Left 4-tab control panel (330px so 1200px min-width stays spacious)
-        left = ttk.Frame(body, style="Panel.TFrame", width=330)
+        # Left 5-tab card-based control panel (335px)
+        left = ttk.Frame(body, style="Panel.TFrame", width=335)
         left.pack(side="left", fill="y")
         left.pack_propagate(False)
         tk.Frame(body, width=1, bg=BORDER).pack(side="left", fill="y")
 
         self.notebook = ttk.Notebook(left)
-        self.notebook.pack(fill="both", expand=True, padx=5, pady=5)
+        self.notebook.pack(fill="both", expand=True, padx=4, pady=4)
 
-        self._build_tab_general()
+        self._build_tab_world()
         self._build_tab_architecture()
+        self._build_tab_mechanics()
         self._build_tab_combat()
         self._build_tab_launch()
+        attach_notebook_tooltips(
+            self.notebook,
+            ["tab_world", "tab_arch", "tab_mech", "tab_combat", "tab_play"],
+        )
 
-        # Docked Right Room/Corridor Inspector Panel
-        self._inspector_panel = ttk.Frame(body, style="Panel.TFrame", width=270)
+        # Docked Right Room/Corridor Inspector Panel (275px)
+        self._inspector_panel = ttk.Frame(body, style="Panel.TFrame", width=275)
         self._inspector_panel.pack(side="right", fill="y")
         self._inspector_panel.pack_propagate(False)
         self._inspector_divider = tk.Frame(body, width=1, bg=BORDER)
@@ -720,44 +808,30 @@ class DoomForgeApp:
         center.pack(side="left", fill="both", expand=True)
         self._center_frame = center
 
-        # Viewport Toolbar (2 compact rows so nothing clips even at 1200px min-width)
-        vbar = ttk.Frame(center, style="Header.TFrame", padding=(5, 4))
+        # Streamlined 2-row Viewport Toolbar (fits comfortably inside <=588px at 1200x720)
+        vbar = ttk.Frame(center, style="Header.TFrame", padding=(4, 3))
         vbar.pack(side="top", fill="x")
         tk.Frame(center, height=1, bg=BORDER).pack(side="top", fill="x")
 
         vbar_top = ttk.Frame(vbar, style="Header.TFrame")
         vbar_top.pack(side="top", fill="x", pady=(0, 2))
+        self._vbar_top = vbar_top
 
         self.switcher_frame = ttk.Frame(vbar_top, style="Header.TFrame")
-        self.switcher_frame.pack(side="left", padx=(0, 3))
+        self.switcher_frame.pack(side="left", padx=(0, 2))
 
-        self._insp_toggle_btn = ttk.Button(vbar_top, text="Inspector", style="Header.TButton", command=self._toggle_inspector)
-        self._insp_toggle_btn.pack(side="right", padx=(1, 0))
-        ttk.Button(vbar_top, text="Fit", style="Header.TButton", command=self.fit_view).pack(side="right", padx=1)
-        ttk.Button(vbar_top, text="Sheet", style="Header.TButton", command=self._on_export_sheet).pack(side="right", padx=1)
-        ttk.Button(vbar_top, text="PNG", style="Header.TButton", command=self._on_export_png).pack(side="right", padx=1)
-        self._redo_btn = ttk.Button(vbar_top, text="↷", style="Header.TButton", command=self.redo)
-        self._redo_btn.pack(side="right", padx=1)
-        self._undo_btn = ttk.Button(vbar_top, text="↶", style="Header.TButton", command=self.undo)
-        self._undo_btn.pack(side="right", padx=1)
-
-        self._cutaway_chk = ttk.Checkbutton(
-            vbar_top, text="Cutaway", variable=self._iso_cutaway_var,
-            style="Bar.TCheckbutton", command=self._redraw_map,
+        self._insp_toggle_btn = ttk.Button(
+            vbar_top, text="Insp", style="Header.TButton", command=self._toggle_inspector
         )
-        self._cutaway_chk.pack(side="right", padx=(2, 2))
-        self._rot_right_btn = ttk.Button(vbar_top, text="⟳", style="Header.TButton", command=lambda: self._rotate_iso(45.0))
-        self._rot_right_btn.pack(side="right", padx=1)
-        self._rot_left_btn = ttk.Button(vbar_top, text="⟲", style="Header.TButton", command=lambda: self._rotate_iso(-45.0))
-        self._rot_left_btn.pack(side="right", padx=1)
-        self._iso_btn = ttk.Button(vbar_top, text="Iso 3D", style="Header.TButton", command=lambda: self.set_view_mode("iso"))
-        self._iso_btn.pack(side="right", padx=1)
-        self._2d_btn = ttk.Button(vbar_top, text="2D", style="HeaderActive.TButton", command=lambda: self.set_view_mode("2d"))
-        self._2d_btn.pack(side="right", padx=(2, 1))
-        self._update_view_buttons()
+        self._insp_toggle_btn.pack(side="right", padx=(1, 0))
+        attach_tooltip(self._insp_toggle_btn, "inspector_btn")
 
-        layers_frame = ttk.Frame(vbar, style="Header.TFrame")
-        layers_frame.pack(side="top", fill="x")
+        # Overlays ▾ dropdown containing all 11 layers + Show All / Clean View
+        self._overlays_btn = ttk.Menubutton(vbar_top, text="Layers ▾", style="Menu.TMenubutton")
+        self._overlays_menu = tk.Menu(
+            self._overlays_btn, tearoff=0, bg=BG_CARD, fg=FG_PRIMARY,
+            activebackground=ACCENT, activeforeground="#ffffff",
+        )
         for key, label in (
             ("sectors", "Sectors"),
             ("doors", "Doors"),
@@ -765,68 +839,162 @@ class DoomForgeApp:
             ("items", "Items"),
             ("secrets", "Secrets"),
             ("mechanics", "Mechanics"),
-            ("flow", "Flow"),
-            ("grid", "Grid"),
-            ("bsp", "BSP"),
+            ("flow", "Progression Flow"),
+            ("grid", "World Grid"),
+            ("bsp", "BSP Splits"),
+            ("sightlines", "Sightlines"),
+            ("chokepoints", "Chokepoints"),
         ):
-            ttk.Checkbutton(
-                layers_frame,
+            self._overlays_menu.add_checkbutton(
+                label=label,
+                variable=self._layer_vars[key],
+                command=self._redraw_map,
+                selectcolor=ACCENT,
+            )
+        self._overlays_menu.add_separator()
+        self._overlays_menu.add_command(
+            label="Show All",
+            command=lambda: (
+                [v.set(True) for v in self._layer_vars.values()],
+                self._redraw_map(),
+            ),
+        )
+        self._overlays_menu.add_command(
+            label="Clean View",
+            command=lambda: (
+                [v.set(k in ("sectors", "doors")) for k, v in self._layer_vars.items()],
+                self._heatmap_var.set("Off"),
+                self._redraw_map(),
+            ),
+        )
+        self._overlays_btn.configure(menu=self._overlays_menu)
+        self._overlays_btn.pack(side="right", padx=1)
+        attach_tooltip(self._overlays_btn, "overlays_menu")
+
+        self._grade_label = tk.Label(
+            vbar_top,
+            textvariable=self._grade_var,
+            bg="#334155",
+            fg="#ffffff",
+            font=(self.mono_font, 7, "bold"),
+            padx=5,
+            pady=2,
+            cursor="hand2",
+        )
+        self._grade_label.bind("<Button-1>", lambda _e: self._open_diagnostics())
+        self._grade_label.pack(side="right", padx=2)
+        attach_tooltip(self._grade_label, "grade_badge")
+
+        self._redo_btn = ttk.Button(vbar_top, text="↷", style="Header.TButton", width=2, command=self.redo)
+        self._redo_btn.pack(side="right", padx=1)
+        attach_tooltip(self._redo_btn, "redo")
+        self._undo_btn = ttk.Button(vbar_top, text="↶", style="Header.TButton", width=2, command=self.undo)
+        self._undo_btn.pack(side="right", padx=1)
+        attach_tooltip(self._undo_btn, "undo")
+
+        fit_btn = ttk.Button(vbar_top, text="Fit", style="Header.TButton", command=self.fit_view)
+        fit_btn.pack(side="right", padx=1)
+        attach_tooltip(fit_btn, "fit")
+
+        self._cutaway_chk = ttk.Checkbutton(
+            vbar_top, text="Cut", variable=self._iso_cutaway_var,
+            style="Bar.TCheckbutton", command=self._redraw_map,
+        )
+        self._cutaway_chk.pack(side="right", padx=(1, 1))
+        attach_tooltip(self._cutaway_chk, "cutaway")
+
+        self._rot_right_btn = ttk.Button(
+            vbar_top, text="⟳", style="Header.TButton", width=2,
+            command=lambda: self._rotate_iso(45.0),
+        )
+        self._rot_right_btn.pack(side="right", padx=1)
+        attach_tooltip(self._rot_right_btn, "rot_right")
+
+        self._rot_left_btn = ttk.Button(
+            vbar_top, text="⟲", style="Header.TButton", width=2,
+            command=lambda: self._rotate_iso(-45.0),
+        )
+        self._rot_left_btn.pack(side="right", padx=1)
+        attach_tooltip(self._rot_left_btn, "rot_left")
+
+        self._iso_btn = ttk.Button(
+            vbar_top, text="Iso 3D", style="Header.TButton",
+            command=lambda: self.set_view_mode("iso"),
+        )
+        self._iso_btn.pack(side="right", padx=1)
+        attach_tooltip(self._iso_btn, "view_iso")
+
+        self._2d_btn = ttk.Button(
+            vbar_top, text="2D", style="HeaderActive.TButton",
+            command=lambda: self.set_view_mode("2d"),
+        )
+        self._2d_btn.pack(side="right", padx=(2, 1))
+        attach_tooltip(self._2d_btn, "view_2d")
+        self._update_view_buttons()
+
+        # Row 2: Quick layer toggles + Heatmap + Sight/Choke + quick export/tools
+        self._vbar_diag = ttk.Frame(vbar, style="Header.TFrame")
+        self._vbar_diag.pack(side="top", fill="x")
+
+        for key, label, tkey in (
+            ("monsters", "Mon", "layer_monsters"),
+            ("items", "Itm", "layer_items"),
+            ("mechanics", "Mech", "layer_mechanics"),
+            ("flow", "Flow", "layer_flow"),
+        ):
+            chk = ttk.Checkbutton(
+                self._vbar_diag,
                 text=label,
                 variable=self._layer_vars[key],
                 style="Bar.TCheckbutton",
                 command=self._redraw_map,
-            ).pack(side="left", padx=(0, 6))
+            )
+            chk.pack(side="left", padx=(0, 3))
+            attach_tooltip(chk, tkey)
 
-        # Row 3: Compact heatmap, sightlines, chokepoints & diagnostics strip
-        self._vbar_diag = ttk.Frame(vbar, style="Header.TFrame")
-        self._vbar_diag.pack(side="top", fill="x", pady=(2, 0))
-        ttk.Label(self._vbar_diag, text="Heatmap:", style="Bar.TLabel").pack(side="left", padx=(0, 3))
+        hm_lbl = ttk.Label(self._vbar_diag, text="Heat:", style="Bar.TLabel")
+        hm_lbl.pack(side="left", padx=(2, 2))
+        attach_tooltip(hm_lbl, "heatmap")
         self._heatmap_combo = ttk.Combobox(
             self._vbar_diag,
             textvariable=self._heatmap_var,
             values=("Off", "Combat", "Resources"),
             state="readonly",
-            width=9,
+            width=8,
         )
         self._heatmap_combo.bind("<<ComboboxSelected>>", lambda _e: self._redraw_map())
-        self._heatmap_combo.pack(side="left", padx=(0, 8))
-        ttk.Checkbutton(
-            self._vbar_diag,
-            text="Sightlines",
-            variable=self._layer_vars["sightlines"],
-            style="Bar.TCheckbutton",
-            command=self._redraw_map,
-        ).pack(side="left", padx=(0, 6))
-        ttk.Checkbutton(
-            self._vbar_diag,
-            text="Chokepoints",
-            variable=self._layer_vars["chokepoints"],
-            style="Bar.TCheckbutton",
-            command=self._redraw_map,
-        ).pack(side="left", padx=(0, 6))
+        self._heatmap_combo.pack(side="left", padx=(0, 3))
+        attach_tooltip(self._heatmap_combo, "heatmap")
 
-        ttk.Button(
-            self._vbar_diag,
-            text="Diagnostics…",
-            style="Header.TButton",
-            command=self._open_diagnostics,
-        ).pack(side="right", padx=(2, 0))
-        ttk.Button(
-            self._vbar_diag,
-            text="Seeds…",
-            style="Header.TButton",
-            command=self._open_seed_browser,
-        ).pack(side="right", padx=(2, 1))
-        self._grade_label = tk.Label(
-            self._vbar_diag,
-            textvariable=self._grade_var,
-            bg="#334155",
-            fg="#ffffff",
-            font=(self.mono_font, 7, "bold"),
-            padx=6,
-            pady=1,
+        sl_chk = ttk.Checkbutton(
+            self._vbar_diag, text="Sight", variable=self._layer_vars["sightlines"],
+            style="Bar.TCheckbutton", command=self._redraw_map,
         )
-        self._grade_label.pack(side="right", padx=(2, 2))
+        sl_chk.pack(side="left", padx=(0, 3))
+        attach_tooltip(sl_chk, "layer_sightlines")
+
+        cp_chk = ttk.Checkbutton(
+            self._vbar_diag, text="Choke", variable=self._layer_vars["chokepoints"],
+            style="Bar.TCheckbutton", command=self._redraw_map,
+        )
+        cp_chk.pack(side="left", padx=(0, 2))
+        attach_tooltip(cp_chk, "layer_chokepoints")
+
+        sheet_btn = ttk.Button(self._vbar_diag, text="Sheet", style="Header.TButton", command=self._on_export_sheet)
+        sheet_btn.pack(side="right", padx=(1, 0))
+        attach_tooltip(sheet_btn, "sheet_btn")
+
+        png_btn = ttk.Button(self._vbar_diag, text="PNG", style="Header.TButton", command=self._on_export_png)
+        png_btn.pack(side="right", padx=1)
+        attach_tooltip(png_btn, "png_btn")
+
+        diag_btn = ttk.Button(self._vbar_diag, text="Diag…", style="Header.TButton", command=self._open_diagnostics)
+        diag_btn.pack(side="right", padx=1)
+        attach_tooltip(diag_btn, "diag_btn")
+
+        seeds_btn = ttk.Button(self._vbar_diag, text="Seeds…", style="Header.TButton", command=self._open_seed_browser)
+        seeds_btn.pack(side="right", padx=1)
+        attach_tooltip(seeds_btn, "seed_browser_btn")
 
         # Dedicated Hover / Selection Strip (packed before expanding canvas so it never clips!)
         hover_strip = ttk.Frame(center, style="HoverStrip.TFrame", padding=(10, 3))
@@ -852,7 +1020,7 @@ class DoomForgeApp:
 
         # Bottom Status + Validation Badge Bar
         tk.Frame(self.root, height=1, bg=BORDER).pack(side="bottom", fill="x")
-        footer = ttk.Frame(self.root, style="Header.TFrame", padding=(12, 6))
+        footer = ttk.Frame(self.root, style="Header.TFrame", padding=(12, 5))
         footer.pack(side="bottom", fill="x")
 
         self.badge_label = tk.Label(
@@ -865,12 +1033,60 @@ class DoomForgeApp:
             pady=2,
         )
         self.badge_label.pack(side="left", padx=(0, 10))
+        attach_tooltip(self.badge_label, "Shows live WAD validation status (VALIDATED = zero structural or asset errors).", title="Validation Status")
         ttk.Label(footer, textvariable=self.status_var, style="Status.TLabel").pack(side="left", fill="x", expand=True)
 
-    # ------------------------------------------------------------------ Tab Helpers
+    # ------------------------------------------------------------------ Shortcuts Help
+    def _show_shortcuts_dialog(self) -> None:
+        win = tk.Toplevel(self.root)
+        win.title("DoomForge — Shortcuts & Tips")
+        win.geometry("430x320")
+        win.resizable(False, False)
+        win.configure(bg=BG_ROOT)
+        win.transient(self.root)
+        hdr = tk.Frame(win, bg=BG_HEADER, padx=14, pady=10)
+        hdr.pack(fill="x")
+        tk.Frame(win, height=2, bg=ACCENT).pack(fill="x")
+        tk.Label(hdr, text="SHORTCUTS & TIPS", bg=BG_HEADER, fg=GOLD, font=(self.ui_font, 11, "bold")).pack(anchor="w")
+
+        body = tk.Frame(win, bg=BG_PANEL, padx=16, pady=12)
+        body.pack(fill="both", expand=True)
+        rows = [
+            ("Left-click", "Select a room, archway, foyer, or corridor"),
+            ("Left-drag", "Pan the 2D Blueprint or Iso 3D viewport"),
+            ("Mouse wheel", "Zoom in / out around the cursor"),
+            ("Right-click", "Context menu (Pin, Re-roll, Door, Lift, Lock)"),
+            ("Q / E", "Rotate Iso 3D cutaway view left / right"),
+            ("Ctrl + Z / Y", "Undo / Redo configuration & edits"),
+            ("Enter (Seed)", "Regenerate immediately with typed seed"),
+            ("Hover any control", "Show explanatory tooltip after 0.4s"),
+        ]
+        for idx, (k, desc) in enumerate(rows):
+            tk.Label(body, text=k, bg=BG_PANEL, fg=GOLD, font=(self.mono_font, 8, "bold"), width=18, anchor="w").grid(
+                row=idx, column=0, sticky="w", pady=3
+            )
+            tk.Label(body, text=desc, bg=BG_PANEL, fg=FG_PRIMARY, font=(self.ui_font, 8), anchor="w").grid(
+                row=idx, column=1, sticky="w", pady=3
+            )
+        ttk.Button(body, text="Close", style="Accent.TButton", command=win.destroy).grid(
+            row=len(rows), column=0, columnspan=2, pady=(14, 0)
+        )
+
+    # ------------------------------------------------------------------ Tab & Card Helpers
+    def _make_card(self, parent: ttk.Frame, title: str, row: int) -> tuple[ttk.Frame, int]:
+        outer = tk.Frame(parent, bg=BORDER)
+        outer.grid(row=row, column=0, columnspan=2, sticky="ew", padx=7, pady=(6, 1))
+        card = ttk.Frame(outer, style="Card.TFrame", padding=(8, 6))
+        card.pack(fill="x", padx=1, pady=1)
+        card.columnconfigure(1, weight=1)
+        ttk.Label(card, text=title.upper(), style="CardTitle.TLabel").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 4)
+        )
+        return card, row + 1
+
     def _add_section(self, parent: ttk.Frame, title: str, row: int) -> int:
         ttk.Label(parent, text=title.upper(), style="Section.TLabel").grid(
-            row=row, column=0, columnspan=2, sticky="w", padx=10, pady=(12, 4)
+            row=row, column=0, columnspan=2, sticky="w", padx=10, pady=(10, 3)
         )
         return row + 1
 
@@ -882,10 +1098,14 @@ class DoomForgeApp:
         values: tuple[Any, ...] | list[Any],
         row: int,
         on_change: Any = None,
+        tip_key: str | None = None,
+        in_card: bool = True,
     ) -> tuple[ttk.Combobox, int]:
-        ttk.Label(parent, text=label, style="Field.TLabel").grid(row=row, column=0, sticky="w", padx=10, pady=4)
-        cb = ttk.Combobox(parent, textvariable=self._vars[var_key], values=list(values), state="readonly", width=15)
-        cb.grid(row=row, column=1, sticky="ew", padx=(4, 10), pady=4)
+        lbl_style = "CardField.TLabel" if in_card else "Field.TLabel"
+        lbl = ttk.Label(parent, text=label, style=lbl_style)
+        lbl.grid(row=row, column=0, sticky="w", padx=(0, 6) if in_card else 10, pady=3)
+        cb = ttk.Combobox(parent, textvariable=self._vars[var_key], values=list(values), state="readonly", width=13)
+        cb.grid(row=row, column=1, sticky="ew", padx=0 if in_card else (4, 10), pady=3)
 
         def _cb(_e: Any) -> None:
             if on_change:
@@ -897,192 +1117,340 @@ class DoomForgeApp:
             self.trigger_generate(immediate=False)
 
         cb.bind("<<ComboboxSelected>>", _cb)
+        tk_name = tip_key if tip_key is not None else var_key
+        attach_tooltip(lbl, tk_name)
+        attach_tooltip(cb, tk_name)
         return cb, row + 1
 
-    def _add_check(self, parent: ttk.Frame, label: str, var_key: str, row: int) -> int:
+    def _add_check(
+        self,
+        parent: ttk.Frame,
+        label: str,
+        var_key: str,
+        row: int,
+        tip_key: str | None = None,
+        in_card: bool = True,
+    ) -> int:
         def _cmd() -> None:
             self.preset_var.set("Custom")
             self.trigger_generate(immediate=False)
 
-        chk = ttk.Checkbutton(parent, text=label, variable=self._vars[var_key], style="Dark.TCheckbutton", command=_cmd)
-        chk.grid(row=row, column=0, columnspan=2, sticky="w", padx=10, pady=3)
+        chk_style = "Card.TCheckbutton" if in_card else "Dark.TCheckbutton"
+        chk = ttk.Checkbutton(parent, text=label, variable=self._vars[var_key], style=chk_style, command=_cmd)
+        chk.grid(row=row, column=0, columnspan=2, sticky="w", padx=0 if in_card else 10, pady=2)
+        attach_tooltip(chk, tip_key if tip_key is not None else var_key)
         return row + 1
 
-    def _add_spin(self, parent: ttk.Frame, label: str, var_key: str, lo: int, hi: int, row: int) -> tuple[ttk.Spinbox, int]:
-        ttk.Label(parent, text=label, style="Field.TLabel").grid(row=row, column=0, sticky="w", padx=10, pady=4)
+    def _add_spin(
+        self,
+        parent: ttk.Frame,
+        label: str,
+        var_key: str,
+        lo: int,
+        hi: int,
+        row: int,
+        tip_key: str | None = None,
+        in_card: bool = True,
+    ) -> tuple[ttk.Spinbox, int]:
+        lbl_style = "CardField.TLabel" if in_card else "Field.TLabel"
+        lbl = ttk.Label(parent, text=label, style=lbl_style)
+        lbl.grid(row=row, column=0, sticky="w", padx=(0, 6) if in_card else 10, pady=3)
 
         def _chg() -> None:
             self.preset_var.set("Custom")
             self.trigger_generate(immediate=False)
 
         sp = ttk.Spinbox(parent, from_=lo, to=hi, textvariable=self._vars[var_key], width=8, command=_chg)
-        sp.grid(row=row, column=1, sticky="w", padx=(4, 10), pady=4)
+        sp.grid(row=row, column=1, sticky="w", padx=0 if in_card else (4, 10), pady=3)
         sp.bind("<Return>", lambda _e: _chg())
+        tk_name = tip_key if tip_key is not None else var_key
+        attach_tooltip(lbl, tk_name)
+        attach_tooltip(sp, tk_name)
         return sp, row + 1
 
-    # ------------------------------------------------------------------ 4 Tabs
-    def _build_tab_general(self) -> None:
+    def _apply_mechanics_preset(self, enable_all: bool) -> None:
+        self._push_undo_snapshot()
+        if enable_all:
+            vals = {
+                "include_lifts": True,
+                "include_teleporters": True,
+                "include_switch_bars": True,
+                "include_bridges": True,
+                "include_hazards": True,
+                "include_traps": True,
+                "include_crushers": True,
+                "include_setpieces": True,
+                "include_boss_arena": True,
+            }
+        else:
+            vals = {
+                "include_lifts": True,
+                "include_teleporters": False,
+                "include_switch_bars": False,
+                "include_bridges": False,
+                "include_hazards": True,
+                "include_traps": True,
+                "include_crushers": False,
+                "include_setpieces": True,
+                "include_boss_arena": False,
+            }
+        for k, v in vals.items():
+            self._vars[k].set(v)
+        self.preset_var.set("Custom")
+        self.trigger_generate(immediate=False)
+
+    # ------------------------------------------------------------------ 5 Card-Based Tabs
+    def _build_tab_world(self) -> None:
         sf = _ScrollableFrame(self.notebook)
-        self.notebook.add(sf, text="General")
+        self.notebook.add(sf, text="World")
         f = sf.inner
-        f.columnconfigure(1, weight=1)
+        f.columnconfigure(0, weight=1)
         r = 0
 
-        r = self._add_section(f, "Game & WAD Package", r)
-        _, r = self._add_combo(f, "Target Game", "game", GAMES, r, on_change=self._update_map_count_limit)
-        self.map_count_spin, r = self._add_spin(f, "Map Count", "map_count", 1, 32, r)
-        self.episode_combo, r = self._add_combo(f, "Doom I Episode", "episode", (1, 2, 3, 4), r)
-        ttk.Label(f, text="WAD Title", style="Field.TLabel").grid(row=r, column=0, sticky="w", padx=10, pady=4)
-        ttk.Entry(f, textvariable=self._vars["wad_title"]).grid(row=r, column=1, sticky="ew", padx=(4, 10), pady=4)
-        r += 1
-
-        ttk.Label(f, textvariable=self._campaign_status_var, style="Muted.TLabel", wraplength=290).grid(
-            row=r, column=0, columnspan=2, sticky="w", padx=10, pady=(4, 2)
+        # Card 1: Game & WAD
+        c1, r = self._make_card(f, "Game & WAD", r)
+        cr = 1
+        _, cr = self._add_combo(c1, "Target Game", "game", GAMES, cr, on_change=self._update_map_count_limit)
+        self.map_count_spin, cr = self._add_spin(c1, "Map Count", "map_count", 1, 32, cr)
+        self.episode_combo, cr = self._add_combo(c1, "Episode (Doom I)", "episode", (1, 2, 3, 4), cr)
+        wl = ttk.Label(c1, text="WAD Title", style="CardField.TLabel")
+        wl.grid(row=cr, column=0, sticky="w", padx=(0, 6), pady=3)
+        we = ttk.Entry(c1, textvariable=self._vars["wad_title"])
+        we.grid(row=cr, column=1, sticky="ew", pady=3)
+        attach_tooltip(wl, "wad_title")
+        attach_tooltip(we, "wad_title")
+        cr += 1
+        ttk.Label(c1, textvariable=self._campaign_status_var, style="CardMuted.TLabel", wraplength=280).grid(
+            row=cr, column=0, columnspan=2, sticky="w", pady=(4, 2)
         )
-        r += 1
-        ttk.Button(
-            f, text="Open Campaign Builder…", style="Dark.TButton", command=self._on_open_campaign_editor
-        ).grid(row=r, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 6))
-        r += 1
+        cr += 1
+        cb_btn = ttk.Button(c1, text="Campaign Builder…", style="Dark.TButton", command=self._on_open_campaign_editor)
+        cb_btn.grid(row=cr, column=0, columnspan=2, sticky="ew", pady=(2, 2))
+        attach_tooltip(cb_btn, "campaign_btn")
 
-        r = self._add_section(f, "World Layout", r)
-        _, r = self._add_combo(f, "Map Size", "size", MAP_SIZES, r)
-        self.theme_combo, r = self._add_combo(f, "Theme", "theme", list_all_theme_names(include_mixed=True), r)
-        _, r = self._add_combo(f, "Layout Style", "layout", LAYOUT_STYLES, r)
-        _, r = self._add_combo(f, "Corridor Width", "corridor_width", CORRIDOR_WIDTHS, r)
+        # Card 2: Layout & Style
+        c2, r = self._make_card(f, "Layout & Style", r)
+        cr = 1
+        _, cr = self._add_combo(c2, "Map Size", "size", MAP_SIZES, cr)
 
-        ttk.Label(f, text="Loop Factor", style="Field.TLabel").grid(row=r, column=0, sticky="w", padx=10, pady=(6, 2))
-        self.loop_val_label = ttk.Label(f, text="0.25", style="Muted.TLabel")
-        self.loop_val_label.grid(row=r, column=1, sticky="e", padx=10, pady=(6, 2))
-        r += 1
+        th_lbl = ttk.Label(c2, text="Theme", style="CardField.TLabel")
+        th_lbl.grid(row=cr, column=0, sticky="w", padx=(0, 6), pady=3)
+        th_row = ttk.Frame(c2, style="Card.TFrame")
+        th_row.grid(row=cr, column=1, sticky="ew", pady=3)
+        self.theme_combo = ttk.Combobox(
+            th_row, textvariable=self._vars["theme"],
+            values=list_all_theme_names(include_mixed=True), state="readonly", width=10,
+        )
+        self.theme_combo.pack(side="left", fill="x", expand=True)
+        self.theme_combo.bind(
+            "<<ComboboxSelected>>",
+            lambda _e: (self.preset_var.set("Custom"), self.trigger_generate(immediate=False)),
+        )
+        th_edit = ttk.Button(th_row, text="Edit…", style="Header.TButton", width=5, command=self._on_open_theme_editor)
+        th_edit.pack(side="right", padx=(3, 0))
+        attach_tooltip(th_lbl, "theme")
+        attach_tooltip(self.theme_combo, "theme")
+        attach_tooltip(th_edit, "theme_edit_btn")
+        cr += 1
+
+        _, cr = self._add_combo(c2, "Layout Style", "layout", LAYOUT_STYLES, cr)
+        _, cr = self._add_combo(c2, "Passage Width", "corridor_width", CORRIDOR_WIDTHS, cr)
+
+        lf_lbl = ttk.Label(c2, text="Loop Factor", style="CardField.TLabel")
+        lf_lbl.grid(row=cr, column=0, sticky="w", pady=(5, 1))
+        self.loop_val_label = ttk.Label(c2, text="0.25", style="CardMuted.TLabel")
+        self.loop_val_label.grid(row=cr, column=1, sticky="e", pady=(5, 1))
+        attach_tooltip(lf_lbl, "loop_factor")
+        cr += 1
 
         def _on_loop(v: str) -> None:
-            fv = round(float(v), 2)
-            self.loop_val_label.configure(text=f"{fv:.2f}")
+            self.loop_val_label.configure(text=f"{round(float(v), 2):.2f}")
 
-        sc = ttk.Scale(f, from_=0.0, to=1.0, variable=self._vars["loop_factor"], command=_on_loop)
-        sc.grid(row=r, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 8))
+        sc = ttk.Scale(c2, from_=0.0, to=1.0, variable=self._vars["loop_factor"], style="Card.Horizontal.TScale", command=_on_loop)
+        sc.grid(row=cr, column=0, columnspan=2, sticky="ew", pady=(0, 3))
         sc.bind("<ButtonRelease-1>", lambda _e: (self.preset_var.set("Custom"), self.trigger_generate(immediate=False)))
-        r += 1
+        attach_tooltip(sc, "loop_factor")
+
+        # Card 3: Presets & Seeds
+        c3, r = self._make_card(f, "Presets & Seeds", r)
+        sb_btn = ttk.Button(c3, text="Batch Seed Browser…", style="Dark.TButton", command=self._open_seed_browser)
+        sb_btn.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(2, 3))
+        attach_tooltip(sb_btn, "seed_browser_btn")
+        pr_row = ttk.Frame(c3, style="Card.TFrame")
+        pr_row.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 2))
+        pr_row.columnconfigure(0, weight=1)
+        pr_row.columnconfigure(1, weight=1)
+        sv_btn = ttk.Button(pr_row, text="Save Preset…", style="Header.TButton", command=self._on_save_preset)
+        sv_btn.grid(row=0, column=0, sticky="ew", padx=(0, 2))
+        attach_tooltip(sv_btn, "save_preset_btn")
+        ld_btn = ttk.Button(pr_row, text="Load Preset…", style="Header.TButton", command=self._on_load_preset)
+        ld_btn.grid(row=0, column=1, sticky="ew", padx=(2, 0))
+        attach_tooltip(ld_btn, "load_preset_btn")
 
         ttk.Label(
             f,
-            text="Tip: Loops stay inside the same key-lock zone\nso progression is always solvable.",
+            text="Hover any control for help.\nDirect shared-wall wings minimize long hallways.",
             style="Muted.TLabel",
             justify="left",
-        ).grid(row=r, column=0, columnspan=2, sticky="w", padx=10, pady=(8, 12))
+        ).grid(row=r, column=0, sticky="w", padx=10, pady=(8, 12))
 
     def _build_tab_architecture(self) -> None:
         sf = _ScrollableFrame(self.notebook)
-        self.notebook.add(sf, text="Architecture")
+        self.notebook.add(sf, text="Arch")
         f = sf.inner
-        f.columnconfigure(1, weight=1)
+        f.columnconfigure(0, weight=1)
         r = 0
 
-        r = self._add_section(f, "Structure & Atmosphere", r)
-        _, r = self._add_combo(f, "Room Detail", "room_detail", ROOM_DETAILS, r)
-        _, r = self._add_combo(f, "Verticality", "verticality", VERTICALITIES, r)
-        _, r = self._add_combo(f, "Door Frequency", "door_frequency", DOOR_FREQUENCIES, r)
-        _, r = self._add_combo(f, "Lighting Mood", "lighting", LIGHTING_MOODS, r)
-        _, r = self._add_combo(f, "Decorations", "decoration_density", DECORATION_DENSITIES, r)
+        c1, r = self._make_card(f, "Structure & Atmosphere", r)
+        cr = 1
+        _, cr = self._add_combo(c1, "Room Detail", "room_detail", ROOM_DETAILS, cr)
+        _, cr = self._add_combo(c1, "Verticality", "verticality", VERTICALITIES, cr)
+        _, cr = self._add_combo(c1, "Door Frequency", "door_frequency", DOOR_FREQUENCIES, cr)
+        _, cr = self._add_combo(c1, "Lighting Mood", "lighting", LIGHTING_MOODS, cr)
+        _, cr = self._add_combo(c1, "Decorations", "decoration_density", DECORATION_DENSITIES, cr)
 
-        r = self._add_section(f, "Architectural Features", r)
-        r = self._add_check(f, "Outdoor Sky Courtyards (F_SKY1)", "include_outdoor", r)
-        r = self._add_check(f, "Damaging Hazard Pits (Nukage/Lava)", "include_hazards", r)
-        r = self._add_check(f, "Recessed Lookout Windows", "include_windows", r)
-        r = self._add_check(f, "Interior Symmetrical Pillars", "include_pillars", r)
-        r = self._add_check(f, "45° Octagonal Room Chamfers", "include_octagons", r)
-        r = self._add_check(f, "Outdoor Sky Battlements / Parapets", "include_parapets", r)
-        r = self._add_check(f, "Shaped Rooms (L/T Cutout Silhouettes)", "include_shaped_rooms", r)
-        r = self._add_check(f, "Dynamic Lighting (Flicker / Blink / Glow)", "include_dynamic_lights", r)
-        r = self._add_check(f, "Sound Blocking & Ambush Staging", "include_sound_blocking", r)
+        c2, r = self._make_card(f, "Room Shapes & Details", r)
+        cr = 1
+        cr = self._add_check(c2, "Shaped Rooms (Bevel / L / T / Z / Cross)", "include_shaped_rooms", cr)
+        cr = self._add_check(c2, "Octagonal Chambers", "include_octagons", cr)
+        cr = self._add_check(c2, "Interior Symmetrical Pillars", "include_pillars", cr)
+        cr = self._add_check(c2, "Outdoor Sky Courtyards (F_SKY1)", "include_outdoor", cr)
+        cr = self._add_check(c2, "Courtyard Battlements / Parapets", "include_parapets", cr)
+        cr = self._add_check(c2, "Recessed Lookout Windows", "include_windows", cr)
+        cr = self._add_check(c2, "Dynamic Lighting (Flicker / Blink / Glow)", "include_dynamic_lights", cr)
+        pf_btn = ttk.Button(c2, text="Prefab Library…", style="Dark.TButton", command=self._on_open_prefab_library)
+        pf_btn.grid(row=cr, column=0, columnspan=2, sticky="ew", pady=(6, 2))
+        attach_tooltip(pf_btn, "prefabs_btn")
 
-        r = self._add_section(f, "Interactive Mechanics & Setpieces", r)
-        r = self._add_check(f, "Corridor Lifts / Elevators", "include_lifts", r)
-        r = self._add_check(f, "Teleporter Pairs (Same Sub-Zone)", "include_teleporters", r)
-        r = self._add_check(f, "Key-Pickup Ambush Trap Closets", "include_traps", r)
-        r = self._add_check(f, "Switch-Operated Security Bars", "include_switch_bars", r)
-        r = self._add_check(f, "Switch-Raised Hazard Bridges (S1 20)", "include_bridges", r)
-        r = self._add_check(f, "Corridor Crushing Ceiling Traps (WR 73)", "include_crushers", r)
-        r = self._add_check(f, "Boss Arena Finale Setpiece", "include_boss_arena", r)
-        r = self._add_check(f, "Setpiece Rooms (Arenas, Towers, Bridges)", "include_setpieces", r)
+    def _build_tab_mechanics(self) -> None:
+        sf = _ScrollableFrame(self.notebook)
+        self.notebook.add(sf, text="Mech")
+        f = sf.inner
+        f.columnconfigure(0, weight=1)
+        r = 0
+
+        c1, r = self._make_card(f, "Traversal & Locks", r)
+        cr = 1
+        cr = self._add_check(c1, "Corridor Lifts / Elevators", "include_lifts", cr)
+        cr = self._add_check(c1, "Teleporter Pairs (Same Sub-Zone)", "include_teleporters", cr)
+        cr = self._add_check(c1, "Switch-Operated Security Bars", "include_switch_bars", cr)
+        cr = self._add_check(c1, "Hazard Bridges (S1 20)", "include_bridges", cr)
+
+        c2, r = self._make_card(f, "Hazards, Traps & Setpieces", r)
+        cr = 1
+        cr = self._add_check(c2, "Damaging Hazard Pits (Nukage/Lava)", "include_hazards", cr)
+        cr = self._add_check(c2, "Ambush Trap Closets", "include_traps", cr)
+        cr = self._add_check(c2, "Crushing Ceilings (WR 73)", "include_crushers", cr)
+        cr = self._add_check(c2, "Setpiece Rooms (Arenas, Towers, Labs)", "include_setpieces", cr)
+        cr = self._add_check(c2, "Boss Arena Finale Setpiece", "include_boss_arena", cr)
+
+        qrow = ttk.Frame(f, style="Panel.TFrame")
+        qrow.grid(row=r, column=0, sticky="ew", padx=7, pady=(8, 4))
+        qrow.columnconfigure(0, weight=1)
+        qrow.columnconfigure(1, weight=1)
+        b_all = ttk.Button(qrow, text="Enable All", style="Dark.TButton", command=lambda: self._apply_mechanics_preset(True))
+        b_all.grid(row=0, column=0, sticky="ew", padx=(0, 3))
+        attach_tooltip(b_all, "mech_enable_all")
+        b_cls = ttk.Button(qrow, text="Classic Vanilla", style="Dark.TButton", command=lambda: self._apply_mechanics_preset(False))
+        b_cls.grid(row=0, column=1, sticky="ew", padx=(3, 0))
+        attach_tooltip(b_cls, "mech_classic")
+        r += 1
 
         ttk.Label(
             f,
             text="All mechanics use universal Doom I & II specials\nand are strictly verified for solvability.",
             style="Muted.TLabel",
             justify="left",
-        ).grid(row=r, column=0, columnspan=2, sticky="w", padx=10, pady=(10, 12))
+        ).grid(row=r, column=0, sticky="w", padx=10, pady=(8, 12))
 
     def _build_tab_combat(self) -> None:
         sf = _ScrollableFrame(self.notebook)
         self.notebook.add(sf, text="Combat")
         f = sf.inner
-        f.columnconfigure(1, weight=1)
+        f.columnconfigure(0, weight=1)
         r = 0
 
-        r = self._add_section(f, "Progression & Secrets", r)
-        _, r = self._add_spin(f, "Key Locks (0–3)", "key_count", 0, 3, r)
-        _, r = self._add_spin(f, "Secret Rooms (0–5)", "secret_count", 0, 5, r)
+        c1, r = self._make_card(f, "Progression & AI", r)
+        cr = 1
+        _, cr = self._add_spin(c1, "Key Locks (0–3)", "key_count", 0, 3, cr)
+        _, cr = self._add_spin(c1, "Secret Rooms (0–5)", "secret_count", 0, 5, cr)
+        cr = self._add_check(c1, "Sound Blocking & Ambush AI", "include_sound_blocking", cr)
+        cr = self._add_check(c1, "Progressive Difficulty", "progressive_difficulty", cr)
 
-        r = self._add_section(f, "Monsters & Supplies", r)
-        _, r = self._add_combo(f, "Monster Density", "monster_density", MONSTER_DENSITIES, r)
-        _, r = self._add_combo(f, "Monster Tier", "monster_tier", MONSTER_TIERS, r)
-        _, r = self._add_combo(f, "Ammo Balance", "ammo_balance", AMMO_BALANCES, r)
-        _, r = self._add_combo(f, "Health / Armor", "health_balance", HEALTH_BALANCES, r)
+        c2, r = self._make_card(f, "Enemies", r)
+        cr = 1
+        _, cr = self._add_combo(c2, "Monster Density", "monster_density", MONSTER_DENSITIES, cr)
+        _, cr = self._add_combo(c2, "Monster Tier", "monster_tier", MONSTER_TIERS, cr)
+        cr = self._add_check(c2, "Allow Huge Bosses (Cyber/Spider)", "allow_cyber_spider", cr)
 
-        r = self._add_section(f, "Gameplay Options", r)
-        r = self._add_check(f, "Explosive Barrels", "include_barrels", r)
-        r = self._add_check(f, "Co-op Starts (Players 2–4)", "include_coop_starts", r)
-        r = self._add_check(f, "Deathmatch Arena Starts", "include_dm_starts", r)
-        r = self._add_check(f, "Progressive Multi-Map Difficulty", "progressive_difficulty", r)
-        r = self._add_check(f, "Allow Cyberdemon / Spider Mastermind", "allow_cyber_spider", r)
+        c3, r = self._make_card(f, "Supplies & Multiplayer", r)
+        cr = 1
+        _, cr = self._add_combo(c3, "Ammo Balance", "ammo_balance", AMMO_BALANCES, cr)
+        _, cr = self._add_combo(c3, "Health / Armor", "health_balance", HEALTH_BALANCES, cr)
+        cr = self._add_check(c3, "Explosive Barrels (Clustered)", "include_barrels", cr)
+        cr = self._add_check(c3, "Co-op Starts (Players 2–4)", "include_coop_starts", cr)
+        cr = self._add_check(c3, "Deathmatch Arena Starts", "include_dm_starts", cr)
 
     def _build_tab_launch(self) -> None:
         sf = _ScrollableFrame(self.notebook)
-        self.notebook.add(sf, text="Launch")
+        self.notebook.add(sf, text="Play")
         f = sf.inner
-        f.columnconfigure(1, weight=1)
+        f.columnconfigure(0, weight=1)
         r = 0
 
-        r = self._add_section(f, "Source Port & IWAD", r)
-        ttk.Label(f, text="Source Port", style="Field.TLabel").grid(row=r, column=0, sticky="w", padx=10, pady=4)
-        ttk.Combobox(f, textvariable=self.port_var, values=self._detected_ports, width=18).grid(
-            row=r, column=1, sticky="ew", padx=(4, 10), pady=4
-        )
-        r += 1
-        ttk.Button(f, text="Browse Port...", style="Dark.TButton", command=self._browse_port).grid(
-            row=r, column=1, sticky="e", padx=10, pady=(0, 6)
-        )
-        r += 1
+        c1, r = self._make_card(f, "Source Port & IWAD", r)
+        cr = 1
+        pl = ttk.Label(c1, text="Source Port", style="CardField.TLabel")
+        pl.grid(row=cr, column=0, sticky="w", padx=(0, 6), pady=3)
+        p_cb = ttk.Combobox(c1, textvariable=self.port_var, values=self._detected_ports, width=15)
+        p_cb.grid(row=cr, column=1, sticky="ew", pady=3)
+        attach_tooltip(pl, "port_var")
+        attach_tooltip(p_cb, "port_var")
+        cr += 1
+        bp = ttk.Button(c1, text="Browse Port…", style="Header.TButton", command=self._browse_port)
+        bp.grid(row=cr, column=1, sticky="e", pady=(0, 5))
+        attach_tooltip(bp, "port_var")
+        cr += 1
 
-        ttk.Label(f, text="IWAD File", style="Field.TLabel").grid(row=r, column=0, sticky="w", padx=10, pady=4)
-        ttk.Combobox(f, textvariable=self.iwad_var, values=self._detected_iwads, width=18).grid(
-            row=r, column=1, sticky="ew", padx=(4, 10), pady=4
-        )
-        r += 1
-        ttk.Button(f, text="Browse IWAD...", style="Dark.TButton", command=self._browse_iwad).grid(
-            row=r, column=1, sticky="e", padx=10, pady=(0, 6)
-        )
-        r += 1
+        il = ttk.Label(c1, text="IWAD File", style="CardField.TLabel")
+        il.grid(row=cr, column=0, sticky="w", padx=(0, 6), pady=3)
+        i_cb = ttk.Combobox(c1, textvariable=self.iwad_var, values=self._detected_iwads, width=15)
+        i_cb.grid(row=cr, column=1, sticky="ew", pady=3)
+        attach_tooltip(il, "iwad_var")
+        attach_tooltip(i_cb, "iwad_var")
+        cr += 1
+        bi = ttk.Button(c1, text="Browse IWAD…", style="Header.TButton", command=self._browse_iwad)
+        bi.grid(row=cr, column=1, sticky="e", pady=(0, 3))
+        attach_tooltip(bi, "iwad_var")
 
-        r = self._add_section(f, "Session Settings", r)
-        ttk.Label(f, text="Skill (1–5)", style="Field.TLabel").grid(row=r, column=0, sticky="w", padx=10, pady=4)
-        ttk.Spinbox(f, from_=1, to=5, textvariable=self.skill_var, width=8).grid(
-            row=r, column=1, sticky="w", padx=(4, 10), pady=4
-        )
-        r += 1
-        ttk.Label(f, text="Warp Map #", style="Field.TLabel").grid(row=r, column=0, sticky="w", padx=10, pady=4)
-        ttk.Spinbox(f, from_=1, to=32, textvariable=self.warp_var, width=8).grid(
-            row=r, column=1, sticky="w", padx=(4, 10), pady=4
-        )
-        r += 1
+        c2, r = self._make_card(f, "Session", r)
+        cr = 1
+        sk_l = ttk.Label(c2, text="Skill (1–5)", style="CardField.TLabel")
+        sk_l.grid(row=cr, column=0, sticky="w", padx=(0, 6), pady=3)
+        sk_sp = ttk.Spinbox(c2, from_=1, to=5, textvariable=self.skill_var, width=8)
+        sk_sp.grid(row=cr, column=1, sticky="w", pady=3)
+        attach_tooltip(sk_l, "skill_var")
+        attach_tooltip(sk_sp, "skill_var")
+        cr += 1
 
-        btn_row = ttk.Frame(f, style="Panel.TFrame")
-        btn_row.grid(row=r, column=0, columnspan=2, sticky="ew", padx=10, pady=12)
-        ttk.Button(btn_row, text="Save Paths", style="Dark.TButton", command=self._save_paths).pack(side="left", padx=(0, 6))
-        ttk.Button(btn_row, text="Launch Now", style="Accent.TButton", command=self._on_play).pack(side="left")
-        r += 1
+        wp_l = ttk.Label(c2, text="Warp Map #", style="CardField.TLabel")
+        wp_l.grid(row=cr, column=0, sticky="w", padx=(0, 6), pady=3)
+        wp_sp = ttk.Spinbox(c2, from_=1, to=32, textvariable=self.warp_var, width=8)
+        wp_sp.grid(row=cr, column=1, sticky="w", pady=3)
+        attach_tooltip(wp_l, "warp_var")
+        attach_tooltip(wp_sp, "warp_var")
+        cr += 1
+
+        btn_row = ttk.Frame(c2, style="Card.TFrame")
+        btn_row.grid(row=cr, column=0, columnspan=2, sticky="ew", pady=(8, 2))
+        btn_row.columnconfigure(0, weight=1)
+        btn_row.columnconfigure(1, weight=1)
+        sp_btn = ttk.Button(btn_row, text="Save Paths", style="Dark.TButton", command=self._save_paths)
+        sp_btn.grid(row=0, column=0, sticky="ew", padx=(0, 3))
+        attach_tooltip(sp_btn, "save_paths_btn")
+        ln_btn = ttk.Button(btn_row, text="Launch Now", style="Accent.TButton", command=self._on_play)
+        ln_btn.grid(row=0, column=1, sticky="ew", padx=(3, 0))
+        attach_tooltip(ln_btn, "play")
 
         detected_text = (
             f"Detected ports: {len(self._detected_ports)}\n"
@@ -1091,10 +1459,10 @@ class DoomForgeApp:
             "and Freedoom 1 / 2."
         )
         ttk.Label(f, text=detected_text, style="Muted.TLabel", justify="left").grid(
-            row=r, column=0, columnspan=2, sticky="w", padx=10, pady=(4, 12)
+            row=r, column=0, sticky="w", padx=10, pady=(10, 12)
         )
 
-    # ------------------------------------------------------------------ Room Inspector Panel
+    # ------------------------------------------------------------------ Room / Corridor Inspector Panel
     def _build_inspector_panel(self, parent: ttk.Frame) -> None:
         head = ttk.Frame(parent, style="Header.TFrame", padding=(10, 7))
         head.pack(side="top", fill="x")
@@ -1102,36 +1470,47 @@ class DoomForgeApp:
         ttk.Label(head, textvariable=self._insp_counts_var, style="SubTitle.TLabel").pack(side="right")
         tk.Frame(parent, height=1, bg=BORDER).pack(side="top", fill="x")
 
-        # Empty state (shown when no room selected)
-        self._insp_empty_frame = ttk.Frame(parent, style="Panel.TFrame", padding=(12, 16))
+        # Empty state (live Map Overview card + guidance)
+        self._insp_empty_frame = ttk.Frame(parent, style="Panel.TFrame", padding=(10, 10))
+        ov_outer = tk.Frame(self._insp_empty_frame, bg=BORDER)
+        ov_outer.pack(fill="x", pady=(0, 12))
+        ov_card = ttk.Frame(ov_outer, style="Card.TFrame", padding=(9, 8))
+        ov_card.pack(fill="x", padx=1, pady=1)
+        ttk.Label(ov_card, text="MAP OVERVIEW", style="CardTitle.TLabel").pack(anchor="w", pady=(0, 4))
+        ttk.Label(
+            ov_card, textvariable=self._overview_var, style="CardMuted.TLabel",
+            font=(self.mono_font, 8), justify="left", wraplength=225,
+        ).pack(anchor="w")
+
         ttk.Label(
             self._insp_empty_frame,
-            text="No Room Selected",
+            text="No Selection",
             style="Section.TLabel",
             font=(self.ui_font, 10, "bold"),
-        ).pack(anchor="w", pady=(0, 8))
+        ).pack(anchor="w", pady=(0, 6))
         ttk.Label(
             self._insp_empty_frame,
             text=(
-                "Click any room on the map to inspect and customize:\n\n"
+                "Click any room, archway, foyer, or corridor on the map to customize:\n\n"
                 "• Archetype / Setpiece\n"
                 "• Theme & Custom Themes\n"
                 "• Floor height & ceiling delta\n"
                 "• Lighting & monster scale\n"
                 "• Outdoor sky, pillars, octagon\n\n"
-                "Pin rooms to keep them locked when clicking 'Re-roll Unpinned'.\n"
-                "Right-click a room for quick actions."
+                "Pin rooms to keep them locked on 'Re-roll'. Right-click for quick actions."
             ),
             style="Muted.TLabel",
             justify="left",
-            wraplength=235,
-        ).pack(anchor="w", pady=(0, 14))
-        ttk.Button(
+            wraplength=240,
+        ).pack(anchor="w", pady=(0, 12))
+        clr_empty = ttk.Button(
             self._insp_empty_frame,
             text="Clear All Edits",
             style="Dark.TButton",
             command=self._on_clear_all_overrides,
-        ).pack(fill="x", pady=4)
+        )
+        clr_empty.pack(fill="x", pady=4)
+        attach_tooltip(clr_empty, "insp_clear_all")
         self._insp_empty_frame.pack(fill="both", expand=True)
 
         # Active room scrollable editor (shown when a room is selected)
@@ -1145,7 +1524,7 @@ class DoomForgeApp:
         card = ttk.Frame(f, style="Card.TFrame", padding=(8, 7))
         card.grid(row=r, column=0, columnspan=2, sticky="ew", padx=8, pady=(8, 6))
         ttk.Label(card, textvariable=self._insp_title_var, style="CardTitle.TLabel").pack(anchor="w")
-        ttk.Label(card, textvariable=self._insp_meta_var, style="CardMuted.TLabel", wraplength=220, justify="left").pack(anchor="w", pady=(2, 0))
+        ttk.Label(card, textvariable=self._insp_meta_var, style="CardMuted.TLabel", wraplength=225, justify="left").pack(anchor="w", pady=(2, 0))
         r += 1
 
         # Pin toggle
@@ -1157,29 +1536,37 @@ class DoomForgeApp:
             command=self._on_inspector_pin_toggle,
         )
         pin_chk.grid(row=r, column=0, columnspan=2, sticky="w", padx=10, pady=(2, 6))
+        attach_tooltip(pin_chk, "insp_pin")
         r += 1
 
         # Custom Label
-        ttk.Label(f, text="Label", style="Field.TLabel").grid(row=r, column=0, sticky="w", padx=10, pady=3)
+        lbl_nm = ttk.Label(f, text="Label", style="Field.TLabel")
+        lbl_nm.grid(row=r, column=0, sticky="w", padx=10, pady=3)
         name_entry = ttk.Entry(f, textvariable=self._insp_name_var)
         name_entry.grid(row=r, column=1, sticky="ew", padx=(4, 10), pady=3)
         name_entry.bind("<Return>", lambda _e: self._apply_inspector_override(field="name"))
         name_entry.bind("<FocusOut>", lambda _e: self._apply_inspector_override(field="name"))
+        attach_tooltip(lbl_nm, "insp_name")
+        attach_tooltip(name_entry, "insp_name")
         r += 1
 
         # Archetype / Setpiece
-        ttk.Label(f, text="Archetype", style="Field.TLabel").grid(row=r, column=0, sticky="w", padx=10, pady=3)
+        lbl_rl = ttk.Label(f, text="Archetype", style="Field.TLabel")
+        lbl_rl.grid(row=r, column=0, sticky="w", padx=10, pady=3)
         self._insp_role_combo = ttk.Combobox(f, textvariable=self._insp_role_var, values=["standard"], state="readonly", width=13)
         self._insp_role_combo.grid(row=r, column=1, sticky="ew", padx=(4, 10), pady=3)
         self._insp_role_combo.bind("<<ComboboxSelected>>", lambda _e: self._apply_inspector_override(field="role"))
+        attach_tooltip(lbl_rl, "insp_role")
+        attach_tooltip(self._insp_role_combo, "insp_role")
         r += 1
 
-        self._insp_role_hint = ttk.Label(f, textvariable=self._insp_role_hint_var, style="Muted.TLabel", wraplength=235)
+        self._insp_role_hint = ttk.Label(f, textvariable=self._insp_role_hint_var, style="Muted.TLabel", wraplength=240)
         self._insp_role_hint.grid(row=r, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 2))
         r += 1
 
         # Theme + Edit shortcut
-        ttk.Label(f, text="Theme", style="Field.TLabel").grid(row=r, column=0, sticky="w", padx=10, pady=3)
+        lbl_th = ttk.Label(f, text="Theme", style="Field.TLabel")
+        lbl_th.grid(row=r, column=0, sticky="w", padx=10, pady=3)
         theme_row = ttk.Frame(f, style="Panel.TFrame")
         theme_row.grid(row=r, column=1, sticky="ew", padx=(4, 10), pady=3)
         self._insp_theme_combo = ttk.Combobox(
@@ -1191,33 +1578,44 @@ class DoomForgeApp:
         )
         self._insp_theme_combo.pack(side="left", fill="x", expand=True)
         self._insp_theme_combo.bind("<<ComboboxSelected>>", lambda _e: self._apply_inspector_override(field="theme"))
-        ttk.Button(theme_row, text="Edit…", style="Header.TButton", width=5, command=self._on_open_theme_editor).pack(side="right", padx=(3, 0))
+        th_edit_btn = ttk.Button(theme_row, text="Edit…", style="Header.TButton", width=5, command=self._on_open_theme_editor)
+        th_edit_btn.pack(side="right", padx=(3, 0))
+        attach_tooltip(lbl_th, "insp_theme")
+        attach_tooltip(self._insp_theme_combo, "insp_theme")
+        attach_tooltip(th_edit_btn, "theme_edit_btn")
         r += 1
 
         # Elevation
         ttk.Label(f, text="GEOMETRY & LIGHT", style="Section.TLabel").grid(row=r, column=0, columnspan=2, sticky="w", padx=10, pady=(10, 3))
         r += 1
 
-        ttk.Label(f, text="Floor Height", style="Field.TLabel").grid(row=r, column=0, sticky="w", padx=10, pady=3)
+        lbl_fl = ttk.Label(f, text="Floor Height", style="Field.TLabel")
+        lbl_fl.grid(row=r, column=0, sticky="w", padx=10, pady=3)
         fl_sp = ttk.Spinbox(
             f, from_=-96, to=160, increment=16, textvariable=self._insp_floor_var, width=7,
             command=lambda: self._apply_inspector_override(field="floor"),
         )
         fl_sp.grid(row=r, column=1, sticky="w", padx=(4, 10), pady=3)
         fl_sp.bind("<Return>", lambda _e: self._apply_inspector_override(field="floor"))
+        attach_tooltip(lbl_fl, "insp_floor")
+        attach_tooltip(fl_sp, "insp_floor")
         r += 1
 
-        ttk.Label(f, text="Ceil Delta", style="Field.TLabel").grid(row=r, column=0, sticky="w", padx=10, pady=3)
+        lbl_cl = ttk.Label(f, text="Ceil Delta", style="Field.TLabel")
+        lbl_cl.grid(row=r, column=0, sticky="w", padx=10, pady=3)
         cl_sp = ttk.Spinbox(
             f, from_=128, to=256, increment=16, textvariable=self._insp_ceil_delta_var, width=7,
             command=lambda: self._apply_inspector_override(field="ceil"),
         )
         cl_sp.grid(row=r, column=1, sticky="w", padx=(4, 10), pady=3)
         cl_sp.bind("<Return>", lambda _e: self._apply_inspector_override(field="ceil"))
+        attach_tooltip(lbl_cl, "insp_ceil")
+        attach_tooltip(cl_sp, "insp_ceil")
         r += 1
 
         # Light slider
-        ttk.Label(f, text="Light Level", style="Field.TLabel").grid(row=r, column=0, sticky="w", padx=10, pady=(5, 1))
+        lbl_li = ttk.Label(f, text="Light Level", style="Field.TLabel")
+        lbl_li.grid(row=r, column=0, sticky="w", padx=10, pady=(5, 1))
         ttk.Label(f, textvariable=self._insp_light_readout, style="Muted.TLabel").grid(row=r, column=1, sticky="e", padx=10, pady=(5, 1))
         r += 1
         light_sc = ttk.Scale(
@@ -1226,10 +1624,13 @@ class DoomForgeApp:
         )
         light_sc.grid(row=r, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 4))
         light_sc.bind("<ButtonRelease-1>", lambda _e: self._apply_inspector_override(field="light"))
+        attach_tooltip(lbl_li, "insp_light")
+        attach_tooltip(light_sc, "insp_light")
         r += 1
 
         # Monster scale slider
-        ttk.Label(f, text="Monsters", style="Field.TLabel").grid(row=r, column=0, sticky="w", padx=10, pady=(4, 1))
+        lbl_ms = ttk.Label(f, text="Monsters", style="Field.TLabel")
+        lbl_ms.grid(row=r, column=0, sticky="w", padx=10, pady=(4, 1))
         ttk.Label(f, textvariable=self._insp_monster_readout, style="Muted.TLabel").grid(row=r, column=1, sticky="e", padx=10, pady=(4, 1))
         r += 1
 
@@ -1240,6 +1641,8 @@ class DoomForgeApp:
         mon_sc = ttk.Scale(f, from_=0.0, to=2.5, variable=self._insp_monster_var, command=_on_mon_drag)
         mon_sc.grid(row=r, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 4))
         mon_sc.bind("<ButtonRelease-1>", lambda _e: self._apply_inspector_override(field="monsters"))
+        attach_tooltip(lbl_ms, "insp_monsters")
+        attach_tooltip(mon_sc, "insp_monsters")
         r += 1
 
         # Features
@@ -1250,18 +1653,21 @@ class DoomForgeApp:
             command=lambda: self._apply_inspector_override(field="outdoor"),
         )
         self._insp_outdoor_chk.grid(row=r, column=0, columnspan=2, sticky="w", padx=10, pady=2)
+        attach_tooltip(self._insp_outdoor_chk, "insp_outdoor")
         r += 1
         self._insp_pillars_chk = ttk.Checkbutton(
             f, text="Interior Pillars", variable=self._insp_pillars_var, style="Dark.TCheckbutton",
             command=lambda: self._apply_inspector_override(field="pillars"),
         )
         self._insp_pillars_chk.grid(row=r, column=0, columnspan=2, sticky="w", padx=10, pady=2)
+        attach_tooltip(self._insp_pillars_chk, "insp_pillars")
         r += 1
         self._insp_octagon_chk = ttk.Checkbutton(
             f, text="Octagon Chamfers", variable=self._insp_octagon_var, style="Dark.TCheckbutton",
             command=lambda: self._apply_inspector_override(field="octagon"),
         )
         self._insp_octagon_chk.grid(row=r, column=0, columnspan=2, sticky="w", padx=10, pady=2)
+        attach_tooltip(self._insp_octagon_chk, "insp_octagon")
         r += 1
 
         # Prefab section
@@ -1271,11 +1677,17 @@ class DoomForgeApp:
         pf_row.grid(row=r, column=0, columnspan=2, sticky="ew", padx=10, pady=2)
         self._insp_prefab_combo = ttk.Combobox(pf_row, textvariable=self._insp_prefab_var, values=["(None)"], state="readonly", width=11)
         self._insp_prefab_combo.pack(side="left", fill="x", expand=True)
-        ttk.Button(pf_row, text="Apply", style="Header.TButton", width=5, command=self._on_apply_room_prefab).pack(side="right", padx=(3, 0))
+        pf_apply = ttk.Button(pf_row, text="Apply", style="Header.TButton", width=5, command=self._on_apply_room_prefab)
+        pf_apply.pack(side="right", padx=(3, 0))
+        attach_tooltip(self._insp_prefab_combo, "insp_prefab")
+        attach_tooltip(pf_apply, "insp_prefab")
         r += 1
-        ttk.Button(f, text="Save Room as Prefab…", style="Dark.TButton", command=lambda: self._on_open_prefab_library(capture=True)).grid(
-            row=r, column=0, columnspan=2, sticky="ew", padx=10, pady=(2, 4)
+        pf_save = ttk.Button(
+            f, text="Save Room as Prefab…", style="Dark.TButton",
+            command=lambda: self._on_open_prefab_library(capture=True),
         )
+        pf_save.grid(row=r, column=0, columnspan=2, sticky="ew", padx=10, pady=(2, 4))
+        attach_tooltip(pf_save, "insp_save_pf")
         r += 1
 
         # Room Action buttons
@@ -1283,11 +1695,17 @@ class DoomForgeApp:
         r += 1
         btn_wrap = ttk.Frame(f, style="Panel.TFrame")
         btn_wrap.grid(row=r, column=0, columnspan=2, sticky="ew", padx=10, pady=(2, 12))
-        ttk.Button(btn_wrap, text="Re-roll This Room", style="Accent.TButton", command=lambda: self._reroll_single_room(self.selected_room_id)).pack(fill="x", pady=2)
-        ttk.Button(btn_wrap, text="Reset Room", style="Dark.TButton", command=lambda: self._reset_single_room(self.selected_room_id)).pack(fill="x", pady=2)
-        ttk.Button(btn_wrap, text="Clear All Edits", style="Dark.TButton", command=self._on_clear_all_overrides).pack(fill="x", pady=2)
+        b_rr = ttk.Button(btn_wrap, text="Re-roll This Room", style="Accent.TButton", command=lambda: self._reroll_single_room(self.selected_room_id))
+        b_rr.pack(fill="x", pady=2)
+        attach_tooltip(b_rr, "insp_reroll")
+        b_rs = ttk.Button(btn_wrap, text="Reset Room", style="Dark.TButton", command=lambda: self._reset_single_room(self.selected_room_id))
+        b_rs.pack(fill="x", pady=2)
+        attach_tooltip(b_rs, "insp_reset")
+        b_cl = ttk.Button(btn_wrap, text="Clear All Edits", style="Dark.TButton", command=self._on_clear_all_overrides)
+        b_cl.pack(fill="x", pady=2)
+        attach_tooltip(b_cl, "insp_clear_all")
 
-        # Corridor Inspector scrollable panel (shown when a corridor is selected)
+        # Corridor / Archway / Foyer Inspector scrollable panel
         self._insp_corridor_scroll = _ScrollableFrame(parent)
         cf = self._insp_corridor_scroll.inner
         cf.columnconfigure(1, weight=1)
@@ -1295,31 +1713,38 @@ class DoomForgeApp:
         c_card = ttk.Frame(cf, style="Card.TFrame", padding=(8, 7))
         c_card.grid(row=cr, column=0, columnspan=2, sticky="ew", padx=8, pady=(8, 6))
         ttk.Label(c_card, textvariable=self._corr_title_var, style="CardTitle.TLabel").pack(anchor="w")
-        ttk.Label(c_card, textvariable=self._corr_meta_var, style="CardMuted.TLabel", wraplength=220, justify="left").pack(anchor="w", pady=(2, 0))
+        ttk.Label(c_card, textvariable=self._corr_meta_var, style="CardMuted.TLabel", wraplength=225, justify="left").pack(anchor="w", pady=(2, 0))
         cr += 1
 
-        ttk.Label(cf, text="CORRIDOR OPTIONS", style="Section.TLabel").grid(row=cr, column=0, columnspan=2, sticky="w", padx=10, pady=(6, 3))
+        ttk.Label(cf, text="PASSAGE OPTIONS", style="Section.TLabel").grid(row=cr, column=0, columnspan=2, sticky="w", padx=10, pady=(6, 3))
         cr += 1
-        for label, var, choices, field_key in (
-            ("Door Mode", self._corr_door_var, EDGE_DOOR_MODES, "door_mode"),
-            ("Key Lock", self._corr_lock_var, EDGE_KEY_LOCKS, "key_lock"),
-            ("Elevation Mech", self._corr_lift_var, EDGE_LIFT_MODES, "lift_mode"),
-            ("Security Bar", self._corr_bar_var, EDGE_BAR_MODES, "switch_bar"),
+        for label, var, choices, field_key, tkey in (
+            ("Door Mode", self._corr_door_var, EDGE_DOOR_MODES, "door_mode", "corr_door"),
+            ("Key Lock", self._corr_lock_var, EDGE_KEY_LOCKS, "key_lock", "corr_lock"),
+            ("Elevation Mech", self._corr_lift_var, EDGE_LIFT_MODES, "lift_mode", "corr_lift"),
+            ("Security Bar", self._corr_bar_var, EDGE_BAR_MODES, "switch_bar", "corr_bar"),
         ):
-            ttk.Label(cf, text=label, style="Field.TLabel").grid(row=cr, column=0, sticky="w", padx=10, pady=4)
+            clb = ttk.Label(cf, text=label, style="Field.TLabel")
+            clb.grid(row=cr, column=0, sticky="w", padx=10, pady=4)
             cb = ttk.Combobox(cf, textvariable=var, values=list(choices), state="readonly", width=13)
             cb.grid(row=cr, column=1, sticky="ew", padx=(4, 10), pady=4)
             cb.bind("<<ComboboxSelected>>", lambda _e, fk=field_key: self._apply_corridor_override(fk))
+            attach_tooltip(clb, tkey)
+            attach_tooltip(cb, tkey)
             cr += 1
 
-        ttk.Label(cf, textvariable=self._corr_warn_var, foreground=GOLD, background=BG_PANEL, font=(self.ui_font, 8), wraplength=235, justify="left").grid(
+        ttk.Label(cf, textvariable=self._corr_warn_var, foreground=GOLD, background=BG_PANEL, font=(self.ui_font, 8), wraplength=240, justify="left").grid(
             row=cr, column=0, columnspan=2, sticky="w", padx=10, pady=(6, 4)
         )
         cr += 1
         c_btns = ttk.Frame(cf, style="Panel.TFrame")
         c_btns.grid(row=cr, column=0, columnspan=2, sticky="ew", padx=10, pady=(8, 12))
-        ttk.Button(c_btns, text="Reset Corridor", style="Dark.TButton", command=self._reset_selected_corridor).pack(fill="x", pady=2)
-        ttk.Button(c_btns, text="Clear All Edits", style="Dark.TButton", command=self._on_clear_all_overrides).pack(fill="x", pady=2)
+        c_rs = ttk.Button(c_btns, text="Reset Passage", style="Dark.TButton", command=self._reset_selected_corridor)
+        c_rs.pack(fill="x", pady=2)
+        attach_tooltip(c_rs, "corr_reset")
+        c_cl = ttk.Button(c_btns, text="Clear All Edits", style="Dark.TButton", command=self._on_clear_all_overrides)
+        c_cl.pack(fill="x", pady=2)
+        attach_tooltip(c_cl, "insp_clear_all")
 
     def _toggle_inspector(self) -> None:
         self._inspector_visible = not self._inspector_visible
@@ -1412,6 +1837,11 @@ class DoomForgeApp:
         self._populate_inspector()
         self._redraw_map()
 
+    @staticmethod
+    def _conn_display_name(cm: dict[str, Any]) -> str:
+        ct = str(cm.get("connection_type", "corridor")).lower()
+        return {"archway": "Archway", "threshold": "Threshold", "foyer": "Foyer"}.get(ct, "Corridor")
+
     def _populate_inspector(self) -> None:
         self._update_counts_label()
         rm = self._room_by_id(self.selected_room_id)
@@ -1427,13 +1857,14 @@ class DoomForgeApp:
         self._insp_empty_frame.pack_forget()
 
         if cm is not None:
-            self._insp_header_var.set("CORRIDOR INSPECTOR")
+            cname = self._conn_display_name(cm)
+            self._insp_header_var.set(f"{cname.upper()} INSPECTOR")
             self._insp_scroll.pack_forget()
             self._insp_corridor_scroll.pack(fill="both", expand=True)
             self._inspector_loading = True
             try:
                 e_ov = self.config.get_edge_overrides(self.active_map_index).get(cm["edge_key"])
-                self._corr_title_var.set(f"Corridor #{cm['room_a']} ↔ #{cm['room_b']}")
+                self._corr_title_var.set(f"{cname} #{cm['room_a']} ↔ #{cm['room_b']}")
                 lock_txt = cm["key_color"].title() if cm.get("key_color") else "None"
                 mech_bits = []
                 if cm.get("has_lift"):
@@ -2059,9 +2490,9 @@ class DoomForgeApp:
         if not port or not iwad:
             messagebox.showwarning(
                 "Launcher Setup Needed",
-                "Select both a Doom source port executable and an IWAD (doom2.wad, doom.wad, freedoom2.wad, or freedoom1.wad) in the Launch tab.",
+                "Select both a Doom source port executable and an IWAD (doom2.wad, doom.wad, freedoom2.wad, or freedoom1.wad) in the Play tab.",
             )
-            self.notebook.select(3)
+            self.notebook.select(4)
             return
         try:
             tmp_dir = Path(tempfile.gettempdir()) / "doomforge_play"
@@ -2207,6 +2638,20 @@ class DoomForgeApp:
         self._grade_var.set(f"Grade {grade}")
         if hasattr(self, "_grade_label"):
             self._grade_label.configure(bg=GRADE_COLORS.get(grade, "#334155"))
+        if st:
+            md = gm.map_data
+            weap_cnt = sum(
+                1 for th in md.things
+                if (td := get_thing_def(th.type_id)) is not None and td.category == "weapon"
+            )
+            self._overview_var.set(
+                f"Slot:    {md.slot}  ({md.theme})\n"
+                f"Rooms:   {len(md.rooms)}  (Secrets: {st.secrets})\n"
+                f"Links:   {st.direct_connections} direct / {st.corridor_connections} hall\n"
+                f"Enemies: {st.monsters_easy}E / {st.monsters_medium}M / {st.monsters_hard}H\n"
+                f"Weapons: {weap_cnt}  •  Grade: {grade}\n"
+                f"Shapes:  {st.shaped_rooms}  •  Boss: {st.boss_arenas}"
+            )
 
     def _open_diagnostics(self) -> None:
         gm = self._active_map()
@@ -2337,6 +2782,8 @@ class DoomForgeApp:
             return None
         for rm in gm.map_data.rooms:
             if rm.x0 <= wx <= rm.x1 and rm.y0 <= wy <= rm.y1:
+                if any(cx0 <= wx <= cx1 and cy0 <= wy <= cy1 for cx0, cy0, cx1, cy1 in rm.cutout_rects):
+                    continue
                 return rm
         return None
 
@@ -2347,6 +2794,11 @@ class DoomForgeApp:
         for cm in gm.map_data.corridor_meta:
             for x0, y0, x1, y1 in cm.get("slice_boxes", ()):
                 if x0 <= wx <= x1 and y0 <= wy <= y1:
+                    return cm
+        tol = 16.0
+        for cm in gm.map_data.corridor_meta:
+            for x0, y0, x1, y1 in cm.get("slice_boxes", ()):
+                if (x0 - tol) <= wx <= (x1 + tol) and (y0 - tol) <= wy <= (y1 + tol):
                     return cm
         return None
 
@@ -2528,7 +2980,7 @@ class DoomForgeApp:
                     cm = self._corridor_by_key(str(hit[1]))
                     if cm:
                         lock_txt = cm["key_color"].title() if cm.get("key_color") else "None"
-                        parts.append(f"Corridor #{cm['room_a']}↔#{cm['room_b']} ({cm['kind'].upper()} | Δh:{cm['elev_delta']:+d} | Key:{lock_txt})")
+                        parts.append(f"{self._conn_display_name(cm)} #{cm['room_a']}↔#{cm['room_b']} ({cm['kind'].upper()} | Δh:{cm['elev_delta']:+d} | Key:{lock_txt})")
             self.hover_var.set("  •  ".join(parts))
             return
 
@@ -2554,7 +3006,7 @@ class DoomForgeApp:
             if cm:
                 lock_txt = cm["key_color"].title() if cm.get("key_color") else "None"
                 warn_tag = f" ⚠ {cm['warning']}" if cm.get("warning") else ""
-                parts.append(f"Corridor #{cm['room_a']}↔#{cm['room_b']} ({cm['kind'].upper()} | {cm['width_units']}u | Δh:{cm['elev_delta']:+d} | Key:{lock_txt}){warn_tag}")
+                parts.append(f"{self._conn_display_name(cm)} #{cm['room_a']}↔#{cm['room_b']} ({cm['kind'].upper()} | {cm['width_units']}u | Δh:{cm['elev_delta']:+d} | Key:{lock_txt}){warn_tag}")
         if near_thing:
             tdef = get_thing_def(near_thing.type_id)
             parts.append(tdef.name if tdef else f"Thing {near_thing.type_id}")
@@ -2594,6 +3046,52 @@ class DoomForgeApp:
             return "#244732"
         if rm.role == "exit":
             return "#592222"
+        return t.preview_floor
+
+    def _poly_2d_color(self, poly: dict[str, Any], rooms_by_id: dict[int, RoomMeta], md: MapData) -> str:
+        role = poly.get("role", "room")
+        t = get_theme(poly.get("theme_name", "techbase"))
+        if role == "hazard":
+            return t.preview_hazard
+        if role == "lift":
+            return "#2ec4b6"
+        if role == "bar":
+            return "#d63384"
+        if role == "bridge":
+            return "#2a9d8f"
+        if role == "crusher":
+            return "#e63946"
+        if role == "parapet":
+            return "#6c7a89"
+        if role == "tripwire":
+            return "#ff6b35"
+        if role == "door":
+            return "#ff9f1c"
+        if role == "pedestal":
+            return "#b59d65"
+        if role == "balcony":
+            return "#58708c"
+        if role == "boss_dais":
+            return "#8f3236"
+        if role == "stair":
+            return "#5c687a"
+        if role == "foyer":
+            return "#3e4859"
+        if role == "archway":
+            return "#465266"
+        if role == "beam":
+            return "#2c3442"
+        if role == "corridor":
+            return t.preview_corridor
+        if role == "secret":
+            return "#3e2b5e"
+        if role == "window":
+            return "#3e8d80"
+        if role == "skylight" or poly.get("is_sky"):
+            return t.preview_outdoor
+        rm = rooms_by_id.get(int(poly.get("room_id", -1)))
+        if rm is not None:
+            return self._room_fill_color(rm, md)
         return t.preview_floor
 
     def _room_outline_points(self, rm: RoomMeta) -> list[float]:
@@ -2682,23 +3180,43 @@ class DoomForgeApp:
                 sx1, _ = self._w2s(x1, gy)
                 c.create_line(sx0, sy, sx1, sy, fill="#191e28")
 
-        # 1. Room fills (sector preview or heatmap overlay)
+        # 1. Exact sector polygon fills from md.iso_polys (fallback to room rects + cutouts)
         if show_sectors or heatmap_mode in ("combat", "resources"):
             room_metrics = (md.diagnostics or {}).get("room_metrics", {})
+            rooms_by_id = {rm.room_id: rm for rm in md.rooms}
+            if md.iso_polys:
+                for poly in md.iso_polys:
+                    role = poly.get("role", "room")
+                    rm_p = rooms_by_id.get(int(poly.get("room_id", -1)))
+                    if (role == "secret" or (rm_p is not None and rm_p.role == "secret")) and not show_secrets:
+                        continue
+                    pts_w = poly.get("pts")
+                    if not pts_w or len(pts_w) < 3:
+                        continue
+                    flat_pts: list[float] = []
+                    for px, py in pts_w:
+                        sx, sy = self._w2s(px, py)
+                        flat_pts.extend((sx, sy))
+                    c.create_polygon(flat_pts, fill=self._poly_2d_color(poly, rooms_by_id, md), outline="")
+            else:
+                for rm in md.rooms:
+                    if rm.role == "secret" and not show_secrets:
+                        continue
+                    fill_col = self._room_fill_color(rm, md)
+                    if rm.is_octagon:
+                        c.create_polygon(self._room_outline_points(rm), fill=fill_col, outline="")
+                    else:
+                        x0, y0 = self._w2s(rm.x0, rm.y0)
+                        x1, y1 = self._w2s(rm.x1, rm.y1)
+                        c.create_rectangle(x0, y1, x1, y0, fill=fill_col, outline="")
+                    for rx0, ry0, rx1, ry1 in rm.cutout_rects:
+                        cx0, cy0 = self._w2s(rx0, ry0)
+                        cx1, cy1 = self._w2s(rx1, ry1)
+                        c.create_rectangle(cx0, cy1, cx1, cy0, fill=BG_CANVAS, outline="")
+
             for rm in md.rooms:
                 if rm.role == "secret" and not show_secrets:
                     continue
-                fill_col = self._room_fill_color(rm, md)
-                if rm.is_octagon:
-                    c.create_polygon(self._room_outline_points(rm), fill=fill_col, outline="")
-                else:
-                    x0, y0 = self._w2s(rm.x0, rm.y0)
-                    x1, y1 = self._w2s(rm.x1, rm.y1)
-                    c.create_rectangle(x0, y1, x1, y0, fill=fill_col, outline="")
-                for rx0, ry0, rx1, ry1 in rm.cutout_rects:
-                    cx0, cy0 = self._w2s(rx0, ry0)
-                    cx1, cy1 = self._w2s(rx1, ry1)
-                    c.create_rectangle(cx0, cy1, cx1, cy0, fill=BG_CANVAS, outline="")
                 if self._zoom >= 0.08:
                     cx, cy = self._w2s(rm.cx, rm.cy)
                     _, top_y = self._w2s(rm.cx, rm.y1)
@@ -3050,25 +3568,40 @@ class DoomForgeApp:
         def pt(x: float, y: float) -> tuple[float, float]:
             return (width * 0.5 + (x - cx_w) * scale, height * 0.5 - (y - cy_w) * scale)
 
-        for rm in md.rooms:
-            fill_col = self._room_fill_color(rm, md)
-            if rm.is_octagon:
-                ch = (2 if min(rm.width_cells, rm.height_cells) < 18 else 3) * 32
-                poly = [
-                    pt(rm.x0 + ch, rm.y0), pt(rm.x1 - ch, rm.y0),
-                    pt(rm.x1, rm.y0 + ch), pt(rm.x1, rm.y1 - ch),
-                    pt(rm.x1 - ch, rm.y1), pt(rm.x0 + ch, rm.y1),
-                    pt(rm.x0, rm.y1 - ch), pt(rm.x0, rm.y0 + ch),
-                ]
-                draw.polygon(poly, fill=fill_col)
-            else:
-                x0, y0 = pt(rm.x0, rm.y0)
-                x1, y1 = pt(rm.x1, rm.y1)
-                draw.rectangle([x0, y1, x1, y0], fill=fill_col)
-            for rx0, ry0, rx1, ry1 in rm.cutout_rects:
-                cx0, cy0 = pt(rx0, ry0)
-                cx1, cy1 = pt(rx1, ry1)
-                draw.rectangle([cx0, cy1, cx1, cy0], fill=BG_CANVAS)
+        show_secrets = self._layer_vars["secrets"].get()
+        if md.iso_polys:
+            rooms_by_id = {rm.room_id: rm for rm in md.rooms}
+            for poly in md.iso_polys:
+                role = poly.get("role", "room")
+                rm_p = rooms_by_id.get(int(poly.get("room_id", -1)))
+                if (role == "secret" or (rm_p is not None and rm_p.role == "secret")) and not show_secrets:
+                    continue
+                pts_w = poly.get("pts")
+                if not pts_w or len(pts_w) < 3:
+                    continue
+                draw.polygon([pt(px, py) for px, py in pts_w], fill=self._poly_2d_color(poly, rooms_by_id, md))
+        else:
+            for rm in md.rooms:
+                if rm.role == "secret" and not show_secrets:
+                    continue
+                fill_col = self._room_fill_color(rm, md)
+                if rm.is_octagon:
+                    ch = (2 if min(rm.width_cells, rm.height_cells) < 18 else 3) * 32
+                    poly = [
+                        pt(rm.x0 + ch, rm.y0), pt(rm.x1 - ch, rm.y0),
+                        pt(rm.x1, rm.y0 + ch), pt(rm.x1, rm.y1 - ch),
+                        pt(rm.x1 - ch, rm.y1), pt(rm.x0 + ch, rm.y1),
+                        pt(rm.x0, rm.y1 - ch), pt(rm.x0, rm.y0 + ch),
+                    ]
+                    draw.polygon(poly, fill=fill_col)
+                else:
+                    x0, y0 = pt(rm.x0, rm.y0)
+                    x1, y1 = pt(rm.x1, rm.y1)
+                    draw.rectangle([x0, y1, x1, y0], fill=fill_col)
+                for rx0, ry0, rx1, ry1 in rm.cutout_rects:
+                    cx0, cy0 = pt(rx0, ry0)
+                    cx1, cy1 = pt(rx1, ry1)
+                    draw.rectangle([cx0, cy1, cx1, cy0], fill=BG_CANVAS)
 
         for ld in md.linedefs:
             a, b = md.vertices[ld.v1], md.vertices[ld.v2]

@@ -146,8 +146,10 @@ class RoomMeta:
     pinned: bool = False
     prefab_name: str | None = None
     is_boss_arena: bool = False
-    shape_kind: str = "rect"  # rect, octagon, l_shape, t_shape
+    shape_kind: str = "rect"  # rect, octagon, bevel_diag, l_shape, t_shape, z_shape, cross
     cutout_rects: list[tuple[int, int, int, int]] = field(default_factory=list)
+    progress: float = 0.0
+    encounter_style: str = ""
 
     @property
     def width_cells(self) -> int:
@@ -227,6 +229,8 @@ class GenerationStats:
     shaped_rooms: int = 0
     overlooks: int = 0
     boss_arenas: int = 0
+    direct_connections: int = 0
+    corridor_connections: int = 0
     estimated_minutes: float = 0.0
     warnings: list[str] = field(default_factory=list)
 
@@ -248,12 +252,13 @@ class GenerationStats:
         if self.setpieces:
             mech_parts.append(f"Set:{self.setpieces}")
         mech_str = f" | {' '.join(mech_parts)}" if mech_parts else ""
+        conn_str = f" | Arch:{self.direct_connections} Hall:{self.corridor_connections}" if (self.direct_connections or self.corridor_connections) else ""
         return (
             f"{self.slot} | Seed {self.seed} | {self.rooms} rooms | "
             f"{self.sectors} sectors | {self.linedefs} linedefs | "
             f"{self.nodes} BSP nodes | E/M/H: "
             f"{self.monsters_easy}/{self.monsters_medium}/{self.monsters_hard} | "
-            f"Sec:{self.secrets} | Keys:{key_str}{mech_str} | ~{self.estimated_minutes:.1f}m"
+            f"Sec:{self.secrets} | Keys:{key_str}{conn_str}{mech_str} | ~{self.estimated_minutes:.1f}m"
         )
 
 

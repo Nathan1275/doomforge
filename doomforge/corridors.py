@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import heapq
 import random
+from collections import deque
 from dataclasses import dataclass, field
 
 from .config import EdgeOverride, MapConfig, RoomOverride, VERTICALITY_STEPS, canonical_edge_key
@@ -27,6 +28,7 @@ class CorridorStrip:
     room_b_id: int = 0
     step_heights: list[int] = field(default_factory=list)  # floor_h per slice
     slice_ceils: list[int] = field(default_factory=list)   # ceil_h per slice
+    connection_type: str = "corridor"  # archway, threshold, foyer, corridor
 
 
 @dataclass
@@ -36,6 +38,31 @@ class WindowStrip:
     cells: list[tuple[int, int]]
     floor_h: int
     ceil_h: int
+
+
+def direct_shared_wall_gap(
+    ra: RoomMeta,
+    rb: RoomMeta,
+    *,
+    max_gap: int = 3,
+    min_overlap: int = 6,
+) -> tuple[str, str, int, int, int] | None:
+    """If ra and rb face cardinally across 1..max_gap cells with >=min_overlap, return (side_a, side_b, gap, ov_lo, ov_hi)."""
+    y_lo = max(ra.gy0, rb.gy0)
+    y_hi = min(ra.gy1, rb.gy1)
+    if y_hi - y_lo >= min_overlap:
+        if 1 <= rb.gx0 - ra.gx1 <= max_gap:
+            return ("E", "W", rb.gx0 - ra.gx1, y_lo, y_hi)
+        if 1 <= ra.gx0 - rb.gx1 <= max_gap:
+            return ("W", "E", ra.gx0 - rb.gx1, y_lo, y_hi)
+    x_lo = max(ra.gx0, rb.gx0)
+    x_hi = min(ra.gx1, rb.gx1)
+    if x_hi - x_lo >= min_overlap:
+        if 1 <= rb.gy0 - ra.gy1 <= max_gap:
+            return ("N", "S", rb.gy0 - ra.gy1, x_lo, x_hi)
+        if 1 <= ra.gy0 - rb.gy1 <= max_gap:
+            return ("S", "N", ra.gy0 - rb.gy1, x_lo, x_hi)
+    return None
 
 
 def _room_side_portal(
@@ -142,6 +169,18 @@ def assign_room_elevations(
             elif eov.lift_mode == "force_stairs":
                 forced_stairs_keys.add(ek)
 
+    # Direct shared-wall edges should stay steppable rather than requesting lifts (unless explicitly forced)
+    for e in plan.edges:
+        if e.is_secret:
+            continue
+        ek = canonical_edge_key(e.a, e.b)
+        if ek in forced_lift_keys:
+            continue
+        ra = rooms_by_id[e.a]
+        rb = rooms_by_id[e.b]
+        if direct_shared_wall_gap(ra, rb, max_gap=3, min_overlap=6) is not None:
+            e.prefer_lift = False
+
     # Encourage dramatic height deltas on edges marked prefer_lift (or explicitly forced to lift)
     if (config.include_lifts and config.verticality != "flat") or forced_lift_keys:
         lift_target = 64 if config.verticality in ("flat", "low", "medium") else 96
@@ -188,7 +227,8 @@ def assign_room_elevations(
                 e.prefer_lift = True
 
     # Clamp adjacent floor deltas so stairs always fit (<= 64) and lifts fit (<= 96, or <= 160 if locked)
-    for _ in range(4):
+    for _ in range(24):
+        changed = False
         for e in plan.edges:
             if e.is_secret:
                 continue
@@ -198,7 +238,17 @@ def assign_room_elevations(
             ra = rooms_by_id[e.a]
             rb = rooms_by_id[e.b]
             involves_locked = (ra.room_id in locked_floor_ids or rb.room_id in locked_floor_ids)
-            if (not is_forced_stairs) and e.prefer_lift and (is_forced_lift or (config.include_lifts and (config.verticality != "flat" or involves_locked))):
+            direct_info = direct_shared_wall_gap(ra, rb, max_gap=3, min_overlap=6)
+            if direct_info is not None:
+                d_gap = direct_info[2]
+                has_portal_mech = (e.key_color is not None or e.switch_bar_id is not None)
+                if d_gap == 1:
+                    max_delta = 0 if has_portal_mech else 16
+                elif d_gap == 2:
+                    max_delta = 16 if has_portal_mech else 32
+                else:
+                    max_delta = 32 if has_portal_mech else 48
+            elif (not is_forced_stairs) and e.prefer_lift and (is_forced_lift or (config.include_lifts and (config.verticality != "flat" or involves_locked))):
                 max_delta = 160 if (involves_locked or is_forced_lift) else 96
             else:
                 max_delta = 64
@@ -206,6 +256,8 @@ def assign_room_elevations(
             if abs(diff) <= max_delta:
                 continue
             shift = ((abs(diff) - max_delta) // 16) * 16
+            if shift == 0:
+                continue
             if rb.room_id not in locked_floor_ids:
                 if diff > 0:
                     rb.floor_h -= shift
@@ -213,6 +265,7 @@ def assign_room_elevations(
                 else:
                     rb.floor_h += shift
                     rb.ceil_h += shift
+                changed = True
             elif ra.room_id not in locked_floor_ids:
                 if diff > 0:
                     ra.floor_h += shift
@@ -220,6 +273,7 @@ def assign_room_elevations(
                 else:
                     ra.floor_h -= shift
                     ra.ceil_h -= shift
+                changed = True
             elif not config.include_lifts and not is_forced_lift:
                 # Both locked and lifts disabled: clamp rb gently so stairs never break
                 if diff > 0:
@@ -228,6 +282,9 @@ def assign_room_elevations(
                 else:
                     rb.floor_h += shift
                     rb.ceil_h += shift
+                changed = True
+        if not changed:
+            break
 
     # Keep secret rooms flush in elevation with their parent room
     for r in plan.rooms:
@@ -498,6 +555,26 @@ def _distribute_heights(start_h: int, end_h: int, movable: list[int], n: int) ->
     return heights
 
 
+def _slice_touches_room(sl: list[tuple[int, int]], r: RoomMeta) -> bool:
+    """Return True if any cell in sl is outside r and 4-adjacent to r's interior."""
+    for cx, cy in sl:
+        if r.gx0 <= cx < r.gx1 and r.gy0 <= cy < r.gy1:
+            continue
+        if (cx == r.gx0 - 1 or cx == r.gx1) and (r.gy0 <= cy < r.gy1):
+            return True
+        if (cy == r.gy0 - 1 or cy == r.gy1) and (r.gx0 <= cx < r.gx1):
+            return True
+    return False
+
+
+def _slices_adjacent(sl_a: list[tuple[int, int]], sl_b: list[tuple[int, int]]) -> bool:
+    set_b = set(sl_b)
+    for cx, cy in sl_a:
+        if (cx, cy) in set_b or (cx + 1, cy) in set_b or (cx - 1, cy) in set_b or (cx, cy + 1) in set_b or (cx, cy - 1) in set_b:
+            return True
+    return False
+
+
 def _assign_doors_and_stairs(
     strip: CorridorStrip,
     ra: RoomMeta,
@@ -506,6 +583,7 @@ def _assign_doors_and_stairs(
     rng: random.Random,
     edge_ov: EdgeOverride | None = None,
     edge_warnings: dict[str, str] | None = None,
+    routed_rooms: set[int] | None = None,
 ) -> bool:
     """Assign door sectors (flat portals only!) and walkable stair/lift steps (<= 24 rise per seam).
 
@@ -544,19 +622,60 @@ def _assign_doors_and_stairs(
         if n >= 4 and (n - 1) != bar_portal_idx:
             strip.door_indices[n - 1] = None
     elif config.door_frequency != "none" and not (ra.is_outdoor and rb.is_outdoor):
-        prob = {"low": 0.25, "medium": 0.55, "high": 0.90}[config.door_frequency]
+        if strip.connection_type == "archway" or n == 1:
+            prob = {"low": 0.12, "medium": 0.30, "high": 0.70}[config.door_frequency]
+        else:
+            prob = {"low": 0.25, "medium": 0.55, "high": 0.90}[config.door_frequency]
         if rng.random() < prob:
             if 0 != bar_portal_idx:
                 strip.door_indices[0] = None
             if config.door_frequency == "high" and n >= 5 and (n - 1) != bar_portal_idx and rng.random() < 0.55:
                 strip.door_indices[n - 1] = None
 
+    # Update connection_type accurately if a door/bar/lock was placed on a 1-cell transition
+    if n == 1:
+        strip.connection_type = "threshold" if (strip.door_indices or strip.bar_indices) else "archway"
+    elif n in (2, 3):
+        strip.connection_type = "foyer"
+
     diff = rb.floor_h - ra.floor_h
     high_fl = max(ra.floor_h, rb.floor_h)
+
+    if n == 1:
+        # Direct shared-wall transition: flush or <=16u step, framed archway lintel ceiling
+        strip.step_heights = [min(ra.floor_h, rb.floor_h)]
+        framed_ceil = max(high_fl + 112, min(ra.ceil_h, rb.ceil_h) - 16)
+        if strip.bar_indices:
+            framed_ceil = max(framed_ceil, high_fl + 128)
+        strip.slice_ceils = [framed_ceil]
+        ra.ceil_h = max(ra.ceil_h, max(strip.step_heights[0], ra.floor_h) + 112)
+        rb.ceil_h = max(rb.ceil_h, max(strip.step_heights[0], rb.floor_h) + 112)
+        if lift_mode == "force_lift" and edge_warnings is not None:
+            edge_warnings[ek] = "Forced lift could not fit (1-cell shared wall); keeping direct threshold."
+        return True
 
     def _try_place_lift(min_len: int = 6, allow_single: bool = False) -> bool:
         if strip.is_secret or abs(diff) < 32 or n < min_len or len(strip.cells) != n:
             return False
+        fp_s = [set(sl) for sl in strip.footprints]
+
+        def _lift_is_airtight(lift_idxs: tuple[int, ...]) -> bool:
+            mid_lo, mid_hi = lift_idxs[0], lift_idxs[-1]
+            lift_cells = set().union(*(fp_s[k] for k in lift_idxs))
+            before_cells = set().union(*(fp_s[k] for k in range(0, mid_lo))) if mid_lo > 0 else set()
+            after_cells = set().union(*(fp_s[k] for k in range(mid_hi + 1, n))) if mid_hi + 1 < n else set()
+            if not lift_cells:
+                return False
+            if lift_cells & (before_cells | after_cells):
+                return False
+            if before_cells and after_cells and _slices_adjacent(list(before_cells), list(after_cells)):
+                return False
+            if before_cells and _slice_touches_room(list(before_cells), rb):
+                return False
+            if after_cells and _slice_touches_room(list(after_cells), ra):
+                return False
+            return True
+
         straight_pairs: list[int] = []
         for idx in range(2, n - 3):
             if _is_straight_slice(strip.cells, idx) and _is_straight_slice(strip.cells, idx + 1):
@@ -564,7 +683,7 @@ def _assign_doors_and_stairs(
                 dy1 = strip.cells[idx][1] - strip.cells[idx - 1][1]
                 dx2 = strip.cells[idx + 1][0] - strip.cells[idx][0]
                 dy2 = strip.cells[idx + 1][1] - strip.cells[idx][1]
-                if (dx1, dy1) == (dx2, dy2):
+                if (dx1, dy1) == (dx2, dy2) and _lift_is_airtight((idx, idx + 1)):
                     straight_pairs.append(idx)
         if straight_pairs:
             mid = straight_pairs[len(straight_pairs) // 2]
@@ -579,7 +698,10 @@ def _assign_doors_and_stairs(
         if allow_single and n >= 4:
             singles = [
                 idx for idx in range(1, n - 1)
-                if idx not in strip.door_indices and idx not in strip.bar_indices and _is_straight_slice(strip.cells, idx)
+                if idx not in strip.door_indices
+                and idx not in strip.bar_indices
+                and _is_straight_slice(strip.cells, idx)
+                and _lift_is_airtight((idx,))
             ]
             if singles:
                 mid = singles[len(singles) // 2]
@@ -639,7 +761,7 @@ def _assign_doors_and_stairs(
                 placed_lift = True
             elif strip.edge.is_loop:
                 return False
-            else:
+            elif routed_rooms is None or rb.room_id not in routed_rooms:
                 safe_delta = (max_walkable // 16) * 16 * (1 if diff > 0 else -1)
                 shift = (ra.floor_h + safe_delta) - rb.floor_h
                 rb.floor_h += shift
@@ -649,6 +771,85 @@ def _assign_doors_and_stairs(
 
         if not placed_lift:
             strip.step_heights = _distribute_heights(ra.floor_h, rb.floor_h, movable, n)
+
+            # Compute effective non-swallowed cell footprint per slice in geometry.py's exact first-come order
+            seen_cells: set[tuple[int, int]] = set()
+            eff_fp: list[list[tuple[int, int]]] = []
+            for i in range(n):
+                cur = [c for c in strip.footprints[i] if c not in seen_cells]
+                eff_fp.append(cur)
+                seen_cells.update(cur)
+
+            touch_a = [i for i in range(n) if eff_fp[i] and _slice_touches_room(eff_fp[i], ra)]
+            touch_b = [i for i in range(n) if eff_fp[i] and _slice_touches_room(eff_fp[i], rb)]
+            special_idxs = set(strip.door_indices) | set(strip.bar_indices) | set(strip.lift_slices)
+            adj_pairs = [
+                (i, j)
+                for i in range(n)
+                for j in range(i + 1, n)
+                if eff_fp[i] and eff_fp[j] and i not in special_idxs and j not in special_idxs and _slices_adjacent(eff_fp[i], eff_fp[j])
+            ]
+
+            def _has_steep_seam() -> bool:
+                if any(abs(strip.step_heights[i] - ra.floor_h) > 24 for i in touch_a):
+                    return True
+                if any(abs(strip.step_heights[i] - rb.floor_h) > 24 for i in touch_b):
+                    return True
+                return any(abs(strip.step_heights[i] - strip.step_heights[j]) > 24 for i, j in adj_pairs)
+
+            if _has_steep_seam():
+                if strip.edge.is_loop:
+                    return False
+                if lift_mode != "force_stairs" and _try_place_lift(min_len=4, allow_single=True):
+                    placed_lift = True
+                else:
+                    # Exact 0-1 BFS distances across effective-slice graph guarantees |step| <= 24u everywhere
+                    adj_g: dict[Any, list[tuple[Any, int]]] = {"RA": [], "RB": []}
+                    for i in range(n):
+                        if eff_fp[i]:
+                            adj_g[i] = []
+                    for i in touch_a:
+                        w = 0 if (i in strip.door_indices or i in strip.bar_indices) else 1
+                        adj_g["RA"].append((i, w))
+                        adj_g[i].append(("RA", w))
+                    for i in touch_b:
+                        w = 0 if (i in strip.door_indices or i in strip.bar_indices) else 1
+                        adj_g[i].append(("RB", w))
+                        adj_g["RB"].append((i, w))
+                    for i, j in adj_pairs:
+                        adj_g[i].append((j, 1))
+                        adj_g[j].append((i, 1))
+
+                    d_a: dict[Any, int] = {"RA": 0}
+                    dq: deque[Any] = deque(["RA"])
+                    while dq:
+                        u = dq.popleft()
+                        du = d_a[u]
+                        for v, w in adj_g.get(u, ()):
+                            nd = du + w
+                            if nd < d_a.get(v, 10**9):
+                                d_a[v] = nd
+                                if w == 0:
+                                    dq.appendleft(v)
+                                else:
+                                    dq.append(v)
+
+                    dist_rb = d_a.get("RB", 1)
+                    if dist_rb > 0:
+                        if abs(rb.floor_h - ra.floor_h) > 24 * dist_rb and (routed_rooms is None or rb.room_id not in routed_rooms):
+                            cap = ((24 * dist_rb) // 16) * 16
+                            safe_delta = cap if rb.floor_h > ra.floor_h else -cap
+                            shift = (ra.floor_h + safe_delta) - rb.floor_h
+                            rb.floor_h += shift
+                            rb.ceil_h += shift
+                            diff = rb.floor_h - ra.floor_h
+                            high_fl = max(ra.floor_h, rb.floor_h)
+                        for i in range(n):
+                            if eff_fp[i] and i in d_a:
+                                t = min(d_a[i], dist_rb) / float(dist_rb)
+                                strip.step_heights[i] = ra.floor_h + int(round(((rb.floor_h - ra.floor_h) * t) / 8.0)) * 8
+                            else:
+                                strip.step_heights[i] = strip.step_heights[max(0, i - 1)]
 
     # Ensure generous headroom (>= 128 above floor and adjacent floors; lift shafts >= high_fl + 128)
     strip.slice_ceils = []
@@ -732,8 +933,16 @@ def route_corridors(
 
     strips: list[CorridorStrip] = []
     portal_cells: dict[int, set[tuple[int, int]]] = {r.room_id: set() for r in plan.rooms}
+    routed_rooms: set[int] = set()
 
-    ordered_edges = sorted(plan.edges, key=lambda e: (1 if e.is_secret else 0, 1 if e.is_loop else 0))
+    ordered_edges = sorted(
+        plan.edges,
+        key=lambda e: (
+            1 if e.is_secret else 0,
+            1 if e.is_loop else 0,
+            0 if direct_shared_wall_gap(rooms_by_id[e.a], rooms_by_id[e.b]) is not None else 1,
+        ),
+    )
 
     for e in ordered_edges:
         ra = rooms_by_id[e.a]
@@ -782,6 +991,91 @@ def route_corridors(
             _add_neighbors_4(corridor_halo, slice_cells)
             _add_neighbors_4(protected_portal_cells, slice_cells)
             continue
+
+        edge_ov = e_ov_map.get(canonical_edge_key(ra.room_id, rb.room_id)) if e_ov_map else None
+
+        # Fast path: direct shared-wall archway / threshold / foyer (zero hallway detour!)
+        direct_info = direct_shared_wall_gap(ra, rb, max_gap=3, min_overlap=6)
+        if direct_info is not None:
+            side_a, side_b, d_gap, ov_lo, ov_hi = direct_info
+            max_direct_delta = 16 if d_gap == 1 else (32 if d_gap == 2 else 48)
+            if abs(rb.floor_h - ra.floor_h) <= max_direct_delta:
+                is_forced_door = (edge_ov is not None and edge_ov.door_mode in ("door", "double_door"))
+                has_mech = (e.key_color is not None or e.switch_bar_id is not None or is_forced_door)
+                if not has_mech and config.corridor_width >= 128:
+                    want_w = min(6, max(4, (ov_hi - ov_lo) - 2))
+                else:
+                    want_w = min(max(2, config.corridor_width // 32), 4)
+                if want_w > 2 and want_w % 2 == 1:
+                    want_w -= 1
+                want_w = max(2, want_w)
+
+                forbidden_direct = set(corridor_used) | protected_portal_cells
+                for rid_p in (ra.room_id, rb.room_id):
+                    _add_neighbors_4(forbidden_direct, portal_cells[rid_p])
+
+                best_direct: tuple[list[list[tuple[int, int]]], list[tuple[int, int]], tuple[int, int], tuple[int, int]] | None = None
+                for try_w in ([want_w, 4, 2] if want_w > 4 else ([want_w, 2] if want_w > 2 else [2])):
+                    lo_p = ov_lo + 1
+                    hi_p = ov_hi - 1 - try_w
+                    if hi_p < lo_p:
+                        lo_p, hi_p = ov_lo, ov_hi - try_w
+                    if hi_p < lo_p:
+                        continue
+                    mid_p = (lo_p + hi_p) // 2
+                    p_order = sorted(range(lo_p, hi_p + 1), key=lambda p: abs(p - mid_p))
+                    for sp in p_order:
+                        if side_a in ("E", "W"):
+                            xs = range(ra.gx1, rb.gx0) if side_a == "E" else range(ra.gx0 - 1, rb.gx1 - 1, -1)
+                            sl_list = [[(gx, sp + k) for k in range(try_w)] for gx in xs]
+                            dir_s, dir_e = ((1, 0), (-1, 0)) if side_a == "E" else ((-1, 0), (1, 0))
+                            path_pts = [(gx, sp + try_w // 2) for gx in xs]
+                        else:
+                            ys = range(ra.gy1, rb.gy0) if side_a == "N" else range(ra.gy0 - 1, rb.gy1 - 1, -1)
+                            sl_list = [[(sp + k, gy) for k in range(try_w)] for gy in ys]
+                            dir_s, dir_e = ((0, 1), (0, -1)) if side_a == "N" else ((0, -1), (0, 1))
+                            path_pts = [(sp + try_w // 2, gy) for gy in ys]
+                        all_pts = [c for sl in sl_list for c in sl]
+                        if any(c in room_blocked or c in forbidden_direct for c in all_pts):
+                            continue
+                        best_direct = (sl_list, path_pts, dir_s, dir_e)
+                        break
+                    if best_direct is not None:
+                        break
+
+                if best_direct is not None:
+                    sl_list, path_pts, dir_s, dir_e = best_direct
+                    conn_kind = "archway" if (d_gap == 1 and not has_mech) else ("threshold" if d_gap == 1 else "foyer")
+                    strip = CorridorStrip(
+                        edge=e,
+                        cells=path_pts,
+                        width_cells=len(sl_list[0]),
+                        dir_start=dir_s,
+                        dir_end=dir_e,
+                        footprints=sl_list,
+                        is_secret=False,
+                        room_a_id=ra.room_id,
+                        room_b_id=rb.room_id,
+                        connection_type=conn_kind,
+                    )
+                    ok_dir = _assign_doors_and_stairs(
+                        strip, ra, rb, config, rng, edge_ov=edge_ov, edge_warnings=plan.edge_warnings, routed_rooms=routed_rooms
+                    )
+                    if ok_dir:
+                        strips.append(strip)
+                        routed_rooms.add(ra.room_id)
+                        routed_rooms.add(rb.room_id)
+                        for sl in sl_list:
+                            for c in sl:
+                                corridor_used.add(c)
+                            _add_neighbors_4(corridor_halo, sl)
+                        for c in sl_list[0]:
+                            portal_cells[ra.room_id].add(c)
+                        for c in sl_list[-1]:
+                            portal_cells[rb.room_id].add(c)
+                        _add_neighbors_4(protected_portal_cells, sl_list[0])
+                        _add_neighbors_4(protected_portal_cells, sl_list[-1])
+                        continue
 
         # Block ALL room interiors AND 1-cell solid shells (including ra/rb except at their portal entries)
         all_shells: set[tuple[int, int]] = set()
@@ -886,6 +1180,9 @@ def route_corridors(
             if path is None:
                 continue
 
+        if e.is_loop and len(path) > 16:
+            continue
+
         slices = _build_slices_from_path(path, slice_a, slice_b, w_cells, dir_a, dir_b)
         strip = CorridorStrip(
             edge=e,
@@ -900,11 +1197,13 @@ def route_corridors(
         )
         edge_ov = e_ov_map.get(canonical_edge_key(ra.room_id, rb.room_id)) if e_ov_map else None
         ok_bridge = _assign_doors_and_stairs(
-            strip, ra, rb, config, rng, edge_ov=edge_ov, edge_warnings=plan.edge_warnings
+            strip, ra, rb, config, rng, edge_ov=edge_ov, edge_warnings=plan.edge_warnings, routed_rooms=routed_rooms
         )
         if not ok_bridge:
             continue
         strips.append(strip)
+        routed_rooms.add(ra.room_id)
+        routed_rooms.add(rb.room_id)
         for sl in slices:
             for c in sl:
                 corridor_used.add(c)
@@ -916,55 +1215,78 @@ def route_corridors(
         _add_neighbors_4(protected_portal_cells, slice_a)
         _add_neighbors_4(protected_portal_cells, slice_b)
 
-    # Optional lookout windows between close aligned non-secret rooms
+    # Optional lookout windows between close aligned non-secret rooms (including 1-cell shared walls!)
     windows: list[WindowStrip] = []
     if config.include_windows and config.room_detail in ("balanced", "rich"):
-        max_windows = 2 if config.room_detail == "balanced" else 5
+        max_windows = 4 if config.room_detail == "balanced" else 8
         non_secrets = [r for r in plan.rooms if r.role != "secret"]
+        win_pairs: list[tuple[int, int, RoomMeta, RoomMeta]] = []
         for i in range(len(non_secrets)):
-            if len(windows) >= max_windows:
-                break
             ra = non_secrets[i]
             for j in range(i + 1, len(non_secrets)):
-                if len(windows) >= max_windows:
-                    break
                 rb = non_secrets[j]
                 if abs(ra.floor_h - rb.floor_h) > 32:
                     continue
-                win_cells: list[tuple[int, int]] | None = None
-                # Check horizontal gap
-                y_lo = max(ra.gy0, rb.gy0) + 3
-                y_hi = min(ra.gy1, rb.gy1) - 3
-                if y_hi - y_lo >= 2:
-                    gap_x = rb.gx0 - ra.gx1 if rb.gx0 > ra.gx1 else ra.gx0 - rb.gx1
-                    if 2 <= gap_x <= 10:
-                        mid_y = (y_lo + y_hi - 2) // 2
-                        x_start = ra.gx1 if rb.gx0 > ra.gx1 else rb.gx1
-                        x_end = rb.gx0 if rb.gx0 > ra.gx1 else ra.gx0
-                        cand = [(gx, gy) for gx in range(x_start, x_end) for gy in (mid_y, mid_y + 1)]
-                        if all(c not in room_blocked and c not in corridor_used for c in cand):
+                prio = 0
+                if ra.zone != rb.zone:
+                    prio += 2
+                if ra.is_outdoor or rb.is_outdoor:
+                    prio += 2
+                g_info = direct_shared_wall_gap(ra, rb, max_gap=6, min_overlap=6)
+                if g_info is not None:
+                    win_pairs.append((-prio, g_info[2], ra, rb))
+        win_pairs.sort(key=lambda t: (t[0], t[1], t[2].room_id, t[3].room_id))
+
+        all_portals: set[tuple[int, int]] = set()
+        for pset in portal_cells.values():
+            all_portals |= pset
+
+        for _prio, _g, ra, rb in win_pairs:
+            if len(windows) >= max_windows:
+                break
+            win_cells: list[tuple[int, int]] | None = None
+            # Check horizontal gap
+            y_lo = max(ra.gy0, rb.gy0) + 2
+            y_hi = min(ra.gy1, rb.gy1) - 2
+            if y_hi - y_lo >= 2:
+                gap_x = rb.gx0 - ra.gx1 if rb.gx0 > ra.gx1 else ra.gx0 - rb.gx1
+                if 1 <= gap_x <= 6:
+                    x_start = ra.gx1 if rb.gx0 > ra.gx1 else rb.gx1
+                    x_end = rb.gx0 if rb.gx0 > ra.gx1 else ra.gx0
+                    mid_y = (y_lo + y_hi - 2) // 2
+                    for sy in sorted(range(y_lo, y_hi - 1), key=lambda y: abs(y - mid_y)):
+                        cand = [(gx, gy) for gx in range(x_start, x_end) for gy in (sy, sy + 1)]
+                        if any(c in room_blocked or c in corridor_used for c in cand):
+                            continue
+                        if any(abs(cx - px) <= 2 and abs(cy - py) <= 2 for cx, cy in cand for px, py in all_portals):
+                            continue
+                        win_cells = cand
+                        break
+            if win_cells is None:
+                x_lo = max(ra.gx0, rb.gx0) + 2
+                x_hi = min(ra.gx1, rb.gx1) - 2
+                if x_hi - x_lo >= 2:
+                    gap_y = rb.gy0 - ra.gy1 if rb.gy0 > ra.gy1 else ra.gy0 - rb.gy1
+                    if 1 <= gap_y <= 6:
+                        y_start = ra.gy1 if rb.gy0 > ra.gy1 else rb.gy1
+                        y_end = rb.gy0 if rb.gy0 > ra.gy1 else ra.gy0
+                        mid_x = (x_lo + x_hi - 2) // 2
+                        for sx in sorted(range(x_lo, x_hi - 1), key=lambda x: abs(x - mid_x)):
+                            cand = [(gx, gy) for gy in range(y_start, y_end) for gx in (sx, sx + 1)]
+                            if any(c in room_blocked or c in corridor_used for c in cand):
+                                continue
+                            if any(abs(cx - px) <= 2 and abs(cy - py) <= 2 for cx, cy in cand for px, py in all_portals):
+                                continue
                             win_cells = cand
-                if win_cells is None:
-                    # Check vertical gap
-                    x_lo = max(ra.gx0, rb.gx0) + 3
-                    x_hi = min(ra.gx1, rb.gx1) - 3
-                    if x_hi - x_lo >= 2:
-                        gap_y = rb.gy0 - ra.gy1 if rb.gy0 > ra.gy1 else ra.gy0 - rb.gy1
-                        if 2 <= gap_y <= 10:
-                            mid_x = (x_lo + x_hi - 2) // 2
-                            y_start = ra.gy1 if rb.gy0 > ra.gy1 else rb.gy1
-                            y_end = rb.gy0 if rb.gy0 > ra.gy1 else ra.gy0
-                            cand = [(gx, gy) for gy in range(y_start, y_end) for gx in (mid_x, mid_x + 1)]
-                            if all(c not in room_blocked and c not in corridor_used for c in cand):
-                                win_cells = cand
-                if win_cells is None:
-                    continue
-                fl = max(ra.floor_h, rb.floor_h) + 40
-                cl = min(ra.ceil_h, rb.ceil_h) - 24
-                if cl - fl < 32:
-                    continue
-                windows.append(WindowStrip(ra.room_id, rb.room_id, win_cells, fl, cl))
-                for c in win_cells:
-                    corridor_used.add(c)
+                            break
+            if win_cells is None:
+                continue
+            fl = max(ra.floor_h, rb.floor_h) + 40
+            cl = min(ra.ceil_h, rb.ceil_h) - 24
+            if cl - fl < 32:
+                continue
+            windows.append(WindowStrip(ra.room_id, rb.room_id, win_cells, fl, cl))
+            for c in win_cells:
+                corridor_used.add(c)
 
     return strips, windows

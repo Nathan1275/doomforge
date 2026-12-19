@@ -28,6 +28,7 @@ from .themes import (
     theme_from_dict,
     theme_to_dict,
 )
+from .tooltips import attach_tooltip
 
 # Dark DoomForge studio palette
 BG_ROOT = "#111318"
@@ -109,7 +110,9 @@ class ThemeEditorDialog(tk.Toplevel):
         tk.Frame(self, height=1, bg=BORDER).pack(side="bottom", fill="x")
         ttk.Label(footer, textvariable=self._status_var, style="Status.TLabel").pack(side="left", fill="x", expand=True)
         ttk.Button(footer, text="Close", style="Dark.TButton", command=self.destroy).pack(side="right", padx=(6, 0))
-        ttk.Button(footer, text="Save Theme", style="Accent.TButton", command=self._on_save_theme).pack(side="right")
+        sv_th = ttk.Button(footer, text="Save Theme", style="Accent.TButton", command=self._on_save_theme)
+        sv_th.pack(side="right")
+        attach_tooltip(sv_th, "Validate and save this custom theme so it appears in Theme dropdowns and presets.", title="Save Theme")
 
         body = ttk.Frame(self, style="Root.TFrame")
         body.pack(side="top", fill="both", expand=True)
@@ -153,10 +156,15 @@ class ThemeEditorDialog(tk.Toplevel):
         self._custom_list.pack(fill="both", expand=True, pady=(0, 8))
         self._custom_list.bind("<<ListboxSelect>>", self._on_custom_select)
 
-        ttk.Button(sidebar, text="New / Clone Selected", style="Dark.TButton", command=self._on_clone_theme).pack(fill="x", pady=2)
+        cl_btn = ttk.Button(sidebar, text="New / Clone Selected", style="Dark.TButton", command=self._on_clone_theme)
+        cl_btn.pack(fill="x", pady=2)
+        attach_tooltip(cl_btn, "Clone the selected built-in or custom theme into an editable custom theme.", title="New / Clone Selected")
         self._delete_btn = ttk.Button(sidebar, text="Delete Custom Theme", style="Dark.TButton", command=self._on_delete_theme)
         self._delete_btn.pack(fill="x", pady=2)
-        ttk.Button(sidebar, text="Apply to Map", style="Accent.TButton", command=self._on_apply_to_map).pack(fill="x", pady=(8, 2))
+        attach_tooltip(self._delete_btn, "Remove the selected custom theme from your saved library.", title="Delete Custom Theme")
+        ap_btn = ttk.Button(sidebar, text="Apply to Map", style="Accent.TButton", command=self._on_apply_to_map)
+        ap_btn.pack(fill="x", pady=(8, 2))
+        attach_tooltip(ap_btn, "Apply this theme directly to the current map (or selected room) and regenerate.", title="Apply to Map")
 
         # Right area: live preview + scrollable editor fields
         right = ttk.Frame(body, style="Panel.TFrame")
@@ -197,9 +205,12 @@ class ThemeEditorDialog(tk.Toplevel):
         r += 1
         self._vars["name"] = tk.StringVar()
         self._vars["display_name"] = tk.StringVar()
-        ttk.Label(f, text="Slug ID", style="Field.TLabel").grid(row=r, column=0, sticky="w", pady=3, padx=(0, 6))
+        slug_lbl = ttk.Label(f, text="Slug ID", style="Field.TLabel")
+        slug_lbl.grid(row=r, column=0, sticky="w", pady=3, padx=(0, 6))
         e_name = ttk.Entry(f, textvariable=self._vars["name"], font=(self._mono_font, 9))
         e_name.grid(row=r, column=1, sticky="ew", padx=(0, 14), pady=3)
+        attach_tooltip(slug_lbl, "Internal lowercase identifier used in saved JSON presets (letters, digits, underscores).", title="Slug ID")
+        attach_tooltip(e_name, "Internal lowercase identifier used in saved JSON presets (letters, digits, underscores).", title="Slug ID")
         ttk.Label(f, text="Display Name", style="Field.TLabel").grid(row=r, column=2, sticky="w", pady=3, padx=(0, 6))
         e_disp = ttk.Entry(f, textvariable=self._vars["display_name"])
         e_disp.grid(row=r, column=3, sticky="ew", pady=3)

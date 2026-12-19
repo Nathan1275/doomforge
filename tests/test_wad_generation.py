@@ -435,14 +435,17 @@ class TestWadGeneration(unittest.TestCase):
         md = base_gen.maps[0].map_data
         self.assertTrue(md.corridor_meta)
 
-        # Pick an unlocked MST corridor and the corridor touching the start room
+        # Pick an unlocked MST corridor (>=6 slices for double_door/lift) and the edge touching the start room
         start_id = next(r.room_id for r in md.rooms if r.role == "start")
         unlocked = [cm for cm in md.corridor_meta if cm["kind"] == "mst" and not cm["key_color"]]
         self.assertTrue(unlocked)
-        target = unlocked[0]
+        long_unlocked = [cm for cm in unlocked if len(cm["slice_boxes"]) >= 6]
+        self.assertTrue(long_unlocked, f"Expected a >=6-slice unlocked corridor: {unlocked}")
+        target = long_unlocked[0]
+        direct_target = next((cm for cm in unlocked if len(cm["slice_boxes"]) == 1), None)
         start_edge = next((cm for cm in md.corridor_meta if cm["room_a"] == start_id or cm["room_b"] == start_id), target)
 
-        # Open / Door / Double door modes
+        # Open / Door / Double door modes on full corridor
         for dmode, expect_min in (("open", 0), ("door", 1), ("double_door", 2)):
             cfg = base_cfg.copy()
             cfg.set_edge_override(0, EdgeOverride(target["room_a"], target["room_b"], door_mode=dmode))
@@ -453,6 +456,22 @@ class TestWadGeneration(unittest.TestCase):
                 self.assertEqual(cm_after["door_count"], 0)
             else:
                 self.assertGreaterEqual(cm_after["door_count"], expect_min)
+
+        # Direct 1-cell archway/threshold overrides (open, door, force_lift warning)
+        if direct_target is not None:
+            for dmode, expect_dc in (("open", 0), ("door", 1)):
+                dc = base_cfg.copy()
+                dc.set_edge_override(0, EdgeOverride(direct_target["room_a"], direct_target["room_b"], door_mode=dmode))
+                dg = generate_wad(dc)
+                self.assertTrue(validate_wad(dg.wad_bytes, game="doom2").ok)
+                dcm = next(c for c in dg.maps[0].map_data.corridor_meta if c["edge_key"] == direct_target["edge_key"])
+                self.assertEqual(dcm["door_count"], expect_dc)
+            dl = base_cfg.copy()
+            dl.set_edge_override(0, EdgeOverride(direct_target["room_a"], direct_target["room_b"], lift_mode="force_lift"))
+            dlg = generate_wad(dl)
+            self.assertTrue(validate_wad(dlg.wad_bytes, game="doom2").ok)
+            dlcm = next(c for c in dlg.maps[0].map_data.corridor_meta if c["edge_key"] == direct_target["edge_key"])
+            self.assertTrue(bool(dlcm["warning"]), f"Expected warning forcing lift on 1-cell wall: {dlcm}")
 
         # Force lift on flat map (even with include_lifts=False)
         cfg_lift = base_cfg.copy()
@@ -757,8 +776,10 @@ class TestWadGeneration(unittest.TestCase):
                 fs = md.sectors[md.sidedefs[ld.front_side].sector_id]
                 bs = md.sectors[md.sidedefs[ld.back_side].sector_id]
                 roles = {fs.role, bs.role}
-                # Cross-room / corridor / stair seams (excluding lift/door/bar/window/same-room setpiece ledges)
-                if roles <= {"room", "corridor", "stair"} and (fs.room_id != bs.room_id or roles & {"corridor"}):
+                # Cross-room / corridor / archway / foyer / stair seams (excluding lift/door/bar/window/same-room setpiece ledges)
+                if roles <= {"room", "corridor", "stair", "archway", "foyer"} and (
+                    fs.room_id != bs.room_id or roles & {"corridor", "archway", "foyer"}
+                ):
                     diff = abs(fs.floor_h - bs.floor_h)
                     self.assertLessEqual(
                         diff, 24,
@@ -1043,6 +1064,142 @@ class TestWadGeneration(unittest.TestCase):
         self.assertEqual(off_st.ambush_monsters, 0)
         self.assertEqual(off_st.shaped_rooms, 0)
         self.assertEqual(off_st.boss_arenas, 0)
+
+    def test_phase8_organic_layout_and_progression(self) -> None:
+        """Verify Phase 8 organic wing clustering, silhouettes, architectural beams, progress-gated ammo, Romero rule, and encounter pacing."""
+        import math
+        from doomforge.things_catalog import THINGS_BY_ID
+
+        # 1. Direct shared-wall connections outnumber routed corridors on non-labyrinth layouts, and loops stay compact
+        for layout_style in ("tech_complex", "dungeon", "arena_hub", "open_courtyard"):
+            cfg = MapConfig(game="doom2", size="large", layout=layout_style, room_detail="rich", seed=42)
+            gw = generate_wad(cfg)
+            rep = validate_wad(gw.wad_bytes, game="doom2")
+            self.assertTrue(rep.ok, f"{layout_style}: {rep.errors}")
+            md = gw.maps[0].map_data
+            st = md.stats
+            self.assertGreater(
+                st.direct_connections,
+                st.corridor_connections,
+                f"{layout_style}: expected direct ({st.direct_connections}) > corridor ({st.corridor_connections})",
+            )
+            for cm in md.corridor_meta:
+                if cm["kind"] == "loop":
+                    self.assertLessEqual(
+                        len(cm["slice_boxes"]),
+                        20,
+                        f"{layout_style}: overly long loop corridor {cm['edge_key']} len={len(cm['slice_boxes'])}",
+                    )
+
+        # 2. Rich large map produces organic silhouettes + beam/archway/foyer sectors + monotonic progress
+        cfg = MapConfig(
+            game="doom2",
+            size="large",
+            layout="tech_complex",
+            verticality="high",
+            room_detail="rich",
+            monster_tier="boss",
+            allow_cyber_spider=True,
+            seed=42,
+        )
+        gw = generate_wad(cfg)
+        md = gw.maps[0].map_data
+        self.assertTrue(validate_wad(gw.wad_bytes, game="doom2").ok)
+
+        shapes = {r.shape_kind for r in md.rooms}
+        self.assertTrue(
+            shapes & {"bevel_diag", "l_shape", "t_shape", "z_shape", "cross", "octagon"},
+            f"Expected organic room silhouettes, got {shapes}",
+        )
+        sec_roles = {s.role for s in md.sectors}
+        self.assertIn("beam", sec_roles)
+        self.assertTrue(sec_roles & {"archway", "foyer"})
+
+        # Progress spans [0..1] and rises monotonically with zone average
+        progs = [r.progress for r in md.rooms if r.role != "secret"]
+        self.assertLessEqual(min(progs), 0.15)
+        self.assertGreaterEqual(max(progs), 0.85)
+        zones = sorted({r.zone for r in md.rooms if r.role != "secret"})
+        zone_avgs = [
+            sum(r.progress for r in md.rooms if r.zone == z and r.role != "secret")
+            / max(1, sum(1 for r in md.rooms if r.zone == z and r.role != "secret"))
+            for z in zones
+        ]
+        for i in range(len(zone_avgs) - 1):
+            self.assertLess(zone_avgs[i], zone_avgs[i + 1], f"Zone progress not rising: {zone_avgs}")
+
+        # 3. Weapon-adjacent matching ammo (Romero rule) + progress-gated Rocket/Cell ammo
+        def _room_for_pt(x: int, y: int) -> Any:
+            for r in md.rooms:
+                if r.x0 <= x <= r.x1 and r.y0 <= y <= r.y1:
+                    return r
+            return None
+
+        rocket_weap_ids = {2003}
+        cell_weap_ids = {2004, 2006}
+        rocket_ammo_ids = {2010, 2046}
+        cell_ammo_ids = {2047, 17}
+        weapon_ammo_match = {
+            2001: {2008, 2049},
+            82: {2008, 2049},
+            2002: {2007, 2048},
+            2003: rocket_ammo_ids,
+            2004: cell_ammo_ids,
+            2006: cell_ammo_ids,
+        }
+
+        non_secret_weapons = []
+        min_rocket_prog = 1.0
+        min_cell_prog = 1.0
+        for th in md.things:
+            rm = _room_for_pt(th.x, th.y)
+            if rm is None:
+                continue
+            if th.type_id in rocket_weap_ids:
+                min_rocket_prog = min(min_rocket_prog, rm.progress)
+            if th.type_id in cell_weap_ids:
+                min_cell_prog = min(min_cell_prog, rm.progress)
+            if th.type_id in weapon_ammo_match and rm.role != "secret":
+                non_secret_weapons.append((th, rm))
+
+        for th, rm in non_secret_weapons:
+            match_ids = weapon_ammo_match[th.type_id]
+            has_near = any(
+                a.type_id in match_ids
+                and (math.hypot(a.x - th.x, a.y - th.y) <= 256.0 or _room_for_pt(a.x, a.y) is rm)
+                for a in md.things
+            )
+            self.assertTrue(
+                has_near,
+                f"Weapon {th.type_id} in room {rm.room_id} ({rm.name}) missing nearby matching ammo",
+            )
+
+        # Rocket/Cell ammo never spawns strictly earlier than first corresponding weapon
+        for th in md.things:
+            rm = _room_for_pt(th.x, th.y)
+            if rm is None or rm.role == "secret":
+                continue
+            if th.type_id in rocket_ammo_ids:
+                self.assertGreaterEqual(rm.progress, min_rocket_prog - 0.05)
+            if th.type_id in cell_ammo_ids:
+                self.assertGreaterEqual(rm.progress, min_cell_prog - 0.05)
+
+        # 4. Non-empty combat rooms have authored encounter_style & fair healing (>= 50 per 1k Hard HP)
+        styled_rooms = [r for r in md.rooms if r.encounter_style]
+        self.assertGreater(len(styled_rooms), 0, "Expected authored encounter_style squads on large map")
+
+        total_hp_hard = 0
+        total_heal = 0
+        for th in md.things:
+            td = THINGS_BY_ID.get(th.type_id)
+            if td is None:
+                continue
+            if td.category == "monster" and (th.flags & 4):
+                total_hp_hard += td.hp
+            elif (td.category == "health" or th.type_id in (2013, 83)) and (th.flags & 2):
+                total_heal += td.damage_value
+        heal_per_1k = (total_heal * 1000.0) / max(1, total_hp_hard)
+        self.assertGreaterEqual(heal_per_1k, 50.0, f"Healing too low: {heal_per_1k:.1f} per 1k HP")
 
 
 if __name__ == "__main__":

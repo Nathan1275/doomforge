@@ -19,6 +19,7 @@ from .campaign import (
 )
 from .config import LAYOUT_STYLES, MAP_SIZES, MONSTER_DENSITIES, MONSTER_TIERS, MapConfig
 from .themes import UNIVERSAL_FLOOR_FLATS, list_all_theme_names
+from .tooltips import attach_tooltip
 
 BG_ROOT = "#111318"
 BG_HEADER = "#171a22"
@@ -140,8 +141,12 @@ class CampaignEditorDialog(tk.Toplevel):
         tk.Frame(self, height=1, bg=BORDER).pack(side="bottom", fill="x")
         ttk.Label(footer, textvariable=self._status_var, style="Status.TLabel").pack(side="left", fill="x", expand=True)
         ttk.Button(footer, text="Close", style="Dark.TButton", command=self.destroy).pack(side="right", padx=(6, 0))
-        ttk.Button(footer, text="Preview Info Lumps", style="Dark.TButton", command=self._on_preview_lumps).pack(side="right", padx=(6, 0))
-        ttk.Button(footer, text="Apply & Generate", style="Accent.TButton", command=self._on_apply_clicked).pack(side="right")
+        b_prv = ttk.Button(footer, text="Preview Info Lumps", style="Dark.TButton", command=self._on_preview_lumps)
+        b_prv.pack(side="right", padx=(6, 0))
+        attach_tooltip(b_prv, "Inspect the generated UMAPINFO and MAPINFO text before exporting.", title="Preview Info Lumps")
+        b_app = ttk.Button(footer, text="Apply & Generate", style="Accent.TButton", command=self._on_apply_clicked)
+        b_app.pack(side="right")
+        attach_tooltip(b_app, "Save campaign settings and immediately generate the full multi-map WAD.", title="Apply & Generate")
 
         # Top settings bar
         top_bar = ttk.Frame(self, style="Panel.TFrame", padding=(12, 8))
@@ -150,7 +155,9 @@ class CampaignEditorDialog(tk.Toplevel):
 
         r0 = ttk.Frame(top_bar, style="Panel.TFrame")
         r0.pack(fill="x", pady=(0, 5))
-        ttk.Checkbutton(r0, text="Enable Campaign Mode", variable=self._enabled_var, style="Dark.TCheckbutton").pack(side="left", padx=(0, 12))
+        c_en = ttk.Checkbutton(r0, text="Enable Campaign Mode", variable=self._enabled_var, style="Dark.TCheckbutton")
+        c_en.pack(side="left", padx=(0, 12))
+        attach_tooltip(c_en, "Use custom per-map titles, themes, progression arcs, skies, music, and finale text.", title="Enable Campaign Mode")
         ttk.Label(r0, text="Name:", style="Field.TLabel").pack(side="left", padx=(0, 4))
         ttk.Entry(r0, textvariable=self._name_var, width=22).pack(side="left", padx=(0, 12))
         ttk.Label(r0, text="Author:", style="Field.TLabel").pack(side="left", padx=(0, 4))
@@ -161,13 +168,23 @@ class CampaignEditorDialog(tk.Toplevel):
 
         r1 = ttk.Frame(top_bar, style="Panel.TFrame")
         r1.pack(fill="x")
-        ttk.Label(r1, text="Arc:", style="Field.TLabel").pack(side="left", padx=(0, 4))
-        ttk.Combobox(r1, textvariable=self._arc_var, values=list(CAMPAIGN_ARCS), state="readonly", width=18).pack(side="left", padx=(0, 6))
-        ttk.Button(r1, text="Auto-Fill Arc", style="Dark.TButton", command=self._on_autofill_arc).pack(side="left", padx=(0, 14))
+        arc_l = ttk.Label(r1, text="Arc:", style="Field.TLabel")
+        arc_l.pack(side="left", padx=(0, 4))
+        arc_cb = ttk.Combobox(r1, textvariable=self._arc_var, values=list(CAMPAIGN_ARCS), state="readonly", width=18)
+        arc_cb.pack(side="left", padx=(0, 6))
+        attach_tooltip(arc_l, "Choose a themed multi-map escalation template (Tech -> Hell, etc.).", title="Campaign Arc")
+        attach_tooltip(arc_cb, "Choose a themed multi-map escalation template (Tech -> Hell, etc.).", title="Campaign Arc")
+        af_btn = ttk.Button(r1, text="Auto-Fill Arc", style="Dark.TButton", command=self._on_autofill_arc)
+        af_btn.pack(side="left", padx=(0, 14))
+        attach_tooltip(af_btn, "Automatically populate themes, difficulty, skies, and music across all map slots.", title="Auto-Fill Arc")
         ttk.Label(r1, text="Backdrop Flat:", style="Field.TLabel").pack(side="left", padx=(0, 4))
         ttk.Combobox(r1, textvariable=self._flat_var, values=list(UNIVERSAL_FLOOR_FLATS), state="readonly", width=12).pack(side="left", padx=(0, 12))
-        ttk.Checkbutton(r1, text="UMAPINFO", variable=self._emit_umap_var, style="Dark.TCheckbutton").pack(side="left", padx=4)
-        ttk.Checkbutton(r1, text="MAPINFO", variable=self._emit_mapi_var, style="Dark.TCheckbutton").pack(side="left", padx=4)
+        u_chk = ttk.Checkbutton(r1, text="UMAPINFO", variable=self._emit_umap_var, style="Dark.TCheckbutton")
+        u_chk.pack(side="left", padx=4)
+        attach_tooltip(u_chk, "Embed a universal UMAPINFO lump supported by DSDA-Doom, Woof, PrBoom+, and GZDoom.", title="UMAPINFO")
+        m_chk = ttk.Checkbutton(r1, text="MAPINFO", variable=self._emit_mapi_var, style="Dark.TCheckbutton")
+        m_chk.pack(side="left", padx=4)
+        attach_tooltip(m_chk, "Embed a ZDoom/GZDoom MAPINFO lump for custom map titles, skies, and par times.", title="MAPINFO")
 
         # Body split: left Treeview, right slot editor
         body = ttk.Frame(self, style="Root.TFrame")

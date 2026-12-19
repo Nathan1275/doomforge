@@ -61,6 +61,23 @@ def _rooms_overlap(
     )
 
 
+def _shared_wall_metrics(a: RoomMeta, b: RoomMeta) -> tuple[int, int]:
+    """Return (edge_gap_cells, perpendicular_overlap_cells) if rooms face cardinally, else (999, 0)."""
+    x_ov = min(a.gx1, b.gx1) - max(a.gx0, b.gx0)
+    y_ov = min(a.gy1, b.gy1) - max(a.gy0, b.gy0)
+    if x_ov > 0:
+        if b.gy0 >= a.gy1:
+            return b.gy0 - a.gy1, x_ov
+        if a.gy0 >= b.gy1:
+            return a.gy0 - b.gy1, x_ov
+    if y_ov > 0:
+        if b.gx0 >= a.gx1:
+            return b.gx0 - a.gx1, y_ov
+        if a.gx0 >= b.gx1:
+            return a.gx0 - b.gx1, y_ov
+    return 999, 0
+
+
 def _room_center_dist(a: RoomMeta, b: RoomMeta) -> float:
     acx = (a.gx0 + a.gx1) * 0.5
     acy = (a.gy0 + a.gy1) * 0.5
@@ -68,61 +85,94 @@ def _room_center_dist(a: RoomMeta, b: RoomMeta) -> float:
     bcy = (b.gy0 + b.gy1) * 0.5
     dx = abs(acx - bcx)
     dy = abs(acy - bcy)
-    # Slight bonus for aligned cardinal pairs so corridors are cleaner
+    gap, ov = _shared_wall_metrics(a, b)
     align_bonus = 0.0
-    x_overlap = min(a.gx1, b.gx1) - max(a.gx0, b.gx0)
-    y_overlap = min(a.gy1, b.gy1) - max(a.gy0, b.gy0)
-    if x_overlap >= 6 or y_overlap >= 6:
-        align_bonus = -5.0
+    if ov >= 6:
+        if gap == 1:
+            align_bonus = -28.0
+        elif gap in (2, 3):
+            align_bonus = -20.0
+        else:
+            align_bonus = -5.0
     return dx + dy + align_bonus
 
 
 def _choose_room_size(rng: random.Random, layout: str, is_first: bool = False) -> tuple[int, int]:
-    """Return (width_cells, height_cells) as even integers in 32-unit micro-cells."""
+    """Return varied human-proportioned (width_cells, height_cells) as even integers in 32u micro-cells."""
     if layout == "arena_hub":
         if is_first:
-            w = rng.choice((20, 22, 24))
-            h = rng.choice((20, 22, 24))
-        else:
-            w = rng.choice((12, 14, 16, 18))
-            h = rng.choice((12, 14, 16, 18))
-    elif layout == "labyrinth":
-        w = rng.choice((10, 12, 14, 16))
-        h = rng.choice((10, 12, 14, 16))
-    elif layout == "open_courtyard":
-        w = rng.choice((16, 18, 20, 22, 24))
-        h = rng.choice((16, 18, 20, 22, 24))
-    elif layout == "tech_complex":
-        w = rng.choice((12, 14, 16, 18, 20))
-        h = rng.choice((12, 14, 16, 18))
-    else:  # dungeon
-        w = rng.choice((10, 12, 14, 16, 18, 20))
-        h = rng.choice((10, 12, 14, 16, 18, 20))
-    return w, h
+            return rng.choice(((22, 20), (20, 22), (24, 20), (20, 24), (22, 22)))
+        return rng.choice((
+            (18, 12), (12, 18), (20, 14), (14, 20),
+            (14, 14), (16, 12), (12, 16), (18, 16), (16, 18), (12, 12),
+        ))
+    if layout == "labyrinth":
+        return rng.choice((
+            (10, 10), (12, 10), (10, 12), (16, 10), (10, 16),
+            (18, 12), (12, 18), (14, 12), (12, 14), (16, 14),
+        ))
+    if layout == "open_courtyard":
+        if is_first:
+            return rng.choice(((20, 16), (16, 20), (22, 18), (18, 22)))
+        return rng.choice((
+            (22, 16), (16, 22), (24, 18), (18, 24), (20, 18),
+            (18, 20), (20, 14), (14, 20), (22, 20), (16, 16),
+        ))
+    if layout == "tech_complex":
+        if is_first:
+            return rng.choice(((16, 12), (14, 14), (18, 12), (12, 16)))
+        return rng.choice((
+            (18, 12), (12, 18), (20, 12), (12, 20), (22, 14), (14, 22),
+            (16, 12), (12, 16), (18, 16), (16, 18), (14, 12), (12, 14),
+            (10, 12), (12, 10), (20, 16), (16, 20),
+        ))
+    # dungeon
+    if is_first:
+        return rng.choice(((14, 12), (12, 14), (16, 12), (12, 12)))
+    return rng.choice((
+        (10, 10), (12, 10), (10, 12), (18, 12), (12, 18), (20, 14), (14, 20),
+        (16, 14), (14, 16), (22, 14), (14, 22), (18, 16), (16, 18), (16, 12), (12, 16),
+    ))
 
 
 def _place_rooms(config: MapConfig, rng: random.Random) -> list[RoomMeta]:
+    """Place interlocking architectural wing clusters: mostly direct shared-wall links plus intentional connectors."""
     target = SIZE_ROOM_COUNTS[config.size]
-    # Minimum gap between non-secret rooms in 32-unit micro-cells.
-    # 8 cells (256 units) guarantees flat doors + up to 4 stair steps cleanly.
-    min_gap = 8
-    if config.corridor_width >= 192:
-        min_gap = 10
+    wing_gap_base = 8 if config.corridor_width >= 192 else 7
+
+    # Desired intentional inter-wing connector probability & guaranteed minimum count
+    if config.layout == "labyrinth":
+        wing_prob = 0.34
+    elif config.layout in ("open_courtyard", "arena_hub"):
+        wing_prob = 0.16
+    else:
+        wing_prob = 0.22
+    min_wings = 1 if config.size == "tiny" else (2 if config.size == "small" else (3 if config.size == "medium" else 4))
+    placed_wings = 0
 
     rooms: list[RoomMeta] = []
 
-    def can_place(gx0: int, gy0: int, gx1: int, gy1: int, gap: int = min_gap) -> bool:
-        # Keep well inside Doom's safe world coordinates (-12000..+12000 -> -375..+375 cells)
+    def can_place(gx0: int, gy0: int, gx1: int, gy1: int, gap: int = 1, parent_id: int | None = None) -> bool:
         if gx0 < -280 or gy0 < -280 or gx1 > 280 or gy1 > 280:
             return False
         for r in rooms:
-            if _rooms_overlap(gx0, gy0, gx1, gy1, r.gx0, r.gy0, r.gx1, r.gy1, gap):
+            req_gap = gap if (parent_id is None or r.room_id != parent_id) else 1
+            if _rooms_overlap(gx0, gy0, gx1, gy1, r.gx0, r.gy0, r.gx1, r.gy1, req_gap):
                 return False
         return True
 
+    def close_neighbor_count(rm: RoomMeta) -> int:
+        cnt = 0
+        for other in rooms:
+            if other.room_id == rm.room_id:
+                continue
+            g, ov = _shared_wall_metrics(rm, other)
+            if g <= 3 and ov >= 4:
+                cnt += 1
+        return cnt
+
     # Place initial room centered at (0, 0)
     w0, h0 = _choose_room_size(rng, config.layout, is_first=True)
-    # Keep even alignment (64-unit macro grid)
     gx0 = -(w0 // 2) & ~1
     gy0 = -(h0 // 2) & ~1
     rooms.append(
@@ -140,7 +190,7 @@ def _place_rooms(config: MapConfig, rng: random.Random) -> list[RoomMeta]:
 
     dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)]
     attempts = 0
-    max_attempts = target * 120
+    max_attempts = target * 220
 
     while len(rooms) < target and attempts < max_attempts:
         attempts += 1
@@ -149,36 +199,53 @@ def _place_rooms(config: MapConfig, rng: random.Random) -> list[RoomMeta]:
         elif config.layout == "arena_hub":
             parent = rng.choice(rooms[: min(len(rooms), max(2, len(rooms) // 2 + 1))])
         elif config.layout == "labyrinth":
-            parent = rooms[-1] if rng.random() < 0.55 else rng.choice(rooms)
+            parent = rooms[-1] if rng.random() < 0.62 else rng.choice(rooms)
         elif config.layout == "open_courtyard":
             parent = rng.choice(rooms)
         else:
-            # Prefer recent frontier rooms with occasional branching
-            parent = rng.choice(rooms[max(0, len(rooms) - 4) :]) if rng.random() < 0.65 else rng.choice(rooms)
+            parent = rng.choice(rooms[max(0, len(rooms) - 4):]) if rng.random() < 0.68 else rng.choice(rooms)
 
         w, h = _choose_room_size(rng, config.layout)
         dx, dy = rng.choice(dirs)
 
-        if config.layout == "tech_complex":
-            gap = rng.choice((min_gap, min_gap + 2))
-        elif config.layout == "open_courtyard":
-            gap = rng.choice((min_gap, min_gap + 2, min_gap + 4))
-        elif config.layout == "labyrinth":
-            gap = rng.choice((min_gap, min_gap + 2, min_gap + 4))
-        else:
-            gap = rng.choice((min_gap, min_gap + 2, min_gap + 4))
+        remaining_slots = target - len(rooms)
+        need_wing = placed_wings < min_wings and remaining_slots <= (min_wings - placed_wings + 1)
+        is_wing_jump = need_wing or (rng.random() < wing_prob and len(rooms) >= 2)
 
-        # Slight alignment jitter (even integer offsets keep 64-unit alignment)
+        if is_wing_jump:
+            gap = rng.choice((wing_gap_base, wing_gap_base + 1))
+            margin_other = 2
+            stagger_choices = (-2, 0, 2)
+        else:
+            # Direct shared-wall (gap=1, ~72%) or broad stepped foyer/vestibule (gap=2..3, ~28%)
+            if close_neighbor_count(parent) >= 3:
+                continue
+            gap = 1 if rng.random() < 0.72 else rng.choice((2, 3))
+            margin_other = 1
+            stagger_choices = (-4, -2, 0, 2, 4, 6, -6)
+
+        stagger = rng.choice(stagger_choices) if config.layout != "arena_hub" else rng.choice((-2, 0, 0, 2))
         if dx != 0:
             nx0 = parent.gx1 + gap if dx > 0 else parent.gx0 - gap - w
-            jitter = rng.choice((-2, 0, 0, 2)) if config.layout != "arena_hub" else 0
-            ny0 = ((parent.gy0 + parent.gy1 - h) // 2 + jitter) & ~1
+            ny0 = ((parent.gy0 + parent.gy1 - h) // 2 + stagger) & ~1
+            ov = min(ny0 + h, parent.gy1) - max(ny0, parent.gy0)
         else:
             ny0 = parent.gy1 + gap if dy > 0 else parent.gy0 - gap - h
-            jitter = rng.choice((-2, 0, 0, 2)) if config.layout != "arena_hub" else 0
-            nx0 = ((parent.gx0 + parent.gx1 - w) // 2 + jitter) & ~1
+            nx0 = ((parent.gx0 + parent.gx1 - w) // 2 + stagger) & ~1
+            ov = min(nx0 + w, parent.gx1) - max(nx0, parent.gx0)
 
-        if can_place(nx0, ny0, nx0 + w, ny0 + h, min_gap):
+        if ov < 6:
+            # Re-center cleanly if stagger exceeded wall overlap
+            if dx != 0:
+                ny0 = ((parent.gy0 + parent.gy1 - h) // 2) & ~1
+                ov = min(ny0 + h, parent.gy1) - max(ny0, parent.gy0)
+            else:
+                nx0 = ((parent.gx0 + parent.gx1 - w) // 2) & ~1
+                ov = min(nx0 + w, parent.gx1) - max(nx0, parent.gx0)
+            if ov < 6:
+                continue
+
+        if can_place(nx0, ny0, nx0 + w, ny0 + h, gap=margin_other, parent_id=parent.room_id):
             rooms.append(
                 RoomMeta(
                     room_id=len(rooms),
@@ -191,27 +258,36 @@ def _place_rooms(config: MapConfig, rng: random.Random) -> list[RoomMeta]:
                     gy1=ny0 + h,
                 )
             )
+            if is_wing_jump:
+                placed_wings += 1
 
-    # Guarantee at least a tiny fallback count even in tight seeds
-    while len(rooms) < min(target, 4):
+    # Fallback ensuring minimum playable room count even in tight seeds
+    while len(rooms) < min(target, 6):
         parent = rooms[-1]
-        w, h = 12, 12
-        nx0 = parent.gx1 + min_gap
-        ny0 = parent.gy0
-        if can_place(nx0, ny0, nx0 + w, ny0 + h, min_gap):
-            rooms.append(
-                RoomMeta(
-                    room_id=len(rooms),
-                    name=f"Room {len(rooms)}",
-                    role="standard",
-                    zone=0,
-                    gx0=nx0,
-                    gy0=ny0,
-                    gx1=nx0 + w,
-                    gy1=ny0 + h,
-                )
-            )
-        else:
+        w, h = 14, 12
+        placed_fb = False
+        for dx, dy in ((1, 0), (0, 1), (-1, 0), (0, -1)):
+            for gap in (1, 2, wing_gap_base):
+                nx0 = parent.gx1 + gap if dx > 0 else (parent.gx0 - gap - w if dx < 0 else parent.gx0)
+                ny0 = parent.gy1 + gap if dy > 0 else (parent.gy0 - gap - h if dy < 0 else parent.gy0)
+                if can_place(nx0, ny0, nx0 + w, ny0 + h, gap=1):
+                    rooms.append(
+                        RoomMeta(
+                            room_id=len(rooms),
+                            name=f"Room {len(rooms)}",
+                            role="standard",
+                            zone=0,
+                            gx0=nx0,
+                            gy0=ny0,
+                            gx1=nx0 + w,
+                            gy1=ny0 + h,
+                        )
+                    )
+                    placed_fb = True
+                    break
+            if placed_fb:
+                break
+        if not placed_fb:
             break
 
     return rooms
@@ -528,11 +604,18 @@ def _mark_lift_edges(
     config: MapConfig,
     rng: random.Random,
 ) -> None:
-    """Mark 1-3 unlocked/non-secret MST edges to prefer dramatic corridor lifts."""
+    """Mark 1-3 unlocked/non-secret MST edges (strongly favoring >=6-cell wing connectors) for corridor lifts."""
     if not config.include_lifts or config.verticality == "flat":
         return
+    rooms_by_id = {r.room_id: r for r in rooms}
     eligible = [e for e in mst_edges if not e.is_secret]
-    rng.shuffle(eligible)
+    # Prefer long wing connectors so lifts land inside dedicated shafts instead of 1-cell archways
+    def _lift_rank(e: LayoutEdge) -> tuple[int, int, float]:
+        gap, ov = _shared_wall_metrics(rooms_by_id[e.a], rooms_by_id[e.b])
+        long_enough = 0 if (gap >= 6 and ov >= 4) else (1 if gap >= 4 else 2)
+        return (long_enough, -gap, rng.random())
+
+    eligible.sort(key=_lift_rank)
     target = 1 if config.size in ("tiny", "small") else (2 if config.size == "medium" else 3)
     for e in eligible[:target]:
         e.prefer_lift = True
@@ -573,7 +656,7 @@ def _add_same_zone_loops(
         return
     sub_zones = _compute_subzones(rooms, edges)
     existing = {frozenset((e.a, e.b)) for e in edges}
-    candidates: list[tuple[float, int, int]] = []
+    candidates: list[tuple[int, float, int, int]] = []
     n = len(rooms)
     for i in range(n):
         for j in range(i + 1, n):
@@ -581,18 +664,21 @@ def _add_same_zone_loops(
                 continue  # NEVER bypass a key lock OR switch-bar gate!
             if frozenset((i, j)) in existing:
                 continue
+            gap, ov = _shared_wall_metrics(rooms[i], rooms[j])
             d = _room_center_dist(rooms[i], rooms[j])
-            if d <= 48.0:
-                candidates.append((d, i, j))
+            if gap <= 3 and ov >= 6:
+                candidates.append((0, float(gap), i, j))
+            elif gap <= 10 and ov >= 4:
+                candidates.append((1, d, i, j))
     candidates.sort()
-    max_loops = max(0, int(round(len(candidates) * config.loop_factor * 0.6)))
-    # Cap loops so layout remains clean and readable
-    max_loops = min(max_loops, max(1, n // 3))
+    max_loops = max(0, int(round(len(candidates) * max(config.loop_factor, 0.25) * 0.75)))
+    max_loops = min(max_loops, max(2, n // 2))
     added = 0
-    for d, i, j in candidates:
+    for tier, _d, i, j in candidates:
         if added >= max_loops:
             break
-        if rng.random() < max(0.35, config.loop_factor):
+        prob = max(0.65, config.loop_factor) if tier == 0 else max(0.25, config.loop_factor * 0.7)
+        if rng.random() < prob:
             edges.append(LayoutEdge(a=i, b=j, is_mst=False, is_loop=True))
             existing.add(frozenset((i, j)))
             added += 1
@@ -610,6 +696,47 @@ def _assign_room_roles(
 ) -> None:
     key_rooms = set(keys_placed.values())
     setpiece_count = 0
+    role_counts: dict[str, int] = {}
+    used_names: set[str] = set()
+
+    tech_names = [
+        "Control Room", "Server Core", "Reactor Bay", "Cargo Hold",
+        "Armory", "Barracks", "Turbine Hall", "Security Hub",
+        "Docking Bay", "Relay Room", "Cooling Plant", "Comms Deck",
+        "Storage Vault", "Assembly Floor", "Medbay", "Substation",
+    ]
+    hell_names = [
+        "Reliquary", "Nave", "Cloister", "Guardhouse",
+        "Blood Sanctum", "Crypt", "Oubliette", "Citadel Hall",
+        "Ossuary", "Charnel Pit", "Iron Keep", "Nave Gallery",
+        "Bell Tower", "Sacristy", "Catacomb", "Brazier Hall",
+    ]
+
+    def _pick_room_name(role: str, theme_name: str) -> str:
+        if role == "computer_lab":
+            pool = ["Control Room", "Server Core", "Comms Deck", "Security Hub"] if theme_name in ("techbase", "industrial") else (
+                ["Reliquary", "Scriptorium", "Sacristy"] if theme_name == "fortress" else ["Blood Sanctum", "Ritual Altar", "Ossuary"]
+            )
+        elif role == "nukage_bridge":
+            pool = ["Nukage Bridge", "Sludge Span", "Cooling Vat"] if theme_name == "techbase" else ["Hazard Bridge", "Lava Crossing", "Brimstone Span"]
+        elif role == "overlook_hall":
+            pool = ["Overlook Hall", "Gallery Deck", "Upper Promenade"]
+        elif role == "boss_arena":
+            return "Boss Arena"
+        elif role == "courtyard":
+            pool = ["Courtyard", "Sky Atrium", "Outer Yard", "Central Plaza"]
+        elif role == "hazard_chamber":
+            pool = ["Reactor Vat", "Waste Basin", "Cooling Pit"] if theme_name in ("techbase", "industrial") else ["Magma Basin", "Blood Pool", "Trial Pit"]
+        elif role == "tiered_arena":
+            pool = ["Tiered Arena", "Amphitheater", "Combat Pit"]
+        elif role == "spiral_tower":
+            pool = ["Spiral Tower", "Ascent Shaft", "Helix Keep"]
+        else:
+            pool = tech_names if theme_name in ("techbase", "industrial") else hell_names
+        unused = [nm for nm in pool if nm not in used_names]
+        choice = rng.choice(unused) if unused else f"{rng.choice(pool)} {len(used_names) + 1}"
+        used_names.add(choice)
+        return choice
 
     for r in rooms:
         r.theme_name = resolve_room_theme(config.theme, r.zone, max_zone)
@@ -627,61 +754,50 @@ def _assign_room_roles(
             r.role = "hub"
             r.name = "Central Hub"
         else:
-            # Pick varied architectural archetypes based on flags & size
-            options: list[str] = ["standard", "standard"]
+            options: list[str] = ["standard", "standard", "standard"]
             setpiece_opts: list[str] = []
             if config.include_pillars and r.width_cells >= 12 and r.height_cells >= 12:
                 options.append("pillar_hall")
             if config.include_octagons and r.width_cells >= 12 and r.height_cells >= 12:
                 options.append("octagon")
             if config.include_hazards and r.width_cells >= 14 and r.height_cells >= 14:
-                options.append("hazard_chamber")
+                options.extend(["hazard_chamber", "hazard_chamber"])
             if config.include_outdoor and r.width_cells >= 14 and r.height_cells >= 14:
-                options.append("courtyard")
+                options.extend(["courtyard", "courtyard"])
                 if config.layout == "open_courtyard":
                     options.extend(["courtyard", "courtyard"])
-            if r.width_cells >= 16 and r.height_cells >= 16:
+            if r.width_cells >= 16 and r.height_cells >= 14:
                 options.append("arena")
             if config.include_setpieces:
-                if r.width_cells >= 16 and r.height_cells >= 16:
+                if r.width_cells >= 16 and r.height_cells >= 16 and role_counts.get("tiered_arena", 0) < 2:
                     setpiece_opts.append("tiered_arena")
                 if r.width_cells >= 14 and r.height_cells >= 14:
-                    setpiece_opts.append("spiral_tower")
-                    setpiece_opts.append("overlook_hall")
-                if config.include_hazards and r.width_cells >= 14 and r.height_cells >= 14:
+                    if role_counts.get("spiral_tower", 0) < 2:
+                        setpiece_opts.append("spiral_tower")
+                    if role_counts.get("overlook_hall", 0) < 2:
+                        setpiece_opts.append("overlook_hall")
+                if config.include_hazards and r.width_cells >= 14 and r.height_cells >= 14 and role_counts.get("nukage_bridge", 0) < 2:
                     setpiece_opts.append("nukage_bridge")
-                if r.width_cells >= 12 and r.height_cells >= 12:
+                if r.width_cells >= 12 and r.height_cells >= 12 and role_counts.get("computer_lab", 0) < 2:
                     setpiece_opts.append("computer_lab")
                 if (
                     config.include_boss_arena
                     and r.zone == max_zone
                     and r.width_cells >= 16
                     and r.height_cells >= 16
+                    and role_counts.get("boss_arena", 0) < 1
                 ):
                     setpiece_opts.append("boss_arena")
                 options.extend(setpiece_opts)
-            # Bias slightly toward setpieces if none placed yet on small+ maps
             if setpiece_opts and setpiece_count == 0 and config.size != "tiny":
                 r.role = rng.choice(setpiece_opts)
             else:
                 r.role = rng.choice(options)
 
-            if r.role == "computer_lab":
-                if r.theme_name in ("techbase", "industrial"):
-                    r.name = "Control Room"
-                elif r.theme_name == "fortress":
-                    r.name = "Reliquary"
-                else:
-                    r.name = "Blood Sanctum"
-            elif r.role == "nukage_bridge":
-                r.name = "Hazard Bridge" if r.theme_name != "techbase" else "Nukage Bridge"
-            elif r.role == "overlook_hall":
-                r.name = "Overlook Hall"
-            elif r.role == "boss_arena":
-                r.name = "Boss Arena"
+            role_counts[r.role] = role_counts.get(r.role, 0) + 1
+            r.name = _pick_room_name(r.role, r.theme_name)
+            if r.role == "boss_arena":
                 r.is_boss_arena = True
-            else:
-                r.name = r.role.replace("_", " ").title()
 
             if r.role in ("tiered_arena", "spiral_tower", "nukage_bridge", "computer_lab", "overlook_hall", "boss_arena"):
                 setpiece_count += 1
@@ -734,6 +850,30 @@ def _assign_room_roles(
                 r.has_pillars = True
             if config.include_octagons and r.width_cells >= 12 and r.height_cells >= 12 and rng.random() < 0.25:
                 r.is_octagon = True
+
+    # Guarantee a bridge-eligible hazard_chamber on medium+ maps when hazards & bridges are enabled
+    if (
+        config.include_hazards
+        and config.include_bridges
+        and config.size in ("medium", "large", "huge")
+        and not any(r.has_hazard and r.role not in ("nukage_bridge", "start", "exit", "secret") for r in rooms)
+    ):
+        haz_cands = [
+            r for r in rooms
+            if r.role in ("standard", "pillar_hall", "octagon")
+            and not r.is_outdoor
+            and r.width_cells >= 14
+            and r.height_cells >= 14
+        ]
+        if haz_cands:
+            haz_cands.sort(key=lambda r: (abs(r.zone - max_zone * 0.5), -(r.width_cells * r.height_cells)))
+            hr = haz_cands[0]
+            hr.role = "hazard_chamber"
+            hr.has_hazard = True
+            hr.is_outdoor = False
+            hr.is_octagon = False
+            hr.has_pillars = False
+            hr.name = _pick_room_name("hazard_chamber", hr.theme_name)
 
     # Finale / Boss-tier auto-upgrade to dedicated Boss Arena setpiece
     if config.include_boss_arena and config.include_setpieces and not any(rm.is_boss_arena for rm in rooms):
@@ -1169,6 +1309,49 @@ def compute_progression_flow(plan: LayoutPlan) -> dict:
     return {"milestones": milestones, "segments": segments}
 
 
+def _assign_room_progress(plan: LayoutPlan) -> None:
+    """Compute continuous monotonic progression depth [0.0..1.0] across zones and BFS hops from Start."""
+    rooms_by_id = {r.room_id: r for r in plan.rooms}
+    adj: dict[int, list[int]] = {r.room_id: [] for r in plan.rooms}
+    for e in plan.edges:
+        if e.is_secret:
+            continue
+        adj[e.a].append(e.b)
+        adj[e.b].append(e.a)
+
+    dist: dict[int, int] = {plan.start_room_id: 0}
+    q = deque([plan.start_room_id])
+    while q:
+        u = q.popleft()
+        for v in adj[u]:
+            if v not in dist:
+                dist[v] = dist[u] + 1
+                q.append(v)
+
+    non_secret = [r for r in plan.rooms if r.role != "secret"]
+    max_z = max((r.zone for r in non_secret), default=0)
+    span = 1.0 / float(max_z + 1)
+
+    for z in range(max_z + 1):
+        z_rooms = [r for r in non_secret if r.zone == z]
+        if not z_rooms:
+            continue
+        d_vals = [dist.get(r.room_id, 0) for r in z_rooms]
+        d_min, d_max = min(d_vals), max(d_vals)
+        d_span = float(max(1, d_max - d_min))
+        for r in z_rooms:
+            local = (dist.get(r.room_id, d_min) - d_min) / d_span if d_max > d_min else 0.5
+            r.progress = round(max(0.0, min(1.0, (z + local * 0.92) * span)), 3)
+
+    if plan.start_room_id in rooms_by_id:
+        rooms_by_id[plan.start_room_id].progress = 0.0
+    if plan.exit_room_id in rooms_by_id:
+        rooms_by_id[plan.exit_room_id].progress = 1.0
+    for r in plan.rooms:
+        if r.role == "secret" and r.secret_parent is not None and r.secret_parent in rooms_by_id:
+            r.progress = rooms_by_id[r.secret_parent].progress
+
+
 def generate_layout(
     config: MapConfig,
     rng: random.Random,
@@ -1223,4 +1406,5 @@ def generate_layout(
     )
     if not verify_solvability(plan):
         raise RuntimeError("Generated layout failed BFS solvability check.")
+    _assign_room_progress(plan)
     return plan

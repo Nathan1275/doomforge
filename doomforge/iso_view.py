@@ -232,6 +232,12 @@ def _poly_base_color(
         return "#9c3b3b"
     if role == "stair":
         return _shade_hex(t.preview_corridor, 1.32)
+    if role == "archway":
+        return _shade_hex(t.preview_floor, 1.12)
+    if role == "foyer":
+        return _shade_hex(t.preview_corridor, 1.18)
+    if role == "beam":
+        return _shade_hex(t.preview_floor, 0.92)
     if role == "corridor":
         return t.preview_corridor
     if role == "secret":

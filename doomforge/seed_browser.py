@@ -14,6 +14,7 @@ from .diagnostics_dialog import GRADE_COLORS
 from .generator import GeneratedWad, generate_wad
 from .themes import get_theme
 from .things_catalog import get_thing_def
+from .tooltips import attach_tooltip
 from .validator import ValidationReport, validate_wad
 
 BG_ROOT = "#0f1116"
@@ -162,6 +163,7 @@ class SeedBrowserDialog(tk.Toplevel):
             command=self._on_load_selected,
         )
         self._load_btn.pack(side="right")
+        attach_tooltip(self._load_btn, "Open the highlighted candidate seed directly in the main studio viewport.", title="Load Selected Seed")
         tk.Label(
             footer,
             text="Tip: Double-click any seed row to load it straight into the studio.",
@@ -173,11 +175,15 @@ class SeedBrowserDialog(tk.Toplevel):
         # Top control bar
         top = tk.Frame(self, bg=BG_PANEL, padx=12, pady=8, highlightthickness=1, highlightbackground=BORDER)
         top.pack(side="top", fill="x")
-        tk.Label(top, text="Candidates:", bg=BG_PANEL, fg=FG_MUTED, font=(self.ui_font, 8)).pack(side="left", padx=(0, 6))
+        c_lbl = tk.Label(top, text="Candidates:", bg=BG_PANEL, fg=FG_MUTED, font=(self.ui_font, 8))
+        c_lbl.pack(side="left", padx=(0, 6))
         cb = ttk.Combobox(top, textvariable=self._count_var, values=("6", "8", "12"), state="readonly", width=5)
         cb.pack(side="left", padx=(0, 10))
+        attach_tooltip(c_lbl, "How many random seeds to generate and rank in this batch.", title="Candidate Count")
+        attach_tooltip(cb, "How many random seeds to generate and rank in this batch.", title="Candidate Count")
         self._roll_btn = ttk.Button(top, text="Roll Batch", style="Accent.TButton", command=self.roll_batch)
         self._roll_btn.pack(side="left", padx=(0, 12))
+        attach_tooltip(self._roll_btn, "Generate a fresh batch of candidate seeds and sort them by balance grade and mechanics.", title="Roll Batch")
         tk.Label(top, textvariable=self._status_var, bg=BG_PANEL, fg=GOLD, font=(self.mono_font, 8)).pack(side="left")
 
         # Main horizontal split
@@ -222,6 +228,7 @@ class SeedBrowserDialog(tk.Toplevel):
             highlightbackground=BORDER,
         )
         self._preview_canvas.pack(anchor="center")
+        attach_tooltip(self._preview_canvas, "Quick 2D preview of the currently selected candidate seed.", title="Mini Preview")
         self._grade_pill = tk.Label(
             right,
             text="Grade -",

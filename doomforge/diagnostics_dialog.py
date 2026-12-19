@@ -7,6 +7,7 @@ from tkinter import ttk
 from typing import Any, Callable
 
 from .map_data import MapData
+from .tooltips import attach_tooltip
 
 # Match main studio dark palette
 BG_ROOT = "#0f1116"
@@ -101,6 +102,7 @@ class PlayabilityDiagnosticsDialog(tk.Toplevel):
             command=self._on_jump_clicked,
         )
         self._jump_btn.pack(side="right", padx=(6, 0))
+        attach_tooltip(self._jump_btn, "Center the viewport and select the highlighted hotspot room or chokepoint.", title="Jump to Selection")
         if self.on_autofix is not None:
             self._autofix_btn = ttk.Button(
                 footer,
@@ -109,6 +111,7 @@ class PlayabilityDiagnosticsDialog(tk.Toplevel):
                 command=self._on_autofix_clicked,
             )
             self._autofix_btn.pack(side="right")
+            attach_tooltip(self._autofix_btn, "Tune passage width, ammo, or health settings automatically to improve playability grade.", title="Auto-Fix Balance")
         tk.Label(
             footer,
             text="Tip: Double-click any hotspot or chokepoint row to focus it in the viewport.",
@@ -135,22 +138,24 @@ class PlayabilityDiagnosticsDialog(tk.Toplevel):
             pady=6,
         )
         self._grade_lbl.pack(side="left", padx=(0, 12))
+        attach_tooltip(self._grade_lbl, "Overall balance grade (A = ideal, D = needs tuning) across ammo, healing, and chokepoints.", title="Playability Grade")
 
         self._kpi_vars: dict[str, tk.StringVar] = {}
         kpis = (
-            ("ammo", "Ammo Ratio (M/H)"),
-            ("heal", "Heal / 1k HP"),
-            ("density", "Avg HP Density"),
-            ("sight", "Max Sightline"),
-            ("chokes", "Chokepoints"),
+            ("ammo", "Ammo Ratio (M/H)", "Total ammo damage divided by Medium/Hard monster HP."),
+            ("heal", "Heal / 1k HP", "Total health & healing pickup value per 1,000 Hard monster HP."),
+            ("density", "Avg HP Density", "Average monster HP pressure per room area."),
+            ("sight", "Max Sightline", "Longest unobstructed visual sightline in Doom units."),
+            ("chokes", "Chokepoints", "Narrow, locked, or high-pressure passage bottlenecks detected."),
         )
-        for key, label in kpis:
+        for key, label, tip_desc in kpis:
             card = tk.Frame(kpi_frame, bg=BG_CARD, padx=10, pady=4, highlightthickness=1, highlightbackground=BORDER)
             card.pack(side="left", fill="x", expand=True, padx=3)
             tk.Label(card, text=label, bg=BG_CARD, fg=FG_MUTED, font=(self.ui_font, 7)).pack(anchor="w")
             v = tk.StringVar(value="-")
             self._kpi_vars[key] = v
             tk.Label(card, textvariable=v, bg=BG_CARD, fg=FG_PRIMARY, font=(self.mono_font, 10, "bold")).pack(anchor="w")
+            attach_tooltip(card, tip_desc, title=label)
 
         # Middle split (Per-Zone Balance left, Hotspots & Chokepoints right)
         mid = tk.PanedWindow(body, orient="horizontal", bg=BG_ROOT, sashwidth=6, borderwidth=0)

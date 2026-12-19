@@ -235,7 +235,8 @@ def _stamp_octagon_corners(
     portal_cells: set[tuple[int, int]],
 ) -> None:
     """Chamfer room corners using exact 45-degree triangular micro-cells (avoiding portals)."""
-    chamfer = 2 if min(room.width_cells, room.height_cells) < 18 else 3
+    min_dim = min(room.width_cells, room.height_cells)
+    chamfer = 4 if min_dim >= 20 else (3 if min_dim >= 14 else 2)
     # (corner_x, corner_y, sx, sy, tri_kind)
     # In Doom Y-up coordinates:
     #   BL corner cuts off BL -> triangle keeps NE ("NE")
@@ -647,22 +648,19 @@ def _stamp_nukage_bridge(
 
 def _stamp_room_silhouette_cutout(
     room: RoomMeta,
+    main_sid: int,
     cells: dict[tuple[int, int], CellEntry],
     portal_cells: set[tuple[int, int]],
     rng: random.Random,
 ) -> str:
-    """Carve portal-safe L-shaped or T-shaped corner cutouts from a rectangular room."""
+    """Carve portal-safe non-blocky silhouettes: bevel_diag, l_shape, t_shape, z_shape, or cross."""
     w, h = room.width_cells, room.height_cells
-    if w < 14 or h < 14:
-        return ""
-    max_nw = w - 8
-    max_nh = h - 8
-    if max_nw < 3 or max_nh < 3:
+    if w < 12 or h < 12:
         return ""
 
-    def _rect_clear_of_portals(rx0: int, ry0: int, rx1: int, ry1: int) -> bool:
+    def _rect_clear_of_portals(rx0: int, ry0: int, rx1: int, ry1: int, pad: int = 2) -> bool:
         for px, py in portal_cells:
-            if (rx0 - 2) <= px <= (rx1 + 1) and (ry0 - 2) <= py <= (ry1 + 1):
+            if (rx0 - pad) <= px <= (rx1 + pad - 1) and (ry0 - pad) <= py <= (ry1 + pad - 1):
                 return False
         return True
 
@@ -672,50 +670,234 @@ def _stamp_room_silhouette_cutout(
                 cells.pop((gx, gy), None)
         room.cutout_rects.append((rx0 * MICRO_CELL, ry0 * MICRO_CELL, rx1 * MICRO_CELL, ry1 * MICRO_CELL))
 
-    # Try T-shape (2 adjacent corners along one wall) ~40% on wider/taller rooms
-    want_t = (w >= 16 or h >= 16) and rng.random() < 0.40
-    if want_t:
-        sides = ["S", "N", "W", "E"]
-        rng.shuffle(sides)
-        for side in sides:
-            if side in ("S", "N"):
-                max_each = (w - 8) // 2
-                if max_each < 3:
-                    continue
-                nw = rng.randint(3, min(5, max_each))
-                nh = rng.randint(3, min(5, max_nh))
-                ry0, ry1 = (room.gy0, room.gy0 + nh) if side == "S" else (room.gy1 - nh, room.gy1)
-                r1 = (room.gx0, ry0, room.gx0 + nw, ry1)
-                r2 = (room.gx1 - nw, ry0, room.gx1, ry1)
-            else:
-                max_each = (h - 8) // 2
-                if max_each < 3:
-                    continue
-                nw = rng.randint(3, min(5, max_nw))
-                nh = rng.randint(3, min(5, max_each))
-                rx0, rx1 = (room.gx0, room.gx0 + nw) if side == "W" else (room.gx1 - nw, room.gx1)
-                r1 = (rx0, room.gy0, rx1, room.gy0 + nh)
-                r2 = (rx0, room.gy1 - nh, rx1, room.gy1)
-            if _rect_clear_of_portals(*r1) and _rect_clear_of_portals(*r2):
-                _apply_cutout(*r1)
-                _apply_cutout(*r2)
-                return "t_shape"
+    def _apply_bevel(cx: int, cy: int, sx: int, sy: int, tri_kind: str, depth: int) -> bool:
+        if _room_has_portal_near(room, cx, cy, depth + 2, portal_cells):
+            return False
+        for dx in range(depth):
+            for dy in range(depth):
+                gx = cx + sx * dx
+                gy = cy + sy * dy
+                s = dx + dy
+                if s < depth - 1:
+                    cells.pop((gx, gy), None)
+                elif s == depth - 1:
+                    cells[(gx, gy)] = ("tri", tri_kind, main_sid)
+        return True
 
-    # Fallback / primary L-shape (1 corner cutout)
-    nw = rng.randint(3, min(6, max_nw))
-    nh = rng.randint(3, min(6, max_nh))
-    corners = [
-        (room.gx0, room.gy0, room.gx0 + nw, room.gy0 + nh),
-        (room.gx1 - nw, room.gy0, room.gx1, room.gy0 + nh),
-        (room.gx0, room.gy1 - nh, room.gx0 + nw, room.gy1),
-        (room.gx1 - nw, room.gy1 - nh, room.gx1, room.gy1),
+    # Candidate silhouettes weighted by room size
+    choices: list[str] = ["bevel_diag", "bevel_diag"]
+    if w >= 14 and h >= 14:
+        choices.extend(["l_shape", "l_shape", "z_shape"])
+    if w >= 16 or h >= 16:
+        choices.append("t_shape")
+    if w >= 16 and h >= 16:
+        choices.append("cross")
+    rng.shuffle(choices)
+
+    corners_tri = [
+        (room.gx0, room.gy0, 1, 1, "NE"),
+        (room.gx1 - 1, room.gy0, -1, 1, "NW"),
+        (room.gx0, room.gy1 - 1, 1, -1, "SE"),
+        (room.gx1 - 1, room.gy1 - 1, -1, -1, "SW"),
     ]
-    rng.shuffle(corners)
-    for rx0, ry0, rx1, ry1 in corners:
-        if _rect_clear_of_portals(rx0, ry0, rx1, ry1):
-            _apply_cutout(rx0, ry0, rx1, ry1)
-            return "l_shape"
+
+    for kind in choices:
+        if kind == "bevel_diag":
+            depth = min(4 if min(w, h) >= 16 else 3, max(2, min(w, h) // 4))
+            idxs = [0, 1, 2, 3]
+            rng.shuffle(idxs)
+            want_n = rng.choice((1, 2, 2, 3))
+            done = 0
+            for idx in idxs:
+                if done >= want_n:
+                    break
+                cx, cy, sx, sy, tk = corners_tri[idx]
+                if _apply_bevel(cx, cy, sx, sy, tk, depth):
+                    done += 1
+            if done > 0:
+                return "bevel_diag"
+
+        elif kind == "cross" and w >= 16 and h >= 16:
+            nw = rng.randint(3, min(4, (w - 8) // 2))
+            nh = rng.randint(3, min(4, (h - 8) // 2))
+            rects = [
+                (room.gx0, room.gy0, room.gx0 + nw, room.gy0 + nh),
+                (room.gx1 - nw, room.gy0, room.gx1, room.gy0 + nh),
+                (room.gx0, room.gy1 - nh, room.gx0 + nw, room.gy1),
+                (room.gx1 - nw, room.gy1 - nh, room.gx1, room.gy1),
+            ]
+            if all(_rect_clear_of_portals(*r) for r in rects):
+                for r in rects:
+                    _apply_cutout(*r)
+                return "cross"
+
+        elif kind == "z_shape" and w >= 14 and h >= 14:
+            nw = rng.randint(3, min(4, (w - 6) // 2))
+            nh = rng.randint(3, min(4, (h - 6) // 2))
+            pairs = [
+                ((room.gx0, room.gy0, room.gx0 + nw, room.gy0 + nh), (room.gx1 - nw, room.gy1 - nh, room.gx1, room.gy1)),
+                ((room.gx1 - nw, room.gy0, room.gx1, room.gy0 + nh), (room.gx0, room.gy1 - nh, room.gx0 + nw, room.gy1)),
+            ]
+            rng.shuffle(pairs)
+            for r1, r2 in pairs:
+                if _rect_clear_of_portals(*r1) and _rect_clear_of_portals(*r2):
+                    _apply_cutout(*r1)
+                    _apply_cutout(*r2)
+                    return "z_shape"
+
+        elif kind == "t_shape" and (w >= 16 or h >= 16):
+            max_nw = w - 6
+            max_nh = h - 6
+            sides = ["S", "N", "W", "E"]
+            rng.shuffle(sides)
+            for side in sides:
+                if side in ("S", "N"):
+                    max_each = (w - 6) // 2
+                    if max_each < 3 or max_nh < 3:
+                        continue
+                    nw = rng.randint(3, min(5, max_each))
+                    nh = rng.randint(3, min(5, max_nh))
+                    ry0, ry1 = (room.gy0, room.gy0 + nh) if side == "S" else (room.gy1 - nh, room.gy1)
+                    r1 = (room.gx0, ry0, room.gx0 + nw, ry1)
+                    r2 = (room.gx1 - nw, ry0, room.gx1, ry1)
+                else:
+                    max_each = (h - 6) // 2
+                    if max_each < 3 or max_nw < 3:
+                        continue
+                    nw = rng.randint(3, min(5, max_nw))
+                    nh = rng.randint(3, min(5, max_each))
+                    rx0, rx1 = (room.gx0, room.gx0 + nw) if side == "W" else (room.gx1 - nw, room.gx1)
+                    r1 = (rx0, room.gy0, rx1, room.gy0 + nh)
+                    r2 = (rx0, room.gy1 - nh, rx1, room.gy1)
+                if _rect_clear_of_portals(*r1) and _rect_clear_of_portals(*r2):
+                    _apply_cutout(*r1)
+                    _apply_cutout(*r2)
+                    return "t_shape"
+
+        elif kind == "l_shape" and w >= 14 and h >= 14:
+            max_nw = w - 7
+            max_nh = h - 7
+            if max_nw < 3 or max_nh < 3:
+                continue
+            nw = rng.randint(3, min(6, max_nw))
+            nh = rng.randint(3, min(6, max_nh))
+            corner_defs = [
+                ((room.gx0, room.gy0, room.gx0 + nw, room.gy0 + nh), corners_tri[3]),
+                ((room.gx1 - nw, room.gy0, room.gx1, room.gy0 + nh), corners_tri[2]),
+                ((room.gx0, room.gy1 - nh, room.gx0 + nw, room.gy1), corners_tri[1]),
+                ((room.gx1 - nw, room.gy1 - nh, room.gx1, room.gy1), corners_tri[0]),
+            ]
+            rng.shuffle(corner_defs)
+            for rect, opp_tri in corner_defs:
+                if _rect_clear_of_portals(*rect):
+                    _apply_cutout(*rect)
+                    if rng.random() < 0.60:
+                        _apply_bevel(opp_tri[0], opp_tri[1], opp_tri[2], opp_tri[3], opp_tri[4], 2)
+                    return "l_shape"
     return ""
+
+
+def _stamp_wall_articulation(
+    room: RoomMeta,
+    main_sid: int,
+    cells: dict[tuple[int, int], CellEntry],
+    sectors: list[Sector],
+    cell_theme: dict[int, str],
+    sector_wall_tex: dict[int, str],
+    portal_cells: set[tuple[int, int]],
+    pillar_cells_map: dict[int, set[tuple[int, int]]],
+    floor_t: str,
+    ceil_t: str,
+    wall_t: str,
+    config: MapConfig,
+    rng: random.Random,
+) -> None:
+    """Add human architectural articulation: wall pilasters, ceiling cross-beams, and contrasting floor runners."""
+    if config.room_detail not in ("balanced", "rich") or room.is_outdoor or room.role == "secret":
+        return
+    if room.role in ("spiral_tower", "tiered_arena", "nukage_bridge", "computer_lab", "overlook_hall", "boss_arena") or room.is_boss_arena:
+        return
+    theme = get_theme(room.theme_name)
+    w, h = room.width_cells, room.height_cells
+    pset = pillar_cells_map.setdefault(room.room_id, set())
+
+    # 1. Inward 1x1 wall pilasters along long straight blank walls (leaves >=8-cell clear interior)
+    if w >= 12 and h >= 12:
+        def _can_pilaster(gx: int, gy: int) -> bool:
+            if cells.get((gx, gy)) != ("full", main_sid):
+                return False
+            if any(abs(gx - px) <= 2 and abs(gy - py) <= 2 for px, py in portal_cells):
+                return False
+            if any(abs(gx - cx) <= 1 and abs(gy - cy) <= 1 for cx, cy in pset):
+                return False
+            return True
+
+        step = 5 if max(w, h) >= 16 else 4
+        if w >= 10:
+            for gx in range(room.gx0 + 3, room.gx1 - 3, step):
+                for gy in (room.gy0, room.gy1 - 1):
+                    if _can_pilaster(gx, gy) and cells.get((gx - 1, gy)) == ("full", main_sid) and cells.get((gx + 1, gy)) == ("full", main_sid):
+                        cells.pop((gx, gy), None)
+                        pset.add((gx, gy))
+        if h >= 10:
+            for gy in range(room.gy0 + 3, room.gy1 - 3, step):
+                for gx in (room.gx0, room.gx1 - 1):
+                    if _can_pilaster(gx, gy) and cells.get((gx, gy - 1)) == ("full", main_sid) and cells.get((gx, gy + 1)) == ("full", main_sid):
+                        cells.pop((gx, gy), None)
+                        pset.add((gx, gy))
+
+    # 2. Overhead ceiling cross-beams (walkable soffits, ceil_h - 24)
+    if (w >= 14 or h >= 14) and (room.ceil_h - room.floor_h >= 144) and rng.random() < 0.72:
+        beam_sid = _new_sector(
+            sectors, cell_theme, sector_wall_tex,
+            floor_h=room.floor_h,
+            ceil_h=room.ceil_h - 24,
+            floor_tex=theme.floor_secondary[0],
+            ceil_tex=theme.corridor_ceil[0],
+            light=max(96, room.light - 12),
+            role="beam",
+            room_id=room.room_id,
+            theme_name=room.theme_name,
+            wall_tex=theme.trim_upper,
+        )
+        stamped_any = False
+        if w >= h and w >= 14:
+            beam_xs = [room.gx0 + w // 3, room.gx0 + (2 * w) // 3 - 1] if w >= 18 else [(room.gx0 + room.gx1) // 2 - 1]
+            for bx in beam_xs:
+                for gx in (bx, bx + 1):
+                    for gy in range(room.gy0 + 1, room.gy1 - 1):
+                        if cells.get((gx, gy)) == ("full", main_sid):
+                            cells[(gx, gy)] = ("full", beam_sid)
+                            stamped_any = True
+        elif h >= 14:
+            beam_ys = [room.gy0 + h // 3, room.gy0 + (2 * h) // 3 - 1] if h >= 18 else [(room.gy0 + room.gy1) // 2 - 1]
+            for by in beam_ys:
+                for gy in (by, by + 1):
+                    for gx in range(room.gx0 + 1, room.gx1 - 1):
+                        if cells.get((gx, gy)) == ("full", main_sid):
+                            cells[(gx, gy)] = ("full", beam_sid)
+                            stamped_any = True
+        if not stamped_any:
+            pass
+
+    # 3. Contrasting central floor runner on standard / pillar halls without hazard pits
+    if room.role in ("standard", "pillar_hall") and not room.has_hazard and min(w, h) >= 12 and rng.random() < 0.65:
+        run_sid = _new_sector(
+            sectors, cell_theme, sector_wall_tex,
+            floor_h=room.floor_h,
+            ceil_h=room.ceil_h,
+            floor_tex=theme.floor_secondary[0],
+            ceil_tex=ceil_t,
+            light=min(240, room.light + 8),
+            role="room",
+            room_id=room.room_id,
+            theme_name=room.theme_name,
+            wall_tex=wall_t,
+        )
+        for gx in range(room.gx0 + 3, room.gx1 - 3):
+            for gy in range(room.gy0 + 3, room.gy1 - 3):
+                if cells.get((gx, gy)) == ("full", main_sid):
+                    cells[(gx, gy)] = ("full", run_sid)
 
 
 def _stamp_overlook_hall(
@@ -1108,14 +1290,14 @@ def _find_exterior_wall_niche(
 
             if any(c in cells for c in check):
                 continue
-            # Ensure wall attachment cells exist inside room
-            if side == "N" and any((mx + ix, room.gy1 - 1) not in cells for ix in range(width)):
+            # Ensure wall attachment cells exist inside room and are full squares (not bevel triangles)
+            if side == "N" and any(cells.get((mx + ix, room.gy1 - 1), ("none",))[0] != "full" for ix in range(width)):
                 continue
-            if side == "S" and any((mx + ix, room.gy0) not in cells for ix in range(width)):
+            if side == "S" and any(cells.get((mx + ix, room.gy0), ("none",))[0] != "full" for ix in range(width)):
                 continue
-            if side == "E" and any((room.gx1 - 1, my + iy) not in cells for iy in range(width)):
+            if side == "E" and any(cells.get((room.gx1 - 1, my + iy), ("none",))[0] != "full" for iy in range(width)):
                 continue
-            if side == "W" and any((room.gx0, my + iy) not in cells for iy in range(width)):
+            if side == "W" and any(cells.get((room.gx0, my + iy), ("none",))[0] != "full" for iy in range(width)):
                 continue
             pdist = min((abs(cx - px) + abs(cy - py) for px, py in portal_cells), default=999)
             if pdist < 3:
@@ -1533,6 +1715,14 @@ def _stamp_exit_alcove(
             cx, cy = x_start, my + 1
 
         if any(c in cells for c in check_cells):
+            continue
+        if side == "N" and any(cells.get((mx + ix, exit_room.gy1 - 1), ("none",))[0] != "full" for ix in range(2)):
+            continue
+        if side == "S" and any(cells.get((mx + ix, exit_room.gy0), ("none",))[0] != "full" for ix in range(2)):
+            continue
+        if side == "E" and any(cells.get((exit_room.gx1 - 1, my + iy), ("none",))[0] != "full" for iy in range(2)):
+            continue
+        if side == "W" and any(cells.get((exit_room.gx0, my + iy), ("none",))[0] != "full" for iy in range(2)):
             continue
         score = portal_dist(cx, cy)
         if best_candidate is None or score > best_candidate[0]:
@@ -2275,13 +2465,14 @@ def build_geometry(
             and r.role not in (
                 "start", "exit", "secret", "boss_arena", "overlook_hall",
                 "spiral_tower", "tiered_arena", "nukage_bridge", "computer_lab",
+                "hazard_chamber",
             )
             and not r.is_boss_arena
-            and r.width_cells >= 14
-            and r.height_cells >= 14
-            and rng.random() < 0.45
+            and r.width_cells >= 12
+            and r.height_cells >= 12
+            and rng.random() < 0.70
         ):
-            shape = _stamp_room_silhouette_cutout(r, cells, portal_cells_by_room[r.room_id], rng)
+            shape = _stamp_room_silhouette_cutout(r, main_sid, cells, portal_cells_by_room[r.room_id], rng)
             if shape:
                 r.shape_kind = shape
                 shaped_room_count += 1
@@ -2349,6 +2540,13 @@ def build_geometry(
                     r, cells, sectors, cell_theme, sector_wall_tex,
                     floor_t, r.theme_name, wall_t, config, rng, pset,
                 )
+
+        if not r.has_hazard and r.role not in ("start", "exit", "key_shrine", "secret"):
+            _stamp_wall_articulation(
+                r, main_sid, cells, sectors, cell_theme, sector_wall_tex,
+                portal_cells_by_room[r.room_id], pillar_cells,
+                floor_t, ceil_t, wall_t, config, rng,
+            )
 
         if pf is not None and pf.features and r.role not in ("start", "exit", "key_shrine", "secret"):
             _stamp_prefab_features(
@@ -2595,17 +2793,29 @@ def build_geometry(
                 is_stair = (not lift_set) and (
                     (fl != prev_fl) or (idx + 1 < len(st.footprints) and st.step_heights[idx + 1] != fl)
                 )
-                key = (fl, cl, is_stair)
+                if is_stair:
+                    c_role = "stair"
+                    c_fl_tex = theme.pedestal_floor
+                elif st.connection_type == "archway":
+                    c_role = "archway"
+                    c_fl_tex = theme.pedestal_floor
+                elif st.connection_type == "foyer":
+                    c_role = "foyer"
+                    c_fl_tex = theme.floor_secondary[0]
+                else:
+                    c_role = "corridor"
+                    c_fl_tex = corr_floor
+                key = (fl, cl, c_role)
                 sid = height_to_sid.get(key)
                 if sid is None:
                     sid = _new_sector(
                         sectors, cell_theme, sector_wall_tex,
                         floor_h=fl,
                         ceil_h=cl,
-                        floor_tex=theme.pedestal_floor if is_stair else corr_floor,
+                        floor_tex=c_fl_tex,
                         ceil_tex=corr_ceil,
-                        light=max(104, base_light - 16),
-                        role="stair" if is_stair else "corridor",
+                        light=min(224, base_light) if c_role in ("archway", "foyer") else max(104, base_light - 16),
+                        role=c_role,
                         room_id=ra.room_id,
                         theme_name=theme_name,
                         wall_tex=corr_wall,
@@ -2613,9 +2823,38 @@ def build_geometry(
                     height_to_sid[key] = sid
                     if is_stair:
                         stair_sector_count += 1
+                is_turn_sq = (
+                    st.connection_type == "corridor"
+                    and len(sl) > st.width_cells
+                    and idx not in st.door_indices
+                    and idx not in st.bar_indices
+                    and idx not in lift_set
+                    and idx != crusher_idx
+                    and idx not in crusher_trig_sids
+                )
+                new_turn_cells: list[tuple[int, int]] = []
                 for c in sl:
                     if c not in cells:
                         cells[c] = ("full", sid)
+                        if is_turn_sq:
+                            new_turn_cells.append(c)
+                if is_turn_sq and len(new_turn_cells) >= 4:
+                    # Chamfer outermost corner cell of the turn square if two orthogonal sides face empty space
+                    xs_t = {c[0] for c in sl}
+                    ys_t = {c[1] for c in sl}
+                    tx0, tx1 = min(xs_t), max(xs_t)
+                    ty0, ty1 = min(ys_t), max(ys_t)
+                    for (cx, cy, tk, empty_dirs) in (
+                        (tx0, ty0, "NE", ((-1, 0), (0, -1))),
+                        (tx1, ty0, "NW", ((1, 0), (0, -1))),
+                        (tx0, ty1, "SE", ((-1, 0), (0, 1))),
+                        (tx1, ty1, "SW", ((1, 0), (0, 1))),
+                    ):
+                        if (cx, cy) not in new_turn_cells:
+                            continue
+                        if all((cx + ox, cy + oy) not in cells for ox, oy in empty_dirs):
+                            cells[(cx, cy)] = ("tri", tk, sid)
+                            break
 
         if lift_sid is not None and lift_cells_all:
             lx = int(sum((c[0] + 0.5) * MICRO_CELL for c in lift_cells_all) / len(lift_cells_all))

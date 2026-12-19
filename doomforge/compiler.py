@@ -217,7 +217,7 @@ def compile_linedefs(
                 b_role = geom.sectors[b_sid].role
                 excluded = ("window", "trap_door", "trap_closet", "crusher")
                 if f_role not in excluded and b_role not in excluded:
-                    conn_roles = ("corridor", "stair", "door", "lift", "bar", "crusher_trig")
+                    conn_roles = ("corridor", "archway", "foyer", "stair", "door", "lift", "bar", "crusher_trig")
                     if (f_role in conn_roles) != (b_role in conn_roles):
                         flags |= ML_SOUNDBLOCK
 

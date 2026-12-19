@@ -39,14 +39,77 @@ class TestGuiSmoke(unittest.TestCase):
             self.assertEqual(app.current_wad.config.theme, "hell")
             self.assertTrue(app.current_report.ok)
 
-            # Exercise all 4 tabs and layer toggles
-            for i in range(4):
+            # Exercise all 5 tabs and layer toggles
+            for i in range(5):
                 app.notebook.select(i)
                 root.update()
             app.notebook.select(0)
             app._layer_vars["bsp"].set(True)
             app._layer_vars["grid"].set(True)
             app._redraw_map()
+            root.update()
+
+            # Phase 8: verify Overlays menu, live Map Overview card, HoverTooltip show/hide, and zero binding leak
+            self.assertIn("Rooms:", app._overview_var.get())
+            self.assertIn("direct /", app._overview_var.get())
+            self.assertTrue(hasattr(app, "_overlays_menu"))
+            self.assertGreaterEqual(app._overlays_menu.index("end"), 11)
+            app._overlays_menu.invoke(12)  # Show All
+            self.assertTrue(all(v.get() for v in app._layer_vars.values()))
+            app._overlays_menu.invoke(13)  # Clean View
+            self.assertTrue(app._layer_vars["sectors"].get())
+            self.assertFalse(app._layer_vars["bsp"].get())
+            app._layer_vars["monsters"].set(True)
+            app._layer_vars["items"].set(True)
+            app._layer_vars["mechanics"].set(True)
+            app._layer_vars["secrets"].set(True)
+            app._redraw_map()
+
+            from doomforge.tooltips import HoverTooltip
+
+            tip = HoverTooltip(app.gen_btn, "Sample tooltip body", title="Generate", delay_ms=10)
+            def _count_toplevels(parent: tk.Misc = root) -> int:
+                total = 0
+                for w in parent.winfo_children():
+                    if isinstance(w, tk.Toplevel):
+                        total += 1
+                    total += _count_toplevels(w)
+                return total
+
+            base_tops = _count_toplevels()
+            tip.show()
+            root.update()
+            self.assertEqual(_count_toplevels(), base_tops + 1)
+            tip.hide()
+            root.update()
+            self.assertEqual(_count_toplevels(), base_tops)
+
+            # Verify attach_notebook_tooltips reuses bindings (no leak across repeated simulated hovers)
+            before_motion = app.notebook.bind("<Motion>")
+            for _ in range(10):
+                app.notebook.event_generate("<Motion>", x=30, y=10)
+                root.update()
+            app.notebook.event_generate("<Leave>")
+            root.update()
+            self.assertEqual(app.notebook.bind("<Motion>"), before_motion)
+
+            # Phase 8: verify header and 2-row viewport toolbar fit at 1200x720 min-width
+            root.geometry("1200x720")
+            root.update_idletasks()
+            root.update()
+            for bar in (app._vbar_top, app._vbar_diag):
+                bw = bar.winfo_width()
+                self.assertGreater(bw, 400)
+                for child in bar.winfo_children():
+                    if not child.winfo_ismapped():
+                        continue
+                    self.assertLessEqual(
+                        child.winfo_x() + child.winfo_width(),
+                        bw + 4,
+                        f"Toolbar widget clipped at 1200x720: {child} right={child.winfo_x() + child.winfo_width()} > {bw}",
+                    )
+            root.geometry("1440x860")
+            root.update_idletasks()
             root.update()
 
             # Phase 3: select an editable room, tweak archetype & theme, pin it, re-roll unpinned
@@ -124,7 +187,7 @@ class TestGuiSmoke(unittest.TestCase):
                 root.update_idletasks()
                 root.update()
                 time.sleep(0.3)
-                os.system(f"scrot -u '{shot_2d}' 2>/dev/null || scrot '{shot_2d}'")
+                os.system(f"rm -f '{shot_2d}' && scrot -o -u '{shot_2d}' 2>/dev/null || scrot -o '{shot_2d}'")
 
             # Switch to Iso 3D, rotate +45 deg, export Iso PNG
             app.set_view_mode("iso")
@@ -170,7 +233,7 @@ class TestGuiSmoke(unittest.TestCase):
                 root.update_idletasks()
                 root.update()
                 time.sleep(0.3)
-                os.system(f"scrot -u '{shot_iso}' 2>/dev/null || scrot '{shot_iso}'")
+                os.system(f"rm -f '{shot_iso}' && scrot -o -u '{shot_iso}' 2>/dev/null || scrot -o '{shot_iso}'")
 
             # Back to 2D for standard PNG/WAD export assertions
             app.set_view_mode("2d")
@@ -206,7 +269,7 @@ class TestGuiSmoke(unittest.TestCase):
                 root.update_idletasks()
                 root.update()
                 time.sleep(0.3)
-                os.system(f"scrot -u '{shot_heat}' 2>/dev/null || scrot '{shot_heat}'")
+                os.system(f"rm -f '{shot_heat}' && scrot -o -u '{shot_heat}' 2>/dev/null || scrot -o '{shot_heat}'")
 
             app._heatmap_var.set("Resources")
             app._redraw_map()
@@ -233,7 +296,7 @@ class TestGuiSmoke(unittest.TestCase):
                 root.update_idletasks()
                 root.update()
                 time.sleep(0.3)
-                os.system(f"scrot -u '{shot_diag}' 2>/dev/null || scrot '{shot_diag}'")
+                os.system(f"rm -f '{shot_diag}' && scrot -o -u '{shot_diag}' 2>/dev/null || scrot -o '{shot_diag}'")
             diag_dlg.destroy()
 
             # Iso 3D Combat heatmap check
@@ -248,7 +311,7 @@ class TestGuiSmoke(unittest.TestCase):
                 root.update_idletasks()
                 root.update()
                 time.sleep(0.3)
-                os.system(f"scrot -u '{shot_iso_heat}' 2>/dev/null || scrot '{shot_iso_heat}'")
+                os.system(f"rm -f '{shot_iso_heat}' && scrot -o -u '{shot_iso_heat}' 2>/dev/null || scrot -o '{shot_iso_heat}'")
 
             app._heatmap_var.set("Off")
             app._layer_vars["sightlines"].set(False)
@@ -312,20 +375,53 @@ class TestGuiSmoke(unittest.TestCase):
                 root.update_idletasks()
                 root.update()
                 time.sleep(0.3)
-                os.system(f"scrot -u '{shot_seeds}' 2>/dev/null || scrot '{shot_seeds}'")
+                os.system(f"rm -f '{shot_seeds}' && scrot -o -u '{shot_seeds}' 2>/dev/null || scrot -o '{shot_seeds}'")
             seed_dlg._on_load_selected()
             self._pump_until_ready(root, app)
             self.assertEqual(app.seed_str_var.get(), str(ranked[0]["seed"]))
 
-            shot_p6_toolbar = os.environ.get("DOOMFORGE_GUI_SHOT_P6")
-            if shot_p6_toolbar:
-                app._heatmap_var.set("Combat")
+            # Phase 8 screenshot hooks (World tab w/ Overview Card, Architecture tab, Live Hover Tooltip)
+            shot_world = os.environ.get("DOOMFORGE_GUI_SHOT_WORLD")
+            if shot_world:
+                app.select_room(None)
+                app.notebook.select(0)
+                app._layer_vars["flow"].set(False)
+                app._layer_vars["mechanics"].set(True)
+                app._heatmap_var.set("Off")
+                app.fit_view()
+                root.update_idletasks()
+                root.update()
+                time.sleep(0.3)
+                os.system(f"rm -f '{shot_world}' && scrot -o '{shot_world}'")
+
+            shot_arch = os.environ.get("DOOMFORGE_GUI_SHOT_ARCH")
+            if shot_arch:
+                app.notebook.select(1)
                 app._layer_vars["flow"].set(True)
                 app.fit_view()
                 root.update_idletasks()
                 root.update()
                 time.sleep(0.3)
-                os.system(f"scrot -u '{shot_p6_toolbar}' 2>/dev/null || scrot '{shot_p6_toolbar}'")
+                os.system(f"rm -f '{shot_arch}' && scrot -o '{shot_arch}'")
+
+            shot_tip = os.environ.get("DOOMFORGE_GUI_SHOT_TOOLTIP")
+            if shot_tip:
+                app.notebook.select(1)
+                app._layer_vars["flow"].set(False)
+                app.fit_view()
+                root.update_idletasks()
+                root.update()
+                gen_tips = getattr(app.gen_btn, "_df_tooltips", [])
+                if gen_tips:
+                    gen_tips[0]._last_x = app.gen_btn.winfo_rootx() + 10
+                    gen_tips[0]._last_y = app.gen_btn.winfo_rooty() + app.gen_btn.winfo_height()
+                    gen_tips[0].show()
+                    root.update_idletasks()
+                    root.update()
+                time.sleep(0.3)
+                os.system(f"rm -f '{shot_tip}' && scrot -o '{shot_tip}'")
+                if gen_tips:
+                    gen_tips[0].hide()
 
             # Optional legacy screenshot capture
             shot_path = os.environ.get("DOOMFORGE_GUI_SCREENSHOT")
@@ -334,13 +430,13 @@ class TestGuiSmoke(unittest.TestCase):
                 app._layer_vars["grid"].set(True)
                 app._layer_vars["mechanics"].set(True)
                 app._layer_vars["flow"].set(True)
-                app.notebook.select(1)  # Architecture tab
+                app.notebook.select(1)
                 app.select_room(target.room_id)
                 app.fit_view()
                 root.update_idletasks()
                 root.update()
                 time.sleep(0.3)
-                os.system(f"scrot -u '{shot_path}' 2>/dev/null || scrot '{shot_path}'")
+                os.system(f"rm -f '{shot_path}' && scrot -o -u '{shot_path}' 2>/dev/null || scrot -o '{shot_path}'")
         finally:
             root.destroy()
 

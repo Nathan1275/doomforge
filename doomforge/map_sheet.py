@@ -55,6 +55,58 @@ def _room_color_for_sheet(rm: RoomMeta, map_data: MapData, heatmap_mode: str) ->
     return t.preview_floor
 
 
+def _poly_color_for_sheet(
+    poly: dict[str, Any],
+    rooms_by_id: dict[int, RoomMeta],
+    map_data: MapData,
+    heatmap_mode: str,
+) -> str:
+    role = poly.get("role", "room")
+    t = get_theme(poly.get("theme_name", "techbase"))
+    if role == "hazard":
+        return t.preview_hazard
+    if role == "lift":
+        return "#2ec4b6"
+    if role == "bar":
+        return "#d63384"
+    if role == "bridge":
+        return "#2a9d8f"
+    if role == "crusher":
+        return "#e63946"
+    if role == "parapet":
+        return "#6c7a89"
+    if role == "tripwire":
+        return "#ff6b35"
+    if role == "door":
+        return "#ff9f1c"
+    if role == "pedestal":
+        return "#b59d65"
+    if role == "balcony":
+        return "#58708c"
+    if role == "boss_dais":
+        return "#8f3236"
+    if role == "stair":
+        return "#5c687a"
+    if role == "foyer":
+        return "#3e4859"
+    if role == "archway":
+        return "#465266"
+    if role == "beam":
+        return "#2c3442"
+    if role == "corridor":
+        return t.preview_corridor
+    if role == "secret":
+        return "#3e2b5e"
+    if role == "window":
+        return "#3e8d80"
+    if role == "skylight" or poly.get("is_sky"):
+        return t.preview_outdoor
+    rm = rooms_by_id.get(int(poly.get("room_id", -1)))
+    if rm is not None:
+        return _room_color_for_sheet(rm, map_data, heatmap_mode)
+    return t.preview_floor
+
+
 def _draw_2d_panel(
     panel_w: int,
     panel_h: int,
@@ -92,25 +144,23 @@ def _draw_2d_panel(
         p0, p1 = pt(gx0, gy), pt(gx1, gy)
         draw.line([p0, p1], fill="#141924", width=1)
 
-    for rm in md.rooms:
-        fill_col = _room_color_for_sheet(rm, md, heatmap_mode)
-        if rm.is_octagon:
-            ch = (2 if min(rm.width_cells, rm.height_cells) < 18 else 3) * 32
-            poly = [
-                pt(rm.x0 + ch, rm.y0), pt(rm.x1 - ch, rm.y0),
-                pt(rm.x1, rm.y0 + ch), pt(rm.x1, rm.y1 - ch),
-                pt(rm.x1 - ch, rm.y1), pt(rm.x0 + ch, rm.y1),
-                pt(rm.x0, rm.y1 - ch), pt(rm.x0, rm.y0 + ch),
-            ]
-            draw.polygon(poly, fill=fill_col)
-        else:
+    rooms_by_id = {rm.room_id: rm for rm in md.rooms}
+    if md.iso_polys:
+        for poly in md.iso_polys:
+            fill_col = _poly_color_for_sheet(poly, rooms_by_id, md, heatmap_mode)
+            scr = [pt(p[0], p[1]) for p in poly["pts"]]
+            if len(scr) >= 3:
+                draw.polygon(scr, fill=fill_col)
+    else:
+        for rm in md.rooms:
+            fill_col = _room_color_for_sheet(rm, md, heatmap_mode)
             x0, y0 = pt(rm.x0, rm.y0)
             x1, y1 = pt(rm.x1, rm.y1)
             draw.rectangle([x0, y1, x1, y0], fill=fill_col)
-        for rx0, ry0, rx1, ry1 in rm.cutout_rects:
-            cx0, cy0 = pt(rx0, ry0)
-            cx1, cy1 = pt(rx1, ry1)
-            draw.rectangle([cx0, cy1, cx1, cy0], fill="#0b0d12")
+            for rx0, ry0, rx1, ry1 in rm.cutout_rects:
+                cx0, cy0 = pt(rx0, ry0)
+                cx1, cy1 = pt(rx1, ry1)
+                draw.rectangle([cx0, cy1, cx1, cy0], fill="#0b0d12")
 
     for ld in md.linedefs:
         a, b = md.vertices[ld.v1], md.vertices[ld.v2]
