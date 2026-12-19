@@ -12,7 +12,10 @@ from .layout import LayoutPlan, _compute_subzones
 from .map_data import (
     MICRO_CELL,
     RoomMeta,
+    SECTOR_LIGHT_BLINK_FULL,
+    SECTOR_LIGHT_BLINK_RAND,
     SECTOR_LIGHT_FLICKER,
+    SECTOR_LIGHT_OSCILLATE,
     SECTOR_NORMAL,
     SECTOR_SECRET,
     Sector,
@@ -110,12 +113,36 @@ class ExitAlcoveInfo:
 
 
 @dataclass
+class RaisingBridgeInfo:
+    bridge_sid: int
+    tag: int
+    switch_room_id: int
+    switch_sector_id: int
+    switch_back_edges: list[tuple[tuple[int, int], tuple[int, int]]]
+    switch_pos: tuple[int, int]
+    bridge_pos: tuple[int, int]
+
+
+@dataclass
+class CrusherInfo:
+    sector_id: int
+    tag: int
+    cells: list[tuple[int, int]]
+    trigger_sids: list[int]
+    cx: int
+    cy: int
+
+
+@dataclass
 class BuiltGeometry:
     sectors: list[Sector]
     cells: dict[tuple[int, int], CellEntry]
     doors: dict[int, DoorInfo] = field(default_factory=dict)  # door sector_id -> DoorInfo
     lifts: dict[int, LiftInfo] = field(default_factory=dict)  # lift sector_id -> LiftInfo
     bars: dict[int, SwitchBarInfo] = field(default_factory=dict)  # bar sector_id -> SwitchBarInfo
+    bridges: dict[int, RaisingBridgeInfo] = field(default_factory=dict)  # bridge_sid -> info
+    crushers: dict[int, CrusherInfo] = field(default_factory=dict)  # crusher_sid -> info
+    crusher_triggers: dict[int, CrusherInfo] = field(default_factory=dict)  # crusher_trig_sid -> info
     teleporters: dict[int, TeleporterPadInfo] = field(default_factory=dict)  # pad sector_id -> info
     traps: list[TrapClosetInfo] = field(default_factory=list)
     trap_doors: dict[int, TrapClosetInfo] = field(default_factory=dict)  # door_sid -> info
@@ -133,8 +160,12 @@ class BuiltGeometry:
     teleporter_links: list[dict[str, Any]] = field(default_factory=list)
     switch_bar_links: list[dict[str, Any]] = field(default_factory=list)
     trap_markers: list[dict[str, Any]] = field(default_factory=list)
+    bridge_links: list[dict[str, Any]] = field(default_factory=list)
+    crusher_markers: list[dict[str, Any]] = field(default_factory=list)
     stair_sector_count: int = 0
     setpiece_count: int = 0
+    dynamic_light_count: int = 0
+    parapet_count: int = 0
     cell_theme: dict[int, str] = field(default_factory=dict)  # sector_id -> theme_name
     room_wall_tex: dict[int, str] = field(default_factory=dict)
     room_wall_sec_tex: dict[int, str] = field(default_factory=dict)
@@ -1437,6 +1468,365 @@ def _stamp_prefab_features(
                     cells[c] = ("full", sid)
 
 
+def _niche_back_edges(
+    side: str, alc_cells: list[tuple[int, int]]
+) -> list[tuple[tuple[int, int], tuple[int, int]]]:
+    """Return clockwise directed back-wall edges for an exterior wall niche."""
+    xs = sorted({c[0] for c in alc_cells})
+    ys = sorted({c[1] for c in alc_cells})
+    x0, x1 = xs[0], xs[-1] + 1
+    y0, y1 = ys[0], ys[-1] + 1
+    if side == "N":
+        return [((x0, y1), (x1, y1))]
+    if side == "S":
+        return [((x1, y0), (x0, y0))]
+    if side == "E":
+        return [((x1, y1), (x1, y0))]
+    return [((x0, y0), (x0, y1))]
+
+
+def _stamp_courtyard_parapets(
+    room: RoomMeta,
+    main_sid: int,
+    cells: dict[tuple[int, int], CellEntry],
+    sectors: list[Sector],
+    cell_theme: dict[int, str],
+    sector_wall_tex: dict[int, str],
+    portal_cells: set[tuple[int, int]],
+    theme_name: str,
+    wall_tex: str,
+) -> bool:
+    """Stamp alternating sky-to-sky battlements/parapets along the perimeter of outdoor courtyards."""
+    if not room.is_outdoor or room.width_cells < 12 or room.height_cells < 12:
+        return False
+    if room.role in ("start", "secret", "spiral_tower", "nukage_bridge"):
+        return False
+
+    eligible: list[tuple[int, int]] = []
+    for gx in range(room.gx0, room.gx1):
+        for gy in range(room.gy0, room.gy1):
+            if gx not in (room.gx0, room.gx1 - 1) and gy not in (room.gy0, room.gy1 - 1):
+                continue
+            if cells.get((gx, gy)) != ("full", main_sid):
+                continue
+            if any(abs(gx - px) <= 2 and abs(gy - py) <= 2 for px, py in portal_cells):
+                continue
+            eligible.append((gx, gy))
+
+    if len(eligible) < 4:
+        return False
+
+    theme = get_theme(theme_name)
+    low_sid = _new_sector(
+        sectors, cell_theme, sector_wall_tex,
+        floor_h=room.floor_h,
+        ceil_h=room.floor_h + 128,
+        floor_tex=theme.pedestal_floor,
+        ceil_tex=SKY_FLAT,
+        light=max(112, room.light - 16),
+        role="parapet",
+        room_id=room.room_id,
+        theme_name=theme_name,
+        wall_tex=theme.trim_upper,
+    )
+    high_sid = _new_sector(
+        sectors, cell_theme, sector_wall_tex,
+        floor_h=room.floor_h,
+        ceil_h=room.floor_h + 160,
+        floor_tex=theme.pedestal_floor,
+        ceil_tex=SKY_FLAT,
+        light=room.light,
+        role="parapet",
+        room_id=room.room_id,
+        theme_name=theme_name,
+        wall_tex=wall_tex,
+    )
+    for gx, gy in eligible:
+        idx = gx if gy in (room.gy0, room.gy1 - 1) else gy
+        cells[(gx, gy)] = ("full", low_sid if ((idx // 2) % 2 == 0) else high_sid)
+    return True
+
+
+def _stamp_raising_bridge(
+    room: RoomMeta,
+    main_sid: int,
+    base_floor_tex: str,
+    base_ceil_tex: str,
+    wall_tex: str,
+    bridge_tag: int,
+    cells: dict[tuple[int, int], CellEntry],
+    sectors: list[Sector],
+    cell_theme: dict[int, str],
+    sector_wall_tex: dict[int, str],
+    portal_cells: set[tuple[int, int]],
+    hazard_cells_map: dict[int, set[tuple[int, int]]],
+) -> RaisingBridgeInfo | None:
+    """Convert a hazard pit into a -24u escapable moat with a submerged switch-raised bridge (S1 20)."""
+    if room.width_cells < 14 or room.height_cells < 14:
+        return None
+    hset = hazard_cells_map.get(room.room_id)
+    if not hset:
+        return None
+    xs = sorted({c[0] for c in hset})
+    ys = sorted({c[1] for c in hset})
+    if len(xs) < 4 or len(ys) < 4:
+        return None
+    hx0, hx1 = xs[0], xs[-1] + 1
+    my = (ys[0] + ys[-1]) // 2
+    bridge_cells = [(gx, gy) for gx in range(hx0, hx1) for gy in (my, my + 1) if (gx, gy) in hset]
+    if len(bridge_cells) < 6:
+        return None
+    touches_left = any(cells.get((hx0 - 1, gy)) == ("full", main_sid) for gy in (my, my + 1))
+    touches_right = any(cells.get((hx1, gy)) == ("full", main_sid) for gy in (my, my + 1))
+    if not (touches_left and touches_right):
+        return None
+
+    # Validate switch placement BEFORE mutating hazard sectors or stamping the bridge
+    niche = _find_exterior_wall_niche(room, cells, portal_cells, width=2, depth=1)
+    kiosk: list[tuple[int, int]] | None = None
+    if niche is None:
+        kx = (room.gx0 + room.gx1 - 2) // 2
+        ky = room.gy0 + 1
+        cand_kiosk = [(kx, ky), (kx + 1, ky)]
+        if any(cells.get((kx + ix, ky + 1)) != ("full", main_sid) for ix in (0, 1)):
+            return None
+        if any(c in hset or cells.get(c) != ("full", main_sid) for c in cand_kiosk):
+            return None
+        kiosk = cand_kiosk
+
+    theme = get_theme(room.theme_name)
+    # Lower existing hazard sectors in this room to room.floor_h - 24 (directly steppable out via MAXSTEPHEIGHT=24)
+    # so the ONLY strictly higher adjacent floor touching the bridge is main_sid at room.floor_h.
+    haz_sids = {cells[c][-1] for c in hset if c in cells}
+    for hsid in haz_sids:
+        sectors[hsid].floor_h = room.floor_h - 24
+
+    br_sid = _new_sector(
+        sectors, cell_theme, sector_wall_tex,
+        floor_h=room.floor_h - 24,
+        ceil_h=room.ceil_h,
+        floor_tex=theme.hazard_flat,
+        ceil_tex=SKY_FLAT if room.is_outdoor else base_ceil_tex,
+        light=min(232, room.light + 24),
+        special=theme.hazard_special,
+        tag=bridge_tag,
+        role="bridge",
+        room_id=room.room_id,
+        theme_name=room.theme_name,
+        wall_tex=theme.step_tex,
+    )
+    for c in bridge_cells:
+        cells[c] = ("full", br_sid)
+        hset.discard(c)
+
+    bx = int(sum((c[0] + 0.5) * MICRO_CELL for c in bridge_cells) / len(bridge_cells))
+    by = int(sum((c[1] + 0.5) * MICRO_CELL for c in bridge_cells) / len(bridge_cells))
+
+    if niche is not None:
+        side, alc_cells, _ang = niche
+        # S1 20 copies floor_tex and special from the switch linedef's front sector, so alcove uses base_floor_tex & SECTOR_NORMAL
+        sw_sid = _new_sector(
+            sectors, cell_theme, sector_wall_tex,
+            floor_h=room.floor_h,
+            ceil_h=room.floor_h + 112,
+            floor_tex=base_floor_tex,
+            ceil_tex=theme.corridor_ceil[0],
+            light=min(224, room.light + 24),
+            special=SECTOR_NORMAL,
+            role="switch_alcove",
+            room_id=room.room_id,
+            theme_name=room.theme_name,
+            wall_tex=theme.support_tex,
+        )
+        for c in alc_cells:
+            cells[c] = ("full", sw_sid)
+        back_edges = _niche_back_edges(side, alc_cells)
+        sw_pos = (
+            int(sum((c[0] + 0.5) * MICRO_CELL for c in alc_cells) / len(alc_cells)),
+            int(sum((c[1] + 0.5) * MICRO_CELL for c in alc_cells) / len(alc_cells)),
+        )
+        return RaisingBridgeInfo(
+            bridge_sid=br_sid,
+            tag=bridge_tag,
+            switch_room_id=room.room_id,
+            switch_sector_id=sw_sid,
+            switch_back_edges=back_edges,
+            switch_pos=sw_pos,
+            bridge_pos=(bx, by),
+        )
+
+    assert kiosk is not None
+    kx, ky = kiosk[0]
+    for c in kiosk:
+        cells.pop(c, None)
+    # Face North into room (interior on RIGHT side of directed edge (kx+2, ky+1) -> (kx, ky+1))
+    back_edges = [((kx + 2, ky + 1), (kx, ky + 1))]
+    sw_pos = ((kx + 1) * MICRO_CELL, (ky + 2) * MICRO_CELL)
+    return RaisingBridgeInfo(
+        bridge_sid=br_sid,
+        tag=bridge_tag,
+        switch_room_id=room.room_id,
+        switch_sector_id=main_sid,
+        switch_back_edges=back_edges,
+        switch_pos=sw_pos,
+        bridge_pos=(bx, by),
+    )
+
+
+def _stamp_room_entry_traps(
+    plan: LayoutPlan,
+    config: MapConfig,
+    tags: TagAllocator,
+    cells: dict[tuple[int, int], CellEntry],
+    sectors: list[Sector],
+    cell_theme: dict[int, str],
+    sector_wall_tex: dict[int, str],
+    room_main_sector: dict[int, int],
+    portal_cells_by_room: dict[int, set[tuple[int, int]]],
+    room_wall_tex: dict[int, str],
+    traps: list[TrapClosetInfo],
+    trap_doors: dict[int, TrapClosetInfo],
+    trap_triggers: dict[int, TrapClosetInfo],
+    trap_markers: list[dict[str, Any]],
+) -> None:
+    """Add flush 2x2 floor tripwire ambush closets to 1-2 combat rooms that don't already have traps."""
+    used_rooms = {t.room_id for t in traps}
+    cap = 2 if config.size in ("large", "huge") else (1 if config.size == "medium" else 0)
+    if cap <= 0:
+        return
+    cands = [
+        r for r in plan.rooms
+        if r.room_id not in used_rooms
+        and r.role in ("arena", "tiered_arena", "hub", "exit", "computer_lab")
+        and r.width_cells >= 12 and r.height_cells >= 12
+    ]
+    placed = 0
+    for r in cands:
+        if placed >= cap:
+            break
+        main_sid = room_main_sector[r.room_id]
+        theme = get_theme(r.theme_name)
+        portals = portal_cells_by_room[r.room_id]
+        mx = (r.gx0 + r.gx1) // 2 - 1
+        my = (r.gy0 + r.gy1) // 2 - 1
+        patch = None
+        for ox, oy in ((0, 0), (-2, 0), (2, 0), (0, -2), (0, 2)):
+            cand = [(mx + ox + ix, my + oy + iy) for ix in (0, 1) for iy in (0, 1)]
+            if all(cells.get(c) == ("full", main_sid) for c in cand) and not any(
+                abs(cx - px) <= 2 and abs(cy - py) <= 2 for cx, cy in cand for px, py in portals
+            ):
+                patch = cand
+                break
+        if patch is None:
+            continue
+        trig_pos = (
+            int(sum((c[0] + 0.5) * MICRO_CELL for c in patch) / len(patch)),
+            int(sum((c[1] + 0.5) * MICRO_CELL for c in patch) / len(patch)),
+        )
+        trap_tag = tags.next_tag()
+        trip_sid = _new_sector(
+            sectors, cell_theme, sector_wall_tex,
+            floor_h=r.floor_h,
+            ceil_h=r.ceil_h,
+            floor_tex=theme.pedestal_floor,
+            ceil_tex=sectors[main_sid].ceil_tex,
+            light=min(224, r.light + 16),
+            role="tripwire",
+            room_id=r.room_id,
+            theme_name=r.theme_name,
+            wall_tex=room_wall_tex[r.room_id],
+        )
+        t_info = _stamp_trap_closet(
+            r, trip_sid, trig_pos, trap_tag,
+            cells, sectors, cell_theme, sector_wall_tex,
+            portals, room_wall_tex[r.room_id],
+        )
+        if t_info is None:
+            sectors.pop()
+            cell_theme.pop(trip_sid, None)
+            sector_wall_tex.pop(trip_sid, None)
+            continue
+        for c in patch:
+            cells[c] = ("full", trip_sid)
+        traps.append(t_info)
+        trap_doors[t_info.door_sid] = t_info
+        trap_triggers[trip_sid] = t_info
+        trap_markers.append({
+            "trigger_pos": t_info.trigger_pos,
+            "closet_pos": t_info.closet_pos,
+            "tag": trap_tag,
+        })
+        placed += 1
+
+
+def _apply_dynamic_lighting(
+    plan: LayoutPlan,
+    cells: dict[tuple[int, int], CellEntry],
+    sectors: list[Sector],
+    cell_theme: dict[int, str],
+    sector_wall_tex: dict[int, str],
+    room_main_sector: dict[int, int],
+    pillar_cells: dict[int, set[tuple[int, int]]],
+    portal_cells_by_room: dict[int, set[tuple[int, int]]],
+    config: MapConfig,
+    rng: random.Random,
+) -> int:
+    """Apply authentic Doom blinking/flickering/glowing sector specials to contrasting light features."""
+    if config.room_detail == "rich" or config.lighting in ("moody", "dark"):
+        rooms_with_light = {s.room_id for s in sectors if s.role == "light"}
+        added_rooms = 0
+        for r in plan.rooms:
+            if added_rooms >= 4:
+                break
+            if r.is_outdoor or r.room_id in rooms_with_light:
+                continue
+            if r.role not in ("standard", "pillar_hall", "octagon") or r.width_cells < 12 or r.height_cells < 12:
+                continue
+            main_sid = room_main_sector[r.room_id]
+            theme = get_theme(r.theme_name)
+            pset = pillar_cells.get(r.room_id, set())
+            portals = portal_cells_by_room.get(r.room_id, set())
+            sconce = [(r.gx0 + 2 + ix, r.gy0 + 2 + iy) for ix in (0, 1) for iy in (0, 1)]
+            if all(cells.get(c) == ("full", main_sid) and c not in pset for c in sconce) and not any(
+                abs(cx - px) <= 1 and abs(cy - py) <= 1 for cx, cy in sconce for px, py in portals
+            ):
+                lsid = _new_sector(
+                    sectors, cell_theme, sector_wall_tex,
+                    floor_h=r.floor_h,
+                    ceil_h=sectors[main_sid].ceil_h,
+                    floor_tex=sectors[main_sid].floor_tex,
+                    ceil_tex=theme.light_flat,
+                    light=min(248, r.light + 48),
+                    role="light",
+                    room_id=r.room_id,
+                    theme_name=r.theme_name,
+                    wall_tex=sector_wall_tex.get(main_sid, theme.wall_primary[0]),
+                )
+                for c in sconce:
+                    cells[c] = ("full", lsid)
+                added_rooms += 1
+
+    animated = 0
+    room_light_lookup = {r.room_id: r.light for r in plan.rooms}
+    for s in sectors:
+        if s.special != SECTOR_NORMAL:
+            continue
+        if s.role not in ("light", "console", "pedestal"):
+            continue
+        base_l = room_light_lookup.get(s.room_id, s.light)
+        if s.light < base_l + 24:
+            continue
+        if s.theme_name in ("techbase", "industrial"):
+            if s.role in ("light", "console") and rng.random() < 0.60:
+                s.special = rng.choice((SECTOR_LIGHT_BLINK_RAND, SECTOR_LIGHT_BLINK_FULL, SECTOR_LIGHT_OSCILLATE))
+                animated += 1
+        else:
+            if s.role in ("light", "pedestal") and rng.random() < 0.65:
+                s.special = rng.choice((SECTOR_LIGHT_FLICKER, SECTOR_LIGHT_OSCILLATE))
+                animated += 1
+    return animated
+
+
 def build_geometry(
     plan: LayoutPlan,
     corridors: list[CorridorStrip],
@@ -1445,7 +1835,7 @@ def build_geometry(
     rng: random.Random,
     room_overrides: dict[int, Any] | None = None,
 ) -> BuiltGeometry:
-    """Stamp all rooms, setpieces, prefabs, corridors, doors, lifts, bars, traps, teleporters, windows, and exit."""
+    """Stamp all rooms, setpieces, prefabs, corridors, doors, lifts, bars, bridges, crushers, traps, teleporters, windows, and exit."""
     from .prefabs import get_prefab
 
     r_ov_map = room_overrides if room_overrides is not None else config.room_overrides
@@ -1455,6 +1845,9 @@ def build_geometry(
     doors: dict[int, DoorInfo] = {}
     lifts: dict[int, LiftInfo] = {}
     bars: dict[int, SwitchBarInfo] = {}
+    bridges: dict[int, RaisingBridgeInfo] = {}
+    crushers: dict[int, CrusherInfo] = {}
+    crusher_triggers: dict[int, CrusherInfo] = {}
     teleporters: dict[int, TeleporterPadInfo] = {}
     traps: list[TrapClosetInfo] = []
     trap_doors: dict[int, TrapClosetInfo] = {}
@@ -1475,8 +1868,12 @@ def build_geometry(
     teleporter_links: list[dict[str, Any]] = []
     switch_bar_links: list[dict[str, Any]] = []
     trap_markers: list[dict[str, Any]] = []
+    bridge_links: list[dict[str, Any]] = []
+    crusher_markers: list[dict[str, Any]] = []
     stair_sector_count = 0
     setpiece_count = 0
+    dynamic_light_count = 0
+    parapet_count = 0
 
     base_light, outdoor_light = LIGHT_MOOD_OFFSETS[config.lighting]
     rooms_by_id = {r.room_id: r for r in plan.rooms}
@@ -1611,8 +2008,17 @@ def build_geometry(
                 wall_t, floor_t, ceil_t, pillar_cells, hazard_cells,
             )
 
-    # 2. Stamp corridors, doors, security bars, lifts, and stairs
+        if config.include_parapets and r.is_outdoor:
+            if _stamp_courtyard_parapets(
+                r, main_sid, cells, sectors, cell_theme, sector_wall_tex,
+                portal_cells_by_room[r.room_id], r.theme_name, wall_t,
+            ):
+                parapet_count += 1
+
+    # 2. Stamp corridors, doors, security bars, lifts, crushers, and stairs
     pending_bars: list[tuple[int, int, int, tuple[int, int]]] = []  # (bar_id, tag, bar_sid, bar_pos)
+    crusher_cap = 2 if config.size in ("large", "huge") else 1
+    crushers_placed = 0
     for st in corridors:
         ra = rooms_by_id[st.room_a_id]
         rb = rooms_by_id[st.room_b_id]
@@ -1628,6 +2034,12 @@ def build_geometry(
         lift_sid: int | None = None
         lift_cells_all: list[tuple[int, int]] = []
         lift_tag = 0
+
+        crusher_idx: int | None = None
+        crusher_sid: int | None = None
+        crusher_tag = 0
+        crusher_trig_sids: dict[int, int] = {}
+        crusher_cells_all: list[tuple[int, int]] = []
 
         if st.lift_slices:
             high_fl = max(ra.floor_h, rb.floor_h)
@@ -1647,6 +2059,64 @@ def build_geometry(
                 theme_name=theme_name,
                 wall_tex=theme.support_tex,
             )
+        elif (
+            config.include_crushers
+            and not st.is_secret
+            and crushers_placed < crusher_cap
+            and len(st.footprints) >= 7
+        ):
+            for mid in range(2, len(st.footprints) - 2):
+                idxs = (mid - 1, mid, mid + 1)
+                if any(i in st.door_indices or i in st.bar_indices or i in lift_set for i in idxs):
+                    continue
+                fls = [st.step_heights[i] for i in idxs]
+                if not (fls[0] == fls[1] == fls[2]):
+                    continue
+                sets = [set(st.footprints[i]) for i in idxs]
+                if (sets[0] & sets[1]) or (sets[1] & sets[2]) or (sets[0] & sets[2]):
+                    continue
+                if any(c in cells for s in sets for c in s):
+                    continue
+                # Verify 3 consecutive slices travel along a straight axis
+                cents = [
+                    (sum(c[0] for c in sl) / len(sl), sum(c[1] for c in sl) / len(sl))
+                    for sl in (st.footprints[mid - 1], st.footprints[mid], st.footprints[mid + 1])
+                ]
+                dx1, dy1 = cents[1][0] - cents[0][0], cents[1][1] - cents[0][1]
+                dx2, dy2 = cents[2][0] - cents[1][0], cents[2][1] - cents[1][1]
+                if (abs(dx1 * dy2 - dy1 * dx2) > 1e-4) or (dx1 * dx2 + dy1 * dy2 <= 0):
+                    continue
+                crusher_idx = mid
+                c_fl = fls[1]
+                crusher_tag = tags.next_tag()
+                c_ceil = max(st.slice_ceils[mid], c_fl + 104)
+                crusher_sid = _new_sector(
+                    sectors, cell_theme, sector_wall_tex,
+                    floor_h=c_fl,
+                    ceil_h=c_ceil,
+                    floor_tex=theme.pedestal_floor,
+                    ceil_tex=theme.lift_floor,
+                    light=min(224, base_light + 24),
+                    tag=crusher_tag,
+                    role="crusher",
+                    room_id=ra.room_id,
+                    theme_name=theme_name,
+                    wall_tex=theme.support_tex,
+                )
+                for ti in (mid - 1, mid + 1):
+                    crusher_trig_sids[ti] = _new_sector(
+                        sectors, cell_theme, sector_wall_tex,
+                        floor_h=c_fl,
+                        ceil_h=st.slice_ceils[ti],
+                        floor_tex=theme.pedestal_floor,
+                        ceil_tex=corr_ceil,
+                        light=min(224, base_light + 16),
+                        role="crusher_trig",
+                        room_id=ra.room_id,
+                        theme_name=theme_name,
+                        wall_tex=corr_wall,
+                    )
+                break
 
         for idx, sl in enumerate(st.footprints):
             fl = st.step_heights[idx]
@@ -1684,6 +2154,20 @@ def build_geometry(
                         cells[c] = ("full", lift_sid)
                         lift_cells_all.append(c)
                 continue
+
+            if crusher_idx is not None and crusher_sid is not None:
+                if idx == crusher_idx:
+                    for c in sl:
+                        if c not in cells:
+                            cells[c] = ("full", crusher_sid)
+                            crusher_cells_all.append(c)
+                    continue
+                if idx in crusher_trig_sids:
+                    tsid = crusher_trig_sids[idx]
+                    for c in sl:
+                        if c not in cells:
+                            cells[c] = ("full", tsid)
+                    continue
 
             stamped_door = False
             if idx in st.door_indices:
@@ -1799,6 +2283,23 @@ def build_geometry(
             )
             lift_markers.append({"x": lx, "y": ly, "tag": lift_tag})
 
+        if crusher_sid is not None and crusher_cells_all:
+            cx_cr = int(sum((c[0] + 0.5) * MICRO_CELL for c in crusher_cells_all) / len(crusher_cells_all))
+            cy_cr = int(sum((c[1] + 0.5) * MICRO_CELL for c in crusher_cells_all) / len(crusher_cells_all))
+            c_info = CrusherInfo(
+                sector_id=crusher_sid,
+                tag=crusher_tag,
+                cells=crusher_cells_all,
+                trigger_sids=list(crusher_trig_sids.values()),
+                cx=cx_cr,
+                cy=cy_cr,
+            )
+            crushers[crusher_sid] = c_info
+            for tsid in crusher_trig_sids.values():
+                crusher_triggers[tsid] = c_info
+            crusher_markers.append({"x": cx_cr, "y": cy_cr, "tag": crusher_tag})
+            crushers_placed += 1
+
     # 3. Stamp lookout windows
     for w in windows:
         ra = rooms_by_id[w.room_a_id]
@@ -1850,6 +2351,41 @@ def build_geometry(
             "tag": bar_tag,
         })
 
+    # 5b. Stamp switch-raised hazard bridges (S1 20)
+    if config.include_bridges and config.include_hazards:
+        bridge_placed = 0
+        for r in plan.rooms:
+            if bridge_placed >= 2:
+                break
+            if r.role in ("start", "exit", "secret", "nukage_bridge"):
+                continue
+            if r.room_id not in hazard_cells:
+                continue
+            main_sid = room_main_sector[r.room_id]
+            br_tag = tags.next_tag()
+            br_info = _stamp_raising_bridge(
+                r,
+                main_sid,
+                sectors[main_sid].floor_tex,
+                sectors[main_sid].ceil_tex,
+                room_wall_tex[r.room_id],
+                br_tag,
+                cells,
+                sectors,
+                cell_theme,
+                sector_wall_tex,
+                portal_cells_by_room[r.room_id],
+                hazard_cells,
+            )
+            if br_info is not None:
+                bridges[br_info.bridge_sid] = br_info
+                bridge_links.append({
+                    "switch_pos": br_info.switch_pos,
+                    "bridge_pos": br_info.bridge_pos,
+                    "tag": br_tag,
+                })
+                bridge_placed += 1
+
     # 6. Stamp Key-Pickup Ambush Trap Closets
     if config.include_traps and config.monster_density != "none":
         trap_candidates = [r for r in plan.rooms if r.role == "key_shrine" and r.room_id in room_pedestal_sector]
@@ -1886,11 +2422,25 @@ def build_geometry(
                     "tag": trap_tag,
                 })
 
+        _stamp_room_entry_traps(
+            plan, config, tags, cells, sectors, cell_theme, sector_wall_tex,
+            room_main_sector, portal_cells_by_room, room_wall_tex,
+            traps, trap_doors, trap_triggers, trap_markers,
+        )
+
     # 7. Place safe same-subzone Teleporter pads
     _place_teleporters(
         plan, config, tags, cells, sectors, cell_theme, sector_wall_tex,
         room_main_sector, portal_cells_by_room, teleporters, teleporter_links, rng,
     )
+
+    # 8. Apply dynamic sector lighting (flicker / blink / oscillate)
+    if config.include_dynamic_lights:
+        dynamic_light_count = _apply_dynamic_lighting(
+            plan, cells, sectors, cell_theme, sector_wall_tex,
+            room_main_sector, pillar_cells, portal_cells_by_room,
+            config, rng,
+        )
 
     # Guarantee adjacent room/corridor ceilings are >= door/trap_door floor + 112
     for d_info in doors.values():
@@ -1916,6 +2466,9 @@ def build_geometry(
         doors=doors,
         lifts=lifts,
         bars=bars,
+        bridges=bridges,
+        crushers=crushers,
+        crusher_triggers=crusher_triggers,
         teleporters=teleporters,
         traps=traps,
         trap_doors=trap_doors,
@@ -1933,8 +2486,12 @@ def build_geometry(
         teleporter_links=teleporter_links,
         switch_bar_links=switch_bar_links,
         trap_markers=trap_markers,
+        bridge_links=bridge_links,
+        crusher_markers=crusher_markers,
         stair_sector_count=stair_sector_count,
         setpiece_count=setpiece_count,
+        dynamic_light_count=dynamic_light_count,
+        parapet_count=parapet_count,
         cell_theme=cell_theme,
         room_wall_tex=room_wall_tex,
         room_wall_sec_tex=room_wall_sec_tex,

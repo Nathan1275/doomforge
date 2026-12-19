@@ -47,7 +47,11 @@ class PlacementTracker:
                     return False
                 sid = entry[-1]
                 sec = self.geom.sectors[sid]
-                if not allow_door and sec.role in ("door", "trap_door", "trap_closet", "lift", "bar", "teleporter", "console"):
+                if not allow_door and sec.role in (
+                    "door", "trap_door", "trap_closet", "lift", "bar",
+                    "bridge", "crusher", "crusher_trig", "tripwire",
+                    "teleporter", "console",
+                ):
                     return False
                 if sec.role == "window":
                     return False

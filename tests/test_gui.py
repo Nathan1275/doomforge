@@ -185,6 +185,76 @@ class TestGuiSmoke(unittest.TestCase):
                 self.assertTrue(wad_out.is_file())
                 self.assertGreater(wad_out.stat().st_size, 1000)
 
+            # Phase 5: exercise Combat/Resources heatmaps, Sightlines, Chokepoints, and Diagnostics dialog
+            from doomforge.diagnostics_dialog import PlayabilityDiagnosticsDialog
+
+            app._heatmap_var.set("Combat")
+            app._layer_vars["sightlines"].set(True)
+            app._layer_vars["chokepoints"].set(True)
+            app._redraw_map()
+            root.update()
+            self.assertTrue(app._grade_var.get().startswith("Grade "))
+
+            shot_heat = os.environ.get("DOOMFORGE_GUI_SHOT_HEAT")
+            if shot_heat:
+                app._layer_vars["bsp"].set(False)
+                app._layer_vars["grid"].set(True)
+                app._layer_vars["mechanics"].set(True)
+                app._layer_vars["flow"].set(False)
+                app.notebook.select(1)
+                app.fit_view()
+                root.update_idletasks()
+                root.update()
+                time.sleep(0.3)
+                os.system(f"scrot -u '{shot_heat}' 2>/dev/null || scrot '{shot_heat}'")
+
+            app._heatmap_var.set("Resources")
+            app._redraw_map()
+            root.update()
+
+            jumped: list[tuple[str, object]] = []
+            diag_dlg = PlayabilityDiagnosticsDialog(
+                root,
+                app.current_wad.maps[0].map_data,
+                on_jump=lambda k, ident: (jumped.append((k, ident)), app._on_diagnostics_jump(k, ident)),
+                ui_font=app.ui_font,
+                mono_font=app.mono_font,
+            )
+            root.update()
+            hs_items = diag_dlg._hs_tree.get_children()
+            if hs_items:
+                diag_dlg._hs_tree.selection_set(hs_items[0])
+                diag_dlg._on_jump_clicked()
+                self.assertTrue(jumped)
+            shot_diag = os.environ.get("DOOMFORGE_GUI_SHOT_DIAG")
+            if shot_diag:
+                diag_dlg.lift()
+                diag_dlg.focus_force()
+                root.update_idletasks()
+                root.update()
+                time.sleep(0.3)
+                os.system(f"scrot -u '{shot_diag}' 2>/dev/null || scrot '{shot_diag}'")
+            diag_dlg.destroy()
+
+            # Iso 3D Combat heatmap check
+            app._heatmap_var.set("Combat")
+            app.set_view_mode("iso")
+            app.fit_view()
+            root.update()
+            shot_iso_heat = os.environ.get("DOOMFORGE_GUI_SHOT_ISO_HEAT")
+            if shot_iso_heat:
+                app._iso_angle = 35.0
+                app.fit_view()
+                root.update_idletasks()
+                root.update()
+                time.sleep(0.3)
+                os.system(f"scrot -u '{shot_iso_heat}' 2>/dev/null || scrot '{shot_iso_heat}'")
+
+            app._heatmap_var.set("Off")
+            app._layer_vars["sightlines"].set(False)
+            app._layer_vars["chokepoints"].set(False)
+            app.set_view_mode("2d")
+
             # Optional legacy screenshot capture
             shot_path = os.environ.get("DOOMFORGE_GUI_SCREENSHOT")
             if shot_path:

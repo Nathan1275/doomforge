@@ -43,6 +43,7 @@ from .config import (
 )
 from .campaign import CampaignSettings
 from .campaign_editor import CampaignEditorDialog
+from .diagnostics_dialog import GRADE_COLORS, PlayabilityDiagnosticsDialog
 from .generator import GeneratedMap, GeneratedWad, generate_wad
 from .iso_view import draw_iso_canvas, hit_test_iso, render_iso_png
 from .launcher import (
@@ -224,7 +225,11 @@ class DoomForgeApp:
             "flow": tk.BooleanVar(value=False),
             "grid": tk.BooleanVar(value=False),
             "bsp": tk.BooleanVar(value=False),
+            "sightlines": tk.BooleanVar(value=False),
+            "chokepoints": tk.BooleanVar(value=False),
         }
+        self._heatmap_var = tk.StringVar(value="Off")
+        self._grade_var = tk.StringVar(value="Grade -")
 
         # Room Inspector Tk variables
         self._insp_pin_var = tk.BooleanVar(value=False)
@@ -414,6 +419,12 @@ class DoomForgeApp:
             background=[("active", BG_HEADER)],
             indicatorcolor=[("selected", ACCENT)],
         )
+        style.configure(
+            "Bar.TLabel",
+            background=BG_HEADER,
+            foreground=FG_MUTED,
+            font=(self.ui_font, 8),
+        )
 
         style.configure(
             "TCombobox",
@@ -487,6 +498,10 @@ class DoomForgeApp:
             "include_traps": tk.BooleanVar(value=self.config.include_traps),
             "include_switch_bars": tk.BooleanVar(value=self.config.include_switch_bars),
             "include_setpieces": tk.BooleanVar(value=self.config.include_setpieces),
+            "include_dynamic_lights": tk.BooleanVar(value=self.config.include_dynamic_lights),
+            "include_bridges": tk.BooleanVar(value=self.config.include_bridges),
+            "include_crushers": tk.BooleanVar(value=self.config.include_crushers),
+            "include_parapets": tk.BooleanVar(value=self.config.include_parapets),
             "key_count": tk.IntVar(value=self.config.key_count),
             "secret_count": tk.IntVar(value=self.config.secret_count),
             "monster_density": tk.StringVar(value=self.config.monster_density),
@@ -741,6 +756,51 @@ class DoomForgeApp:
                 command=self._redraw_map,
             ).pack(side="left", padx=(0, 6))
 
+        # Row 3: Compact heatmap, sightlines, chokepoints & diagnostics strip
+        self._vbar_diag = ttk.Frame(vbar, style="Header.TFrame")
+        self._vbar_diag.pack(side="top", fill="x", pady=(2, 0))
+        ttk.Label(self._vbar_diag, text="Heatmap:", style="Bar.TLabel").pack(side="left", padx=(0, 3))
+        self._heatmap_combo = ttk.Combobox(
+            self._vbar_diag,
+            textvariable=self._heatmap_var,
+            values=("Off", "Combat", "Resources"),
+            state="readonly",
+            width=9,
+        )
+        self._heatmap_combo.bind("<<ComboboxSelected>>", lambda _e: self._redraw_map())
+        self._heatmap_combo.pack(side="left", padx=(0, 8))
+        ttk.Checkbutton(
+            self._vbar_diag,
+            text="Sightlines",
+            variable=self._layer_vars["sightlines"],
+            style="Bar.TCheckbutton",
+            command=self._redraw_map,
+        ).pack(side="left", padx=(0, 6))
+        ttk.Checkbutton(
+            self._vbar_diag,
+            text="Chokepoints",
+            variable=self._layer_vars["chokepoints"],
+            style="Bar.TCheckbutton",
+            command=self._redraw_map,
+        ).pack(side="left", padx=(0, 6))
+
+        ttk.Button(
+            self._vbar_diag,
+            text="Diagnostics…",
+            style="Header.TButton",
+            command=self._open_diagnostics,
+        ).pack(side="right", padx=(3, 0))
+        self._grade_label = tk.Label(
+            self._vbar_diag,
+            textvariable=self._grade_var,
+            bg="#334155",
+            fg="#ffffff",
+            font=(self.mono_font, 7, "bold"),
+            padx=6,
+            pady=1,
+        )
+        self._grade_label.pack(side="right", padx=(2, 2))
+
         # Dedicated Hover / Selection Strip (packed before expanding canvas so it never clips!)
         hover_strip = ttk.Frame(center, style="HoverStrip.TFrame", padding=(10, 3))
         hover_strip.pack(side="bottom", fill="x")
@@ -905,12 +965,16 @@ class DoomForgeApp:
         r = self._add_check(f, "Recessed Lookout Windows", "include_windows", r)
         r = self._add_check(f, "Interior Symmetrical Pillars", "include_pillars", r)
         r = self._add_check(f, "45° Octagonal Room Chamfers", "include_octagons", r)
+        r = self._add_check(f, "Outdoor Sky Battlements / Parapets", "include_parapets", r)
+        r = self._add_check(f, "Dynamic Lighting (Flicker / Blink / Glow)", "include_dynamic_lights", r)
 
         r = self._add_section(f, "Interactive Mechanics & Setpieces", r)
         r = self._add_check(f, "Corridor Lifts / Elevators", "include_lifts", r)
         r = self._add_check(f, "Teleporter Pairs (Same Sub-Zone)", "include_teleporters", r)
         r = self._add_check(f, "Key-Pickup Ambush Trap Closets", "include_traps", r)
         r = self._add_check(f, "Switch-Operated Security Bars", "include_switch_bars", r)
+        r = self._add_check(f, "Switch-Raised Hazard Bridges (S1 20)", "include_bridges", r)
+        r = self._add_check(f, "Corridor Crushing Ceiling Traps (WR 73)", "include_crushers", r)
         r = self._add_check(f, "Setpiece Rooms (Arenas, Towers, Bridges)", "include_setpieces", r)
 
         ttk.Label(
@@ -2000,6 +2064,54 @@ class DoomForgeApp:
         st = gm.map_data.stats
         if st:
             self.status_var.set(st.summary_text())
+        diag_sum = (gm.map_data.diagnostics or {}).get("summary", {})
+        grade = str(diag_sum.get("grade", "-"))
+        self._grade_var.set(f"Grade {grade}")
+        if hasattr(self, "_grade_label"):
+            self._grade_label.configure(bg=GRADE_COLORS.get(grade, "#334155"))
+
+    def _open_diagnostics(self) -> None:
+        gm = self._active_map()
+        if not gm:
+            messagebox.showwarning("No Map", "Generate a map before opening diagnostics.")
+            return
+        PlayabilityDiagnosticsDialog(
+            self.root,
+            gm.map_data,
+            on_jump=self._on_diagnostics_jump,
+            ui_font=self.ui_font,
+            mono_font=self.mono_font,
+        )
+
+    def _on_diagnostics_jump(self, kind: str, ident: Any) -> None:
+        gm = self._active_map()
+        if not gm:
+            return
+        md = gm.map_data
+        if kind == "room":
+            rm = self._room_by_id(int(ident))
+            if rm is None:
+                return
+            self.select_room(rm.room_id)
+            if self._view_mode == "2d":
+                self._pan_x = float(rm.cx)
+                self._pan_y = float(rm.cy)
+                self._zoom = max(self._zoom, 0.22)
+                self._redraw_map()
+        elif kind == "corridor":
+            ek = str(ident)
+            cm = self._corridor_by_key(ek)
+            if cm is None:
+                return
+            self.select_corridor(ek)
+            if self._view_mode == "2d":
+                boxes = cm.get("slice_boxes") or ()
+                if boxes:
+                    mid = boxes[len(boxes) // 2]
+                    self._pan_x = (mid[0] + mid[2]) * 0.5
+                    self._pan_y = (mid[1] + mid[3]) * 0.5
+                self._zoom = max(self._zoom, 0.22)
+                self._redraw_map()
 
     def _active_map(self) -> GeneratedMap | None:
         if not self.current_wad or not self.current_wad.maps:
@@ -2247,7 +2359,17 @@ class DoomForgeApp:
             parts.append(tdef.name if tdef else f"Thing {near_thing.type_id}")
         self.hover_var.set("  •  ".join(parts))
 
-    def _room_fill_color(self, rm: RoomMeta) -> str:
+    def _room_fill_color(self, rm: RoomMeta, map_data: MapData | None = None) -> str:
+        hm = self._heatmap_var.get().lower()
+        if hm in ("combat", "resources"):
+            md = map_data
+            if md is None:
+                gm = self._active_map()
+                md = gm.map_data if gm else None
+            if md is not None:
+                rm_m = (md.diagnostics or {}).get("room_metrics", {}).get(rm.room_id)
+                if rm_m is not None:
+                    return str(rm_m["heat_color"] if hm == "combat" else rm_m["resource_color"])
         t = get_theme(rm.theme_name)
         if rm.role == "secret":
             return "#3e2b5e"
@@ -2306,6 +2428,9 @@ class DoomForgeApp:
         show_flow = self._layer_vars["flow"].get()
         show_grid = self._layer_vars["grid"].get()
         show_bsp = self._layer_vars["bsp"].get()
+        show_sightlines = self._layer_vars["sightlines"].get()
+        show_chokepoints = self._layer_vars["chokepoints"].get()
+        heatmap_mode = self._heatmap_var.get().lower()
         room_ovs = self.config.get_room_overrides(self.active_map_index)
 
         if self._view_mode == "iso":
@@ -2329,6 +2454,7 @@ class DoomForgeApp:
                 show_monsters=show_monsters,
                 show_items=show_items,
                 show_secrets=show_secrets,
+                heatmap_mode=heatmap_mode,
                 ui_font=self.ui_font,
                 mono_font=self.mono_font,
             )
@@ -2351,19 +2477,21 @@ class DoomForgeApp:
                 sx1, _ = self._w2s(x1, gy)
                 c.create_line(sx0, sy, sx1, sy, fill="#191e28")
 
-        # 1. Room fills (sector preview)
-        if show_sectors:
+        # 1. Room fills (sector preview or heatmap overlay)
+        if show_sectors or heatmap_mode in ("combat", "resources"):
+            room_metrics = (md.diagnostics or {}).get("room_metrics", {})
             for rm in md.rooms:
                 if rm.role == "secret" and not show_secrets:
                     continue
+                fill_col = self._room_fill_color(rm, md)
                 if rm.is_octagon:
-                    c.create_polygon(self._room_outline_points(rm), fill=self._room_fill_color(rm), outline="")
+                    c.create_polygon(self._room_outline_points(rm), fill=fill_col, outline="")
                 else:
                     x0, y0 = self._w2s(rm.x0, rm.y0)
                     x1, y1 = self._w2s(rm.x1, rm.y1)
-                    c.create_rectangle(x0, y1, x1, y0, fill=self._room_fill_color(rm), outline="")
+                    c.create_rectangle(x0, y1, x1, y0, fill=fill_col, outline="")
                 if self._zoom >= 0.08:
-                    cx, _cy = self._w2s(rm.cx, rm.cy)
+                    cx, cy = self._w2s(rm.cx, rm.cy)
                     _, top_y = self._w2s(rm.cx, rm.y1)
                     is_key_room = rm.role in (
                         "start", "exit", "key_shrine", "secret",
@@ -2375,6 +2503,15 @@ class DoomForgeApp:
                         pin_l = bool(ov_l.pinned) if ov_l is not None else bool(rm.pinned)
                         label_y = top_y - 22 if pin_l else top_y - 8
                         c.create_text(cx, label_y, text=label, fill="#dde5f0", font=(self.ui_font, 7, "bold"))
+                    if heatmap_mode in ("combat", "resources") and self._zoom >= 0.10:
+                        rm_m = room_metrics.get(rm.room_id)
+                        if rm_m is not None:
+                            hm_txt = (
+                                f"{rm_m['monster_hp_hard']}HP"
+                                if heatmap_mode == "combat"
+                                else f"A:{rm_m['ammo_damage']} H:{rm_m['health_value']}"
+                            )
+                            c.create_text(cx, cy, text=hm_txt, fill="#ffffff", font=(self.mono_font, 6, "bold"))
 
         # 2. Optional BSP split overlay
         if show_bsp:
@@ -2413,6 +2550,15 @@ class DoomForgeApp:
                 c.create_line(sx0, sy0, sx1, sy1, fill="#f72585", width=4)
             elif ld.kind == "bar":
                 c.create_line(sx0, sy0, sx1, sy1, fill="#f72585" if show_mechanics else "#cbd5e1", width=3)
+            elif ld.kind == "bridge_switch":
+                c.create_line(sx0, sy0, sx1, sy1, fill="#2a9d8f", width=4)
+            elif ld.kind == "bridge":
+                c.create_line(sx0, sy0, sx1, sy1, fill="#2a9d8f" if show_mechanics else "#3a4559", width=3)
+            elif ld.kind == "crusher":
+                c.create_line(sx0, sy0, sx1, sy1, fill="#e63946" if show_mechanics else "#cbd5e1", width=3)
+            elif ld.kind == "crusher_trigger":
+                if show_mechanics:
+                    c.create_line(sx0, sy0, sx1, sy1, fill="#e63946", width=2, dash=(3, 2))
             elif ld.kind == "lift":
                 c.create_line(sx0, sy0, sx1, sy1, fill="#2ec4b6" if show_mechanics else "#cbd5e1", width=3)
             elif ld.kind == "teleporter":
@@ -2505,6 +2651,20 @@ class DoomForgeApp:
                 cx_t, cy_t = self._w2s(*tr["closet_pos"])
                 c.create_line(tx, ty, cx_t, cy_t, fill="#ff6b35", dash=(3, 3), width=1.5, arrow=tk.LAST)
 
+            for br in md.bridge_links:
+                sx, sy = self._w2s(*br["switch_pos"])
+                bx, by = self._w2s(*br["bridge_pos"])
+                c.create_line(sx, sy, bx, by, fill="#2a9d8f", dash=(4, 3), width=1.5, arrow=tk.LAST)
+                r = max(4, min(8, 17 * self._zoom))
+                c.create_rectangle(bx - r, by - r, bx + r, by + r, fill="#2a9d8f", outline="#0b0d12")
+                c.create_text(bx, by, text="B", fill="#0b0d12", font=(self.mono_font, 6, "bold"))
+
+            for cr in md.crusher_markers:
+                sx, sy = self._w2s(cr["x"], cr["y"])
+                r = max(4, min(8, 17 * self._zoom))
+                c.create_rectangle(sx - r, sy - r, sx + r, sy + r, fill="#e63946", outline="#0b0d12")
+                c.create_text(sx, sy, text="C", fill="#ffffff", font=(self.mono_font, 6, "bold"))
+
         # 5. Entities (things)
         for th in md.things:
             tdef = get_thing_def(th.type_id)
@@ -2576,13 +2736,32 @@ class DoomForgeApp:
                     c.create_rectangle(mx - 28, my + rad + 2, mx + 28, my + rad + 15, fill="#0f131b", outline=fill, width=1)
                     c.create_text(mx, my + rad + 8, text=lbl, fill="#edf1f7", font=(self.mono_font, 6, "bold"))
 
+        # 6b. Sightlines & Chokepoints diagnostics overlays
+        if show_sightlines and md.diagnostics:
+            for sl in md.diagnostics.get("sightlines", ()):
+                x0, y0 = self._w2s(sl["x0"], sl["y0"])
+                x1, y1 = self._w2s(sl["x1"], sl["y1"])
+                c.create_line(x0, y0, x1, y1, fill="#38d9a9", dash=(5, 3), width=1.5)
+                mx, my = (x0 + x1) * 0.5, (y0 + y1) * 0.5
+                lbl = str(sl.get("label", ""))
+                if lbl:
+                    c.create_rectangle(mx - 19, my - 7, mx + 19, my + 7, fill="#0f131b", outline="#38d9a9", width=1)
+                    c.create_text(mx, my, text=lbl, fill="#38d9a9", font=(self.mono_font, 6, "bold"))
+
+        if show_chokepoints and md.diagnostics:
+            for cp in md.diagnostics.get("chokepoints", ()):
+                px, py = self._w2s(cp["x"], cp["y"])
+                fill_cp = "#ff4d4d" if cp.get("severity") == "high" else "#fcc419"
+                d = max(5, min(9, 18 * self._zoom))
+                c.create_polygon(px, py - d, px + d, py, px, py + d, px - d, py, fill=fill_cp, outline="#0b0d12", width=1.5)
+
         # Exit badge
         if md.exit_pos:
             ex, ey = self._w2s(md.exit_pos[0], md.exit_pos[1])
             c.create_text(ex, ey - 10, text="EXIT", fill="#ff6b6b", font=(self.mono_font, 8, "bold"))
 
-        # 7. Compact corner legend when Mechanics or Flow overlay is enabled
-        if show_mechanics or show_flow:
+        # 7. Compact corner legend when Mechanics, Flow, Diagnostics, or Heatmap overlay is enabled
+        if show_mechanics or show_flow or show_sightlines or show_chokepoints or heatmap_mode in ("combat", "resources"):
             legend_items: list[tuple[str, str]] = []
             if show_mechanics:
                 legend_items.extend([
@@ -2590,21 +2769,42 @@ class DoomForgeApp:
                     ("#00e5ff", "Teleporter"),
                     ("#ff6b35", "Trap Closet"),
                     ("#f72585", "Bar / Switch"),
+                    ("#2a9d8f", "Bridge (S1 20)"),
+                    ("#e63946", "Crusher (WR 73)"),
                 ])
             if show_flow:
                 legend_items.append(("#ffc043", "Flow Path (1→N)"))
+            if show_sightlines:
+                legend_items.append(("#38d9a9", "Sightline"))
+            if show_chokepoints:
+                legend_items.append(("#fcc419", "Chokepoint"))
             if any(ov.pinned for ov in room_ovs.values()):
                 legend_items.append((GOLD, "Pinned Room"))
 
+            has_hm = heatmap_mode in ("combat", "resources")
+            extra_hm_h = 26 if has_hm else 0
             ch = max(120, c.winfo_height())
-            box_w = 118
-            box_h = 12 + len(legend_items) * 16
+            box_w = 132
+            box_h = 12 + len(legend_items) * 16 + extra_hm_h
             lx0, ly0 = 10, ch - box_h - 10
             c.create_rectangle(lx0, ly0, lx0 + box_w, ly0 + box_h, fill="#131720", outline=BORDER, width=1)
             for idx, (col, text) in enumerate(legend_items):
                 ry = ly0 + 11 + idx * 16
                 c.create_rectangle(lx0 + 8, ry - 4, lx0 + 18, ry + 4, fill=col, outline="#0b0d12")
                 c.create_text(lx0 + 24, ry, anchor="w", text=text, fill=FG_PRIMARY, font=(self.ui_font, 7))
+            if has_hm:
+                ramp_y = ly0 + 8 + len(legend_items) * 16
+                ramp_cols = (
+                    ["#202a38", "#2d5a7b", "#d98a1e", "#e03131"]
+                    if heatmap_mode == "combat"
+                    else ["#1c2430", "#1e6073", "#20a87b", "#40d97b"]
+                )
+                seg_w = (box_w - 16) / len(ramp_cols)
+                for ri, rc in enumerate(ramp_cols):
+                    rx0 = lx0 + 8 + ri * seg_w
+                    c.create_rectangle(rx0, ramp_y, rx0 + seg_w, ramp_y + 7, fill=rc, outline="")
+                hm_lbl = "Combat Heat: Low → High" if heatmap_mode == "combat" else "Resources: Low → High"
+                c.create_text(lx0 + 8, ramp_y + 15, anchor="w", text=hm_lbl, fill=FG_MUTED, font=(self.ui_font, 6))
 
     # ------------------------------------------------------------------ PNG Export
     def render_map_png(self, path: str | Path, width: int = 1280, height: int = 960) -> Path:
@@ -2612,6 +2812,7 @@ class DoomForgeApp:
         gm = self._active_map()
         if not gm:
             raise RuntimeError("No generated map to export.")
+        hm_mode = self._heatmap_var.get().lower()
         if self._view_mode == "iso":
             return render_iso_png(
                 gm.map_data,
@@ -2621,6 +2822,7 @@ class DoomForgeApp:
                 angle_deg=self._iso_angle,
                 cutaway=self._iso_cutaway_var.get(),
                 show_flow=self._layer_vars["flow"].get(),
+                heatmap_mode=hm_mode,
             )
         from PIL import Image, ImageDraw
 
@@ -2639,6 +2841,7 @@ class DoomForgeApp:
             return (width * 0.5 + (x - cx_w) * scale, height * 0.5 - (y - cy_w) * scale)
 
         for rm in md.rooms:
+            fill_col = self._room_fill_color(rm, md)
             if rm.is_octagon:
                 ch = (2 if min(rm.width_cells, rm.height_cells) < 18 else 3) * 32
                 poly = [
@@ -2647,11 +2850,11 @@ class DoomForgeApp:
                     pt(rm.x1 - ch, rm.y1), pt(rm.x0 + ch, rm.y1),
                     pt(rm.x0, rm.y1 - ch), pt(rm.x0, rm.y0 + ch),
                 ]
-                draw.polygon(poly, fill=self._room_fill_color(rm))
+                draw.polygon(poly, fill=fill_col)
             else:
                 x0, y0 = pt(rm.x0, rm.y0)
                 x1, y1 = pt(rm.x1, rm.y1)
-                draw.rectangle([x0, y1, x1, y0], fill=self._room_fill_color(rm))
+                draw.rectangle([x0, y1, x1, y0], fill=fill_col)
 
         for ld in md.linedefs:
             a, b = md.vertices[ld.v1], md.vertices[ld.v2]
@@ -2664,6 +2867,10 @@ class DoomForgeApp:
                 col, w = "#ff3b30", 4
             elif ld.kind in ("bar", "bar_switch"):
                 col, w = "#f72585", 3
+            elif ld.kind in ("bridge", "bridge_switch"):
+                col, w = "#2a9d8f", 3
+            elif ld.kind in ("crusher", "crusher_trigger"):
+                col, w = "#e63946", 3
             elif ld.kind == "lift":
                 col, w = "#2ec4b6", 3
             elif ld.kind == "teleporter":
@@ -2682,6 +2889,11 @@ class DoomForgeApp:
             draw.line([pt(*sb["switch_pos"]), pt(*sb["bar_pos"])], fill="#f72585", width=2)
         for tr in md.trap_markers:
             draw.line([pt(*tr["trigger_pos"]), pt(*tr["closet_pos"])], fill="#ff6b35", width=2)
+        for br in md.bridge_links:
+            draw.line([pt(*br["switch_pos"]), pt(*br["bridge_pos"])], fill="#2a9d8f", width=2)
+        for cr in md.crusher_markers:
+            cx_p, cy_p = pt(cr["x"], cr["y"])
+            draw.rectangle([cx_p - 5, cy_p - 5, cx_p + 5, cy_p + 5], fill="#e63946", outline="#0b0d12")
 
         for th in md.things:
             tdef = get_thing_def(th.type_id)

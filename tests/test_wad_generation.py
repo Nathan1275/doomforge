@@ -817,6 +817,83 @@ class TestWadGeneration(unittest.TestCase):
             self.assertLessEqual(green_armors, 4, f"{pname}: too many green armors ({green_armors})")
             self.assertLessEqual(huge_bosses, 3, f"{pname}: too many huge bosses ({huge_bosses})")
 
+    def test_phase5_mechanics_and_architecture(self) -> None:
+        """Verify dynamic lights, raising bridges (S1 20), slow crushers (WR 73), and sky parapets + disable flags."""
+        d2_cfg = MapConfig(game="doom2", size="large", verticality="high", room_detail="rich", seed=42)
+        d2_wad = generate_wad(d2_cfg)
+        d2_rep = validate_wad(d2_wad.wad_bytes, game="doom2")
+        self.assertTrue(d2_rep.ok, d2_rep.errors)
+        d2_st = d2_wad.maps[0].map_data.stats
+        self.assertGreater(d2_st.dynamic_lights, 0)
+        self.assertGreater(d2_st.bridges, 0)
+        self.assertGreater(d2_st.crushers, 0)
+        self.assertGreater(d2_st.parapets, 0)
+
+        d1_cfg = MapConfig(game="doom1", size="medium", room_detail="rich", seed=77)
+        d1_wad = generate_wad(d1_cfg)
+        d1_rep = validate_wad(d1_wad.wad_bytes, game="doom1")
+        self.assertTrue(d1_rep.ok, d1_rep.errors)
+        d1_st = d1_wad.maps[0].map_data.stats
+        self.assertGreater(d1_st.dynamic_lights, 0)
+        self.assertGreater(d1_st.crushers, 0)
+
+        # Verify all 4 Phase 5 disable flags cleanly zero out their respective features
+        off_cfg = MapConfig(
+            game="doom2",
+            size="large",
+            verticality="high",
+            room_detail="rich",
+            seed=42,
+            include_dynamic_lights=False,
+            include_bridges=False,
+            include_crushers=False,
+            include_parapets=False,
+        )
+        off_wad = generate_wad(off_cfg)
+        off_rep = validate_wad(off_wad.wad_bytes, game="doom2")
+        self.assertTrue(off_rep.ok, off_rep.errors)
+        off_st = off_wad.maps[0].map_data.stats
+        self.assertEqual(off_st.dynamic_lights, 0)
+        self.assertEqual(off_st.bridges, 0)
+        self.assertEqual(off_st.crushers, 0)
+        self.assertEqual(off_st.parapets, 0)
+
+    def test_phase5_diagnostics_and_heatmap(self) -> None:
+        """Verify read-only diagnostics output, zero-monster safety, and Iso heatmap PNG export."""
+        import tempfile
+        from doomforge.iso_view import render_iso_png
+
+        cfg = MapConfig(game="doom2", size="large", verticality="high", room_detail="rich", seed=42)
+        gw = generate_wad(cfg)
+        md = gw.maps[0].map_data
+        diag = md.diagnostics
+        self.assertIn("room_metrics", diag)
+        self.assertIn("zone_summaries", diag)
+        self.assertIn("chokepoints", diag)
+        self.assertIn("sightlines", diag)
+        self.assertIn("summary", diag)
+        self.assertIn(diag["summary"]["grade"], ("A", "B", "C", "D"))
+        self.assertEqual(len(diag["room_metrics"]), len(md.rooms))
+        self.assertTrue(diag["zone_summaries"])
+        self.assertGreater(diag["summary"]["max_sightline"], 0)
+
+        # Zero-monster map must not raise ZeroDivisionError
+        pacifist = generate_wad(MapConfig(game="doom2", size="small", monster_density="none", seed=12))
+        p_diag = pacifist.maps[0].map_data.diagnostics
+        self.assertIn(p_diag["summary"]["grade"], ("A", "B", "C", "D"))
+        self.assertEqual(p_diag["summary"]["total_hp_hard"], 0)
+
+        # Iso heatmap PNG export
+        try:
+            import PIL  # noqa: F401
+        except ImportError:
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            out_png = Path(tmp) / "iso_heat.png"
+            render_iso_png(md, out_png, width=640, height=480, heatmap_mode="combat")
+            self.assertTrue(out_png.is_file())
+            self.assertGreater(out_png.stat().st_size, 1000)
+
 
 if __name__ == "__main__":
     unittest.main()

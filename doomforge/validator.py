@@ -14,11 +14,13 @@ from .map_data import (
     MAX_SIDEDEFS,
     MAX_VERTICES,
     ML_TWO_SIDED,
+    SPECIAL_S1_BRIDGE_RAISE,
     SPECIAL_S1_EXIT,
     SPECIAL_S1_FLOOR_LOWER_LOWEST,
     SPECIAL_SR_LIFT,
     SPECIAL_W1_DOOR_OPEN_STAY,
     SPECIAL_W1_EXIT,
+    SPECIAL_WR_CRUSHER_SLOW,
     SPECIAL_WR_LIFT,
     SPECIAL_WR_TELEPORT,
 )
@@ -27,6 +29,7 @@ from .things_catalog import DOOM2_ONLY_IDS
 from .wad import MAP_LUMP_ORDER, read_wad_directory
 
 MAP_HEADER_RE = re.compile(r"^(MAP\d\d|E[1-4]M[1-9])$")
+UNIVERSAL_SECTOR_SPECIALS: frozenset[int] = frozenset({0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17})
 
 
 @dataclass
@@ -107,10 +110,13 @@ def _validate_map(
     tag_to_sectors: dict[int, list[int]] = {}
     sector_bboxes: list[list[int]] = [[10**9, 10**9, -10**9, -10**9] for _ in range(len(sectors))]
     sector_adj: list[set[int]] = [set() for _ in range(len(sectors))]
+    sector_two_sided_lines: dict[int, list[int]] = {}
 
-    for si, (fl, cl, ftex_b, ctex_b, light, _spec, tag) in enumerate(sectors):
+    for si, (fl, cl, ftex_b, ctex_b, light, spec, tag) in enumerate(sectors):
         if cl < fl:
             report.error(p + f"Sector {si} ceiling ({cl}) < floor ({fl}).")
+        if spec not in UNIVERSAL_SECTOR_SPECIALS:
+            report.error(p + f"Sector {si} uses non-universal special {spec}.")
         ftex = _clean_name(ftex_b)
         ctex = _clean_name(ctex_b)
         if ftex not in known_flats:
@@ -136,8 +142,10 @@ def _validate_map(
     has_exit = False
     tagged_specials = (
         SPECIAL_W1_DOOR_OPEN_STAY,
+        SPECIAL_S1_BRIDGE_RAISE,
         SPECIAL_S1_FLOOR_LOWER_LOWEST,
         SPECIAL_SR_LIFT,
+        SPECIAL_WR_CRUSHER_SLOW,
         SPECIAL_WR_LIFT,
         SPECIAL_WR_TELEPORT,
     )
@@ -177,6 +185,8 @@ def _validate_map(
             b_sid = bs[5]
             sector_adj[f_sid].add(b_sid)
             sector_adj[b_sid].add(f_sid)
+            sector_two_sided_lines.setdefault(f_sid, []).append(li)
+            sector_two_sided_lines.setdefault(b_sid, []).append(li)
             for vid in (v1, v2):
                 vx, vy = verts[vid]
                 bb = sector_bboxes[b_sid]
@@ -202,7 +212,7 @@ def _validate_map(
     if not has_exit:
         report.error(p + "Map has no Exit switch/line special (11 or 52).")
 
-    # Validate Phase 2 tagged mechanics (lifts, teleporters, switch bars, trap closets)
+    # Validate tagged mechanics (lifts, teleporters, switch bars, bridges, crushers, trap closets)
     for li, (_v1, _v2, _flags, special, tag, _fside, _bside) in enumerate(linedefs):
         if special not in tagged_specials:
             continue
@@ -228,6 +238,28 @@ def _validate_map(
                 if not any(sectors[nb][0] < cur_fl for nb in sector_adj[si]):
                     label = "Lift" if special in (SPECIAL_SR_LIFT, SPECIAL_WR_LIFT) else "Switch bar"
                     report.error(p + f"{label} sector {si} (tag {tag}) has no adjacent strictly lower floor.")
+        elif special == SPECIAL_S1_BRIDGE_RAISE:
+            for si in targets:
+                cur_fl = sectors[si][0]
+                if not any(sectors[nb][0] > cur_fl for nb in sector_adj[si]):
+                    report.error(p + f"Bridge sector {si} (tag {tag}) has no adjacent strictly higher floor.")
+                for adj_li in sector_two_sided_lines.get(si, ()):
+                    _av1, _av2, _af, _as, _at, afs, abs_i = linedefs[adj_li]
+                    f_lo = _clean_name(sidedefs[afs][3])
+                    b_lo = _clean_name(sidedefs[abs_i][3])
+                    if (not f_lo or f_lo == "-") or (not b_lo or b_lo == "-"):
+                        report.error(p + f"Bridge sector {si} linedef {adj_li} missing lower texture on rising face.")
+        elif special == SPECIAL_WR_CRUSHER_SLOW:
+            for si in targets:
+                c_fl, c_cl = sectors[si][0], sectors[si][1]
+                if c_cl - c_fl < 88:
+                    report.error(p + f"Crusher sector {si} (tag {tag}) has insufficient headroom ({c_cl - c_fl} < 88).")
+                for adj_li in sector_two_sided_lines.get(si, ()):
+                    _av1, _av2, _af, _as, _at, afs, abs_i = linedefs[adj_li]
+                    f_up = _clean_name(sidedefs[afs][2])
+                    b_up = _clean_name(sidedefs[abs_i][2])
+                    if (not f_up or f_up == "-") or (not b_up or b_up == "-"):
+                        report.error(p + f"Crusher sector {si} linedef {adj_li} missing upper texture on moving face.")
         elif special == SPECIAL_W1_DOOR_OPEN_STAY:
             for si in targets:
                 d_fl, d_cl = sectors[si][0], sectors[si][1]

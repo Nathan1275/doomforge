@@ -312,6 +312,10 @@ class MapConfig:
     include_traps: bool = True
     include_switch_bars: bool = True
     include_setpieces: bool = True
+    include_dynamic_lights: bool = True
+    include_bridges: bool = True
+    include_crushers: bool = True
+    include_parapets: bool = True
     decoration_density: str = "medium"
 
     # Progression & Combat
@@ -448,6 +452,10 @@ class MapConfig:
         if self.health_balance not in HEALTH_BALANCES:
             raise ValueError(f"Unsupported health_balance '{self.health_balance}'.")
         self.wad_title = str(self.wad_title or "DoomForge Generated WAD").strip()
+        self.include_dynamic_lights = bool(self.include_dynamic_lights)
+        self.include_bridges = bool(self.include_bridges)
+        self.include_crushers = bool(self.include_crushers)
+        self.include_parapets = bool(self.include_parapets)
 
         # Normalize map-0 room overrides (accept string keys from JSON cleanly)
         norm_ov: dict[int, RoomOverride] = {}

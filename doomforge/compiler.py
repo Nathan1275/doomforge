@@ -15,10 +15,12 @@ from .map_data import (
     ML_TWO_SIDED,
     SPECIAL_DR_DOOR,
     SPECIAL_NONE,
+    SPECIAL_S1_BRIDGE_RAISE,
     SPECIAL_S1_EXIT,
     SPECIAL_S1_FLOOR_LOWER_LOWEST,
     SPECIAL_SR_LIFT,
     SPECIAL_W1_DOOR_OPEN_STAY,
+    SPECIAL_WR_CRUSHER_SLOW,
     SPECIAL_WR_LIFT,
     SPECIAL_WR_TELEPORT,
     Sidedef,
@@ -82,10 +84,13 @@ def compile_linedefs(
         for a, b in _cell_directed_edges(gx, gy, entry):
             half_edges[(a, b)] = sid
 
-    # Pre-index bar switch back walls by switch_sector_id
+    # Pre-index bar & bridge switch back walls by switch_sector_id
     bar_switches_by_sec: dict[int, list] = defaultdict(list)
     for sb in geom.bars.values():
         bar_switches_by_sec[sb.switch_sector_id].append(sb)
+    bridge_switches_by_sec: dict[int, list] = defaultdict(list)
+    for br in geom.bridges.values():
+        bridge_switches_by_sec[br.switch_sector_id].append(br)
 
     # Step 2: Cancel opposite half-edges belonging to the same sector; keep boundaries
     raw_lines: list[dict] = []
@@ -122,6 +127,12 @@ def compile_linedefs(
             b_is_lift = b_sid in geom.lifts
             f_is_bar = f_sid in geom.bars
             b_is_bar = b_sid in geom.bars
+            f_is_bridge = f_sid in geom.bridges
+            b_is_bridge = b_sid in geom.bridges
+            f_is_crusher = f_sid in geom.crushers
+            b_is_crusher = b_sid in geom.crushers
+            f_is_ctrig = f_sid in geom.crusher_triggers
+            b_is_ctrig = b_sid in geom.crusher_triggers
             f_is_tp = f_sid in geom.teleporters
             b_is_tp = b_sid in geom.teleporters
             f_is_trap_door = f_sid in geom.trap_doors
@@ -159,6 +170,19 @@ def compile_linedefs(
             elif f_is_bar ^ b_is_bar:
                 flags |= ML_LOWER_UNPEGGED
                 kind = "bar"
+            elif f_is_bridge ^ b_is_bridge:
+                kind = "bridge"
+            elif f_is_crusher ^ b_is_crusher:
+                kind = "crusher"
+            elif f_is_ctrig ^ b_is_ctrig:
+                # Crusher trigger line: ALWAYS orient FRONT = corridor, BACK = crusher_trig!
+                if f_is_ctrig:
+                    va, vb = b, a
+                    f_sid, b_sid = back_sec_id, front_sec_id
+                c_info = geom.crusher_triggers[b_sid]
+                special = SPECIAL_WR_CRUSHER_SLOW
+                tag = c_info.tag
+                kind = "crusher_trigger"
             elif f_is_tp ^ b_is_tp:
                 # Teleporter line: ALWAYS orient FRONT = room, BACK = teleporter pad!
                 if f_is_tp:
@@ -200,11 +224,13 @@ def compile_linedefs(
                 "is_exit_sign": ((va, vb) in exit_sign_set) or ((vb, va) in exit_sign_set),
                 "is_exit_switch": False,
                 "is_bar_switch": False,
+                "is_bridge_switch": False,
             })
         else:
             visited.add((a, b))
             is_exit_sw = False
             is_bar_sw = False
+            is_bridge_sw = False
             special = SPECIAL_NONE
             tag = 0
             kind = "wall"
@@ -223,6 +249,14 @@ def compile_linedefs(
                         tag = sb.tag
                         kind = "bar_switch"
                         break
+            if not is_exit_sw and not is_bar_sw and front_sec_id in bridge_switches_by_sec:
+                for br in bridge_switches_by_sec[front_sec_id]:
+                    if _segment_on_edge_list(a, b, br.switch_back_edges):
+                        is_bridge_sw = True
+                        special = SPECIAL_S1_BRIDGE_RAISE
+                        tag = br.tag
+                        kind = "bridge_switch"
+                        break
 
             raw_lines.append({
                 "a": a,
@@ -237,6 +271,7 @@ def compile_linedefs(
                 "is_exit_sign": False,
                 "is_exit_switch": is_exit_sw,
                 "is_bar_switch": is_bar_sw,
+                "is_bridge_switch": is_bridge_sw,
             })
 
     # Step 3: Assign initial textures per line (before collinear merge so textures match cleanly)
@@ -351,7 +386,7 @@ def _assign_initial_textures(ln: dict, geom: BuiltGeometry) -> None:
         # 1-sided wall
         if ln["is_exit_switch"]:
             ln["f_mid"] = f_theme.switch_exit
-        elif ln["is_bar_switch"]:
+        elif ln["is_bar_switch"] or ln["is_bridge_switch"]:
             ln["f_mid"] = f_theme.switch_decor
         elif ln["f_sec"] in geom.doors:
             d_info = geom.doors[ln["f_sec"]]
@@ -371,6 +406,9 @@ def _assign_initial_textures(ln: dict, geom: BuiltGeometry) -> None:
             ln["f_mid"] = f_theme.support_tex
             ln["flags"] |= ML_LOWER_UNPEGGED
         elif ln["f_sec"] in geom.bars:
+            ln["f_mid"] = f_theme.support_tex
+            ln["flags"] |= ML_LOWER_UNPEGGED
+        elif ln["f_sec"] in geom.crushers:
             ln["f_mid"] = f_theme.support_tex
             ln["flags"] |= ML_LOWER_UNPEGGED
         else:
@@ -423,6 +461,28 @@ def _assign_initial_textures(ln: dict, geom: BuiltGeometry) -> None:
                 ln["f_upper"] = f_theme.trim_upper
             elif b_sec.ceil_h > f_sec.ceil_h:
                 ln["b_upper"] = b_theme.trim_upper
+        return
+
+    if ln["kind"] == "bridge":
+        br_t = b_theme.step_tex if ln["b_sec"] in geom.bridges else f_theme.step_tex
+        ln["f_lower"] = br_t
+        ln["b_lower"] = br_t
+        both_sky = (f_sec.ceil_tex == SKY_FLAT and b_sec.ceil_tex == SKY_FLAT)
+        if not both_sky:
+            if f_sec.ceil_h > b_sec.ceil_h:
+                ln["f_upper"] = f_theme.trim_upper
+            elif b_sec.ceil_h > f_sec.ceil_h:
+                ln["b_upper"] = b_theme.trim_upper
+        return
+
+    if ln["kind"] == "crusher":
+        cr_t = b_theme.support_tex if ln["b_sec"] in geom.crushers else f_theme.support_tex
+        ln["f_upper"] = cr_t
+        ln["b_upper"] = cr_t
+        if b_sec.floor_h > f_sec.floor_h:
+            ln["f_lower"] = f_theme.step_tex
+        elif f_sec.floor_h > b_sec.floor_h:
+            ln["b_lower"] = b_theme.step_tex
         return
 
     # Exit sign header lintel
@@ -505,6 +565,7 @@ def _merge_attr_key(ln: dict) -> tuple:
         ln["b_mid"],
         ln["is_exit_switch"],
         ln["is_bar_switch"],
+        ln["is_bridge_switch"],
     )
 
 
@@ -534,7 +595,14 @@ def _merge_collinear(lines: list[dict]) -> list[dict]:
                 keep_i, drop_i = i2, i1
             else:
                 continue
-            if first["is_exit_switch"] or second["is_exit_switch"] or first["is_bar_switch"] or second["is_bar_switch"]:
+            if (
+                first["is_exit_switch"]
+                or second["is_exit_switch"]
+                or first["is_bar_switch"]
+                or second["is_bar_switch"]
+                or first["is_bridge_switch"]
+                or second["is_bridge_switch"]
+            ):
                 continue
             if _merge_attr_key(first) != _merge_attr_key(second):
                 continue

@@ -11,6 +11,7 @@ from .campaign import MapSlotPlan, generate_mapinfo, generate_umapinfo, resolve_
 from .compiler import compile_linedefs
 from .config import MapConfig, canonical_edge_key
 from .corridors import assign_room_elevations, route_corridors
+from .diagnostics import analyze_map
 from .entities import populate_entities
 from .geometry import build_geometry
 from .iso_view import extract_iso_polys
@@ -149,6 +150,8 @@ def generate_map(config: MapConfig, map_index: int = 0) -> GeneratedMap:
         teleporter_links=geom.teleporter_links,
         switch_bar_links=geom.switch_bar_links,
         trap_markers=geom.trap_markers,
+        bridge_links=geom.bridge_links,
+        crusher_markers=geom.crusher_markers,
         progression_flow=compute_progression_flow(plan),
         corridor_meta=_build_corridor_meta(corridors, rooms_by_id, plan.edge_warnings),
         iso_polys=extract_iso_polys(geom, corridors=corridors),
@@ -192,9 +195,14 @@ def generate_map(config: MapConfig, map_index: int = 0) -> GeneratedMap:
         traps=len(geom.traps),
         switch_bars=len(geom.bars),
         setpieces=geom.setpiece_count,
+        dynamic_lights=geom.dynamic_light_count,
+        bridges=len(geom.bridges),
+        crushers=len(geom.crushers),
+        parapets=geom.parapet_count,
         estimated_minutes=est_minutes,
         warnings=list(plan.edge_warnings.values()),
     )
+    map_data.diagnostics = analyze_map(map_data)
 
     return GeneratedMap(map_data=map_data, bsp=bsp)
 

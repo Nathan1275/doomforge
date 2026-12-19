@@ -195,8 +195,26 @@ def iso_project(
     return (sx, sy, -ry)
 
 
-def _poly_base_color(poly: dict[str, Any], room_roles: dict[int, str]) -> str:
+def _poly_base_color(
+    poly: dict[str, Any],
+    room_roles: dict[int, str],
+    heatmap_mode: str = "off",
+    room_metrics: dict[int, dict[str, Any]] | None = None,
+) -> str:
     role = poly.get("role", "room")
+    if role == "crusher":
+        return "#e63946"
+    if role == "bridge":
+        return "#2a9d8f"
+    if role == "parapet":
+        return "#6c7a89"
+    if role == "tripwire":
+        return "#ff6b35"
+    if heatmap_mode in ("combat", "resources") and room_metrics and role not in ("corridor", "door", "bar", "lift"):
+        rid = int(poly.get("room_id", -1))
+        rm_m = room_metrics.get(rid)
+        if rm_m is not None:
+            return str(rm_m["heat_color"] if heatmap_mode == "combat" else rm_m["resource_color"])
     t = get_theme(poly.get("theme_name", "techbase"))
     if role == "hazard":
         return t.preview_hazard
@@ -266,6 +284,7 @@ def draw_iso_canvas(
     show_monsters: bool = True,
     show_items: bool = True,
     show_secrets: bool = True,
+    heatmap_mode: str = "off",
     ui_font: str = "DejaVu Sans",
     mono_font: str = "DejaVu Sans Mono",
 ) -> list[tuple[str, Any, list[tuple[float, float]]]]:
@@ -288,6 +307,7 @@ def draw_iso_canvas(
 
     pinned = pinned_room_ids or set()
     room_roles = {rm.room_id: rm.role for rm in map_data.rooms}
+    room_metrics = (map_data.diagnostics or {}).get("room_metrics", {})
     base_z = min((int(p["floor_h"]) for p in polys), default=0) - 24
 
     def proj(x: float, y: float, z: float) -> tuple[float, float, float]:
@@ -334,7 +354,7 @@ def draw_iso_canvas(
         rid = int(p.get("room_id", -1))
 
         # Light-modulated base color
-        base_col = _poly_base_color(p, room_roles)
+        base_col = _poly_base_color(p, room_roles, heatmap_mode=heatmap_mode, room_metrics=room_metrics)
         light_f = 0.65 + (max(80, min(255, int(p.get("light", 160)))) / 255.0) * 0.62
         top_col = _shade_hex(base_col, light_f)
         side_col_a = _shade_hex(base_col, light_f * 0.62)
@@ -536,11 +556,14 @@ def draw_iso_canvas(
             )
 
     # Compact HUD badge in top-left corner
-    canvas.create_rectangle(10, 10, 212, 34, fill="#131720", outline="#2c3342", width=1)
     mode_tag = "Cutaway" if cutaway else "Full Walls"
+    hm_tag = f"  •  {heatmap_mode.title()} Heat" if heatmap_mode in ("combat", "resources") else ""
+    hud_txt = f"ISO 3D  •  {int(round(angle_deg)) % 360}°  •  {mode_tag}{hm_tag}"
+    hud_w = max(212, len(hud_txt) * 7 + 26)
+    canvas.create_rectangle(10, 10, 10 + hud_w, 34, fill="#131720", outline="#2c3342", width=1)
     canvas.create_text(
         18, 22, anchor="w",
-        text=f"ISO 3D  •  {int(round(angle_deg)) % 360}°  •  {mode_tag}",
+        text=hud_txt,
         fill="#f2b84b",
         font=(mono_font, 8, "bold"),
     )
@@ -557,6 +580,7 @@ def render_iso_png(
     angle_deg: float = 35.0,
     cutaway: bool = True,
     show_flow: bool = False,
+    heatmap_mode: str = "off",
 ) -> Path:
     """Render a crisp 3D isometric elevation preview PNG using Pillow."""
     from PIL import Image, ImageDraw
@@ -582,6 +606,7 @@ def render_iso_png(
     z_scale = 0.90
     base_z = min((int(p["floor_h"]) for p in polys), default=0) - 24
     room_roles = {rm.room_id: rm.role for rm in map_data.rooms}
+    room_metrics = (map_data.diagnostics or {}).get("room_metrics", {})
 
     def proj(x: float, y: float, z: float) -> tuple[float, float, float]:
         dx = x - cx_w
@@ -598,7 +623,7 @@ def render_iso_png(
         fh = int(p["floor_h"])
         cl = int(p["ceil_h"])
         role = p.get("role", "room")
-        base_col = _poly_base_color(p, room_roles)
+        base_col = _poly_base_color(p, room_roles, heatmap_mode=heatmap_mode, room_metrics=room_metrics)
         light_f = 0.65 + (max(80, min(255, int(p.get("light", 160)))) / 255.0) * 0.62
         top_col = _shade_hex(base_col, light_f)
         side_a = _shade_hex(base_col, light_f * 0.62)

@@ -28,12 +28,14 @@ SPECIAL_NONE = 0
 SPECIAL_DR_DOOR = 1                 # DR Door Open Wait Close (also monsters)
 SPECIAL_W1_DOOR_OPEN_STAY = 2       # W1 Door Open Stay (ambush trap closets)
 SPECIAL_S1_EXIT = 11                # S1 Exit Level
+SPECIAL_S1_BRIDGE_RAISE = 20        # S1 Floor Raise to Next Higher Floor (changes texture)
 SPECIAL_S1_FLOOR_LOWER_LOWEST = 23  # S1 Floor Lower to Lowest Floor (switch bars)
 SPECIAL_DR_BLUE_DOOR = 26           # DR Door (Blue) Open Wait Close
 SPECIAL_DR_YELLOW_DOOR = 27         # DR Door (Yellow) Open Wait Close
 SPECIAL_DR_RED_DOOR = 28            # DR Door (Red) Open Wait Close
 SPECIAL_W1_EXIT = 52                # W1 Exit Level
 SPECIAL_SR_LIFT = 62                # SR Lift Lower Wait Raise
+SPECIAL_WR_CRUSHER_SLOW = 73        # WR Crusher Start with Slow Damage
 SPECIAL_WR_LIFT = 88                # WR Lift Lower Wait Raise
 SPECIAL_WR_TELEPORT = 97            # WR Teleport
 
@@ -208,6 +210,10 @@ class GenerationStats:
     traps: int = 0
     switch_bars: int = 0
     setpieces: int = 0
+    dynamic_lights: int = 0
+    bridges: int = 0
+    crushers: int = 0
+    parapets: int = 0
     estimated_minutes: float = 0.0
     warnings: list[str] = field(default_factory=list)
 
@@ -222,6 +228,10 @@ class GenerationStats:
             mech_parts.append(f"Traps:{self.traps}")
         if self.switch_bars:
             mech_parts.append(f"Bars:{self.switch_bars}")
+        if self.bridges:
+            mech_parts.append(f"Brg:{self.bridges}")
+        if self.crushers:
+            mech_parts.append(f"Cru:{self.crushers}")
         if self.setpieces:
             mech_parts.append(f"Set:{self.setpieces}")
         mech_str = f" | {' '.join(mech_parts)}" if mech_parts else ""
@@ -252,6 +262,9 @@ class MapData:
     teleporter_links: list[dict[str, Any]] = field(default_factory=list)
     switch_bar_links: list[dict[str, Any]] = field(default_factory=list)
     trap_markers: list[dict[str, Any]] = field(default_factory=list)
+    bridge_links: list[dict[str, Any]] = field(default_factory=list)
+    crusher_markers: list[dict[str, Any]] = field(default_factory=list)
+    diagnostics: dict[str, Any] = field(default_factory=dict)
     progression_flow: dict[str, Any] = field(default_factory=dict)
     corridor_meta: list[dict[str, Any]] = field(default_factory=list)
     iso_polys: list[dict[str, Any]] = field(default_factory=list)
