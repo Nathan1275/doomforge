@@ -515,6 +515,9 @@ class DoomForgeApp:
             "include_bridges": tk.BooleanVar(value=self.config.include_bridges),
             "include_crushers": tk.BooleanVar(value=self.config.include_crushers),
             "include_parapets": tk.BooleanVar(value=self.config.include_parapets),
+            "include_sound_blocking": tk.BooleanVar(value=self.config.include_sound_blocking),
+            "include_shaped_rooms": tk.BooleanVar(value=self.config.include_shaped_rooms),
+            "include_boss_arena": tk.BooleanVar(value=self.config.include_boss_arena),
             "key_count": tk.IntVar(value=self.config.key_count),
             "secret_count": tk.IntVar(value=self.config.secret_count),
             "monster_density": tk.StringVar(value=self.config.monster_density),
@@ -990,7 +993,9 @@ class DoomForgeApp:
         r = self._add_check(f, "Interior Symmetrical Pillars", "include_pillars", r)
         r = self._add_check(f, "45° Octagonal Room Chamfers", "include_octagons", r)
         r = self._add_check(f, "Outdoor Sky Battlements / Parapets", "include_parapets", r)
+        r = self._add_check(f, "Shaped Rooms (L/T Cutout Silhouettes)", "include_shaped_rooms", r)
         r = self._add_check(f, "Dynamic Lighting (Flicker / Blink / Glow)", "include_dynamic_lights", r)
+        r = self._add_check(f, "Sound Blocking & Ambush Staging", "include_sound_blocking", r)
 
         r = self._add_section(f, "Interactive Mechanics & Setpieces", r)
         r = self._add_check(f, "Corridor Lifts / Elevators", "include_lifts", r)
@@ -999,6 +1004,7 @@ class DoomForgeApp:
         r = self._add_check(f, "Switch-Operated Security Bars", "include_switch_bars", r)
         r = self._add_check(f, "Switch-Raised Hazard Bridges (S1 20)", "include_bridges", r)
         r = self._add_check(f, "Corridor Crushing Ceiling Traps (WR 73)", "include_crushers", r)
+        r = self._add_check(f, "Boss Arena Finale Setpiece", "include_boss_arena", r)
         r = self._add_check(f, "Setpiece Rooms (Arenas, Towers, Bridges)", "include_setpieces", r)
 
         ttk.Label(
@@ -1499,8 +1505,16 @@ class DoomForgeApp:
             self._insp_octagon_var.set(rm.is_octagon)
 
             self._insp_outdoor_chk.configure(state="disabled" if rm.role in ("secret", "spiral_tower") else "normal")
-            self._insp_pillars_chk.configure(state="disabled" if rm.role in ("secret", "spiral_tower", "nukage_bridge") else "normal")
-            self._insp_octagon_chk.configure(state="disabled" if rm.role in ("secret", "spiral_tower", "nukage_bridge", "computer_lab") else "normal")
+            self._insp_pillars_chk.configure(
+                state="disabled"
+                if (rm.is_boss_arena or rm.role in ("secret", "spiral_tower", "nukage_bridge", "overlook_hall", "boss_arena"))
+                else "normal"
+            )
+            self._insp_octagon_chk.configure(
+                state="disabled"
+                if (rm.is_boss_arena or rm.role in ("secret", "spiral_tower", "nukage_bridge", "computer_lab", "overlook_hall", "boss_arena"))
+                else "normal"
+            )
         finally:
             self._inspector_loading = False
 
@@ -2568,6 +2582,10 @@ class DoomForgeApp:
             return "#2c463d"
         if rm.role == "computer_lab":
             return "#2c3c54"
+        if rm.role == "overlook_hall":
+            return "#33475e"
+        if rm.role == "boss_arena" or rm.is_boss_arena:
+            return "#522129"
         if rm.is_outdoor:
             return t.preview_outdoor
         if rm.has_hazard:
@@ -2677,12 +2695,17 @@ class DoomForgeApp:
                     x0, y0 = self._w2s(rm.x0, rm.y0)
                     x1, y1 = self._w2s(rm.x1, rm.y1)
                     c.create_rectangle(x0, y1, x1, y0, fill=fill_col, outline="")
+                for rx0, ry0, rx1, ry1 in rm.cutout_rects:
+                    cx0, cy0 = self._w2s(rx0, ry0)
+                    cx1, cy1 = self._w2s(rx1, ry1)
+                    c.create_rectangle(cx0, cy1, cx1, cy0, fill=BG_CANVAS, outline="")
                 if self._zoom >= 0.08:
                     cx, cy = self._w2s(rm.cx, rm.cy)
                     _, top_y = self._w2s(rm.cx, rm.y1)
-                    is_key_room = rm.role in (
+                    is_key_room = rm.is_boss_arena or rm.role in (
                         "start", "exit", "key_shrine", "secret",
                         "tiered_arena", "spiral_tower", "nukage_bridge", "computer_lab",
+                        "overlook_hall", "boss_arena",
                     )
                     label = rm.name if (is_key_room or rm.room_id == self.selected_room_id or self._zoom >= 0.24) else ""
                     if label:
@@ -3042,6 +3065,10 @@ class DoomForgeApp:
                 x0, y0 = pt(rm.x0, rm.y0)
                 x1, y1 = pt(rm.x1, rm.y1)
                 draw.rectangle([x0, y1, x1, y0], fill=fill_col)
+            for rx0, ry0, rx1, ry1 in rm.cutout_rects:
+                cx0, cy0 = pt(rx0, ry0)
+                cx1, cy1 = pt(rx1, ry1)
+                draw.rectangle([cx0, cy1, cx1, cy0], fill=BG_CANVAS)
 
         for ld in md.linedefs:
             a, b = md.vertices[ld.v1], md.vertices[ld.v2]

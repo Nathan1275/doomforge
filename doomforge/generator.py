@@ -16,7 +16,7 @@ from .entities import populate_entities
 from .geometry import build_geometry
 from .iso_view import extract_iso_polys
 from .layout import compute_progression_flow, generate_layout
-from .map_data import GenerationStats, MICRO_CELL, MapData
+from .map_data import GenerationStats, MICRO_CELL, ML_SOUNDBLOCK, MTF_AMBUSH, MapData
 from .prefabs import BUILTIN_PREFAB_NAMES, prefab_from_dict, register_custom_prefab
 from .themes import BUILTIN_THEME_NAMES, register_custom_theme, theme_from_dict
 from .wad import serialize_pwad, write_pwad
@@ -113,6 +113,7 @@ def generate_map(config: MapConfig, map_index: int = 0) -> GeneratedMap:
     plan = generate_layout(
         slot_cfg, layout_rng, detail_rng=detail_rng,
         room_overrides=room_ov, edge_overrides=edge_ov,
+        map_index=map_index,
     )
 
     # 2. Elevations, corridor routing, flat doors, <=16-step stairs, lifts, lookout windows
@@ -169,6 +170,8 @@ def generate_map(config: MapConfig, map_index: int = 0) -> GeneratedMap:
 
     non_secret_rooms = sum(1 for r in plan.rooms if r.role != "secret")
     est_minutes = max(1.0, round(non_secret_rooms * 0.45 + m_med * 0.06 + len(plan.keys_placed) * 0.8, 1))
+    soundblock_lines = sum(1 for ld in map_data.linedefs if ld.flags & ML_SOUNDBLOCK)
+    ambush_monsters = sum(1 for th in map_data.things if th.flags & MTF_AMBUSH)
     map_data.stats = GenerationStats(
         slot=slot,
         seed=slot_cfg.seed,
@@ -199,6 +202,11 @@ def generate_map(config: MapConfig, map_index: int = 0) -> GeneratedMap:
         bridges=len(geom.bridges),
         crushers=len(geom.crushers),
         parapets=geom.parapet_count,
+        soundblock_lines=soundblock_lines,
+        ambush_monsters=ambush_monsters,
+        shaped_rooms=geom.shaped_room_count,
+        overlooks=geom.overlook_count,
+        boss_arenas=geom.boss_arena_count,
         estimated_minutes=est_minutes,
         warnings=list(plan.edge_warnings.values()),
     )

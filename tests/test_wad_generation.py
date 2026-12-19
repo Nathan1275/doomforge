@@ -939,6 +939,111 @@ class TestWadGeneration(unittest.TestCase):
             self.assertGreater(sheet_default.stat().st_size, 20_000)
             self.assertGreater(sheet_heat.stat().st_size, 20_000)
 
+    def test_phase7_soundblock_ambush_shapes_overlooks_and_boss_arena(self) -> None:
+        """Verify Phase 7 sound blocking, ambush staging, L/T cutouts, overlook halls, boss arenas, and disable flags."""
+        from doomforge.config import RoomOverride
+        from doomforge.map_data import ML_SOUNDBLOCK, MTF_AMBUSH
+        from doomforge.things_catalog import get_thing_def
+
+        # 1. Doom II large rich boss map
+        boss_cfg = MapConfig(
+            game="doom2",
+            size="large",
+            verticality="high",
+            room_detail="rich",
+            monster_tier="boss",
+            allow_cyber_spider=True,
+            seed=42,
+        )
+        boss_wad = generate_wad(boss_cfg)
+        rep = validate_wad(boss_wad.wad_bytes, game="doom2")
+        self.assertTrue(rep.ok, rep.errors)
+        md = boss_wad.maps[0].map_data
+        st = md.stats
+        self.assertGreater(st.soundblock_lines, 0)
+        self.assertGreater(st.ambush_monsters, 0)
+        self.assertGreater(st.boss_arenas, 0)
+        self.assertTrue(any(ld.flags & ML_SOUNDBLOCK for ld in md.linedefs))
+        self.assertTrue(any(th.flags & MTF_AMBUSH for th in md.things))
+        self.assertTrue(any(rm.is_boss_arena or rm.role == "boss_arena" for rm in md.rooms))
+        self.assertTrue(any(sec.role == "boss_dais" for sec in md.sectors))
+        # Boss arena ceiling height >= 224 above floor
+        for rm in md.rooms:
+            if rm.is_boss_arena or rm.role == "boss_arena":
+                self.assertGreaterEqual(rm.ceil_h - rm.floor_h, 224)
+            if rm.cutout_rects:
+                self.assertLess(rm.effective_area_units, rm.area_units)
+
+        # Verify shaped rooms appear across a small seed sweep
+        shaped_seen = st.shaped_rooms > 0
+        if not shaped_seen:
+            for sd in (7, 19, 33, 55, 88):
+                sw = generate_wad(MapConfig(game="doom2", size="large", room_detail="rich", seed=sd))
+                if sw.maps[0].map_data.stats.shaped_rooms > 0:
+                    shaped_seen = True
+                    break
+        self.assertTrue(shaped_seen, "Expected at least one L/T-shaped room across large rich seeds.")
+
+        # 2. 2-map campaign finale auto-promotes boss arena on MAP02
+        camp_cfg = MapConfig(game="doom2", map_count=2, size="large", room_detail="rich", seed=21)
+        camp_cfg.campaign.enabled = True
+        camp_wad = generate_wad(camp_cfg)
+        self.assertTrue(validate_wad(camp_wad.wad_bytes, game="doom2").ok)
+        m2_rooms = camp_wad.maps[1].map_data.rooms
+        self.assertTrue(any(rm.is_boss_arena or rm.role == "boss_arena" for rm in m2_rooms))
+
+        # 3. Explicit RoomOverride to overlook_hall
+        ov_base = generate_wad(MapConfig(game="doom2", size="large", verticality="high", room_detail="rich", seed=42))
+        ov_target = next(
+            r for r in ov_base.maps[0].map_data.rooms
+            if r.role not in ("start", "exit", "secret", "key_shrine")
+            and r.width_cells >= 14 and r.height_cells >= 14
+        )
+        ov_cfg = MapConfig(game="doom2", size="large", verticality="high", room_detail="rich", seed=42)
+        ov_cfg.set_room_override(0, RoomOverride(room_id=ov_target.room_id, role="overlook_hall"))
+        ov_wad = generate_wad(ov_cfg)
+        self.assertTrue(validate_wad(ov_wad.wad_bytes, game="doom2").ok)
+        ov_md = ov_wad.maps[0].map_data
+        ov_rm = next(r for r in ov_md.rooms if r.room_id == ov_target.room_id)
+        self.assertEqual(ov_rm.role, "overlook_hall")
+        if ov_md.stats.overlooks > 0:
+            self.assertTrue(any(sec.role == "balcony" and sec.room_id == ov_target.room_id for sec in ov_md.sectors))
+            self.assertGreaterEqual(ov_rm.ceil_h - ov_rm.floor_h, 192)
+
+        # 4. Zero AABB overlaps across boss map things
+        placed = []
+        for th in md.things:
+            td = get_thing_def(th.type_id)
+            if td is None or td.category != "monster":
+                continue
+            for px, py, pr in placed:
+                self.assertFalse(
+                    abs(th.x - px) < td.radius + pr and abs(th.y - py) < td.radius + pr,
+                    f"Overlapping things at ({th.x},{th.y}) and ({px},{py})",
+                )
+            placed.append((th.x, th.y, td.radius))
+
+        # 5. All 3 Phase 7 disable flags zero out their features
+        off_cfg = MapConfig(
+            game="doom2",
+            size="large",
+            verticality="high",
+            room_detail="rich",
+            monster_tier="boss",
+            allow_cyber_spider=True,
+            seed=42,
+            include_sound_blocking=False,
+            include_shaped_rooms=False,
+            include_boss_arena=False,
+        )
+        off_wad = generate_wad(off_cfg)
+        self.assertTrue(validate_wad(off_wad.wad_bytes, game="doom2").ok)
+        off_st = off_wad.maps[0].map_data.stats
+        self.assertEqual(off_st.soundblock_lines, 0)
+        self.assertEqual(off_st.ambush_monsters, 0)
+        self.assertEqual(off_st.shaped_rooms, 0)
+        self.assertEqual(off_st.boss_arenas, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -87,7 +87,7 @@ def analyze_map(map_data: MapData) -> dict[str, Any]:
 
     room_metrics: dict[int, dict[str, Any]] = {}
     for rm in rooms:
-        area_sq_k = rm.area_units / 65536.0
+        area_sq_k = rm.effective_area_units / 65536.0
         room_metrics[rm.room_id] = {
             "room_id": rm.room_id,
             "name": rm.name,

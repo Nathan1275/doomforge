@@ -72,6 +72,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-bridges", action="store_true", help="Disable switch-raised hazard bridges.")
     p.add_argument("--no-crushers", action="store_true", help="Disable corridor crushing ceiling traps.")
     p.add_argument("--no-parapets", action="store_true", help="Disable sky courtyard battlements/parapets.")
+    p.add_argument("--no-sound-blocking", action="store_true", help="Disable smart ML_SOUNDBLOCK and ambush staging.")
+    p.add_argument("--no-shaped-rooms", action="store_true", help="Disable L-shaped and T-shaped room cutouts.")
+    p.add_argument("--no-boss-arena", action="store_true", help="Disable dedicated boss arena finale setpieces.")
     p.add_argument("--no-barrels", action="store_true", help="Disable explosive barrels.")
     p.add_argument("--allow-boss", action="store_true", help="Allow Cyberdemons & Spider Masterminds.")
     p.add_argument("--campaign", action="store_true", help="Enable campaign progression with UMAPINFO & MAPINFO lumps.")
@@ -137,6 +140,12 @@ def main(argv: list[str] | None = None) -> int:
         cfg.include_crushers = False
     if args.no_parapets:
         cfg.include_parapets = False
+    if args.no_sound_blocking:
+        cfg.include_sound_blocking = False
+    if args.no_shaped_rooms:
+        cfg.include_shaped_rooms = False
+    if args.no_boss_arena:
+        cfg.include_boss_arena = False
     if args.no_barrels:
         cfg.include_barrels = False
     if args.allow_boss:

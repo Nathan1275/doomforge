@@ -11,6 +11,7 @@ from .geometry import BuiltGeometry
 from .layout import LayoutPlan
 from .map_data import (
     MICRO_CELL,
+    MTF_AMBUSH,
     MTF_EASY,
     MTF_HARD,
     MTF_MEDIUM,
@@ -335,11 +336,25 @@ def _place_monsters(
     huge_bosses_placed = 0
     archviles_placed = 0
 
-    def _spawn_one(r: RoomMeta, tdef: Any, flags: int) -> bool:
+    def _spawn_one(
+        r: RoomMeta,
+        tdef: Any,
+        flags: int,
+        *,
+        preferred_pos: tuple[int, int] | None = None,
+    ) -> bool:
         nonlocal total_hp_hard, c_easy, c_med, c_hard
         if r.ceil_h - r.floor_h < tdef.height + 16:
             return False
-        pos = _random_spot_in_room(r, tracker, tdef.radius, rng, attempts=24)
+        pos: tuple[int, int] | None = None
+        if preferred_pos is not None:
+            for ox, oy in ((0, 0), (16, 0), (-16, 0), (0, 16), (0, -16), (32, 0), (-32, 0)):
+                cand = (preferred_pos[0] + ox, preferred_pos[1] + oy)
+                if tracker.is_clear(cand[0], cand[1], tdef.radius):
+                    pos = cand
+                    break
+        if pos is None:
+            pos = _random_spot_in_room(r, tracker, tdef.radius, rng, attempts=24)
         if pos is None:
             return False
         ang = _angle_deg(pos, start_pt)
@@ -357,28 +372,58 @@ def _place_monsters(
             zone_hp_hard[r.zone] = zone_hp_hard.get(r.zone, 0) + tdef.hp
         return True
 
-    # Guarantee 1 showcase boss in the biggest late arena/exit when explicitly enabled
+    def _random_spot_in_cells(
+        cell_set: set[tuple[int, int]],
+        radius: int,
+        attempts: int = 24,
+    ) -> tuple[int, int] | None:
+        if not cell_set:
+            return None
+        clist = list(cell_set)
+        for _ in range(attempts):
+            gx, gy = rng.choice(clist)
+            px = gx * MICRO_CELL + MICRO_CELL // 2
+            py = gy * MICRO_CELL + MICRO_CELL // 2
+            if tracker.is_clear(px, py, radius):
+                return (px, py)
+        return None
+
+    # Guarantee 1 showcase boss in the boss arena or biggest late arena/exit when explicitly enabled
     showcase_room_id: int | None = None
     if max_huge_bosses > 0 and config.monster_tier == "boss":
         cands = [
             r for r in non_secret_rooms
             if r.width_cells >= 14 and r.height_cells >= 14
-            and (r.zone >= max(1, max_zone - 1) or r.role in ("arena", "tiered_arena", "exit"))
+            and (
+                r.role == "boss_arena"
+                or r.is_boss_arena
+                or r.zone >= max(1, max_zone - 1)
+                or r.role in ("arena", "tiered_arena", "exit")
+            )
         ]
         if cands:
-            cands.sort(key=lambda r: (1 if r.role in ("arena", "tiered_arena", "exit") else 0, r.zone, r.area_units), reverse=True)
+            cands.sort(
+                key=lambda r: (
+                    2 if (r.role == "boss_arena" or r.is_boss_arena) else (1 if r.role in ("arena", "tiered_arena", "exit") else 0),
+                    r.zone,
+                    r.area_units,
+                ),
+                reverse=True,
+            )
             showcase_room_id = cands[0].room_id
 
     for r in plan.rooms:
         if r.role in ("start", "secret"):
             continue
-        tiles = r.area_units / (64.0 * 64.0)
+        tiles = r.effective_area_units / (64.0 * 64.0)
         base_count = max(1, int(round(tiles * 0.08 * density_mult)))
-        if r.role in ("arena", "hub", "key_shrine", "exit"):
+        if r.role == "boss_arena" or r.is_boss_arena:
+            base_count = max(3, int(round(base_count * 1.55)))
+        elif r.role in ("arena", "hub", "key_shrine", "exit"):
             base_count = max(2, int(round(base_count * 1.45)))
         elif r.role == "tiered_arena":
             base_count = max(2, int(round(base_count * 1.40)))
-        elif r.role in ("nukage_bridge", "spiral_tower"):
+        elif r.role in ("nukage_bridge", "spiral_tower", "overlook_hall"):
             base_count = max(2, int(round(base_count * 1.15)))
         if config.monster_density == "slaughter":
             base_count = min(22, max(6, int(round(base_count * 1.2))))
@@ -420,11 +465,16 @@ def _place_monsters(
             and huge_bosses_placed < max_huge_bosses
             and r.width_cells >= 14
             and r.height_cells >= 14
-            and (r.zone >= max(1, max_zone - 1) or r.role in ("arena", "tiered_arena", "exit"))
+            and (
+                r.role == "boss_arena"
+                or r.is_boss_arena
+                or r.zone >= max(1, max_zone - 1)
+                or r.role in ("arena", "tiered_arena", "exit")
+            )
         )
 
         # Optionally place showcase or rolled huge boss first while the room is open
-        if room_boss_eligible and (r.room_id == showcase_room_id or rng.random() < 0.20):
+        if room_boss_eligible and (r.room_id == showcase_room_id or r.role == "boss_arena" or r.is_boss_arena or rng.random() < 0.20):
             fit_bosses = [
                 b for b in boss_pool
                 if (b.type_id != 7 or (r.width_cells >= 18 and r.height_cells >= 18))
@@ -432,12 +482,46 @@ def _place_monsters(
             ]
             if fit_bosses:
                 bdef = rng.choice(fit_bosses)
-                b_flags = MTF_EASY | MTF_MEDIUM | MTF_HARD if base_count <= 2 else MTF_MEDIUM | MTF_HARD
-                if _spawn_one(r, bdef, b_flags):
+                b_flags = MTF_EASY | MTF_MEDIUM | MTF_HARD if (base_count <= 2 or r.role == "boss_arena" or r.is_boss_arena) else MTF_MEDIUM | MTF_HARD
+                dais_pos = geom.boss_dais_pos.get(r.room_id)
+                if _spawn_one(r, bdef, b_flags, preferred_pos=dais_pos):
                     placed_boss_in_room = True
                     huge_bosses_placed += 1
 
-        start_idx = 1 if placed_boss_in_room else 0
+        # Overlook hall balcony snipers (ranged, ambush-flagged when sound blocking enabled)
+        bal_cells = geom.balcony_cells.get(r.room_id)
+        bal_snipers_placed = 0
+        if bal_cells:
+            ranged_ids = {3004, 9, 65, 3001, 69, 3003, 3005, 66}
+            sniper_pool = [m for m in regular_pool if m.type_id in ranged_ids and m.radius <= 24]
+            if not sniper_pool:
+                sniper_pool = [m for m in regular_pool if m.radius <= 24]
+            if sniper_pool:
+                desired_snipers = 2 if (config.monster_density in ("high", "slaughter") or base_count >= 5) else 1
+                for si in range(desired_snipers):
+                    sdef = rng.choice(sniper_pool)
+                    s_pos = _random_spot_in_cells(bal_cells, sdef.radius)
+                    if s_pos is None:
+                        break
+                    s_flags = MTF_EASY | MTF_MEDIUM | MTF_HARD if si == 0 else MTF_MEDIUM | MTF_HARD
+                    if config.include_sound_blocking:
+                        s_flags |= MTF_AMBUSH
+                    ang = _angle_deg(s_pos, (r.cx, r.cy))
+                    things.append(Thing(s_pos[0], s_pos[1], ang, sdef.type_id, s_flags))
+                    tracker.register(s_pos[0], s_pos[1], sdef.radius)
+                    if s_flags & MTF_EASY:
+                        c_easy += 1
+                    if s_flags & MTF_MEDIUM:
+                        c_med += 1
+                        zone_hp_med[r.zone] = zone_hp_med.get(r.zone, 0) + sdef.hp
+                    if s_flags & MTF_HARD:
+                        c_hard += 1
+                        total_hp_hard += sdef.hp
+                        room_hp_hard[r.room_id] = room_hp_hard.get(r.room_id, 0) + sdef.hp
+                        zone_hp_hard[r.zone] = zone_hp_hard.get(r.zone, 0) + sdef.hp
+                    bal_snipers_placed += 1
+
+        start_idx = (1 if placed_boss_in_room else 0) + bal_snipers_placed
         for i in range(start_idx, base_count):
             tdef = None
             if (
@@ -457,6 +541,10 @@ def _place_monsters(
                 flags = MTF_MEDIUM | MTF_HARD
             else:
                 flags = MTF_HARD
+
+            # Stage ~35% of back-row / flanker monsters as ambush guards
+            if config.include_sound_blocking and i > 0 and i >= max(1, base_count // 2) and rng.random() < 0.35:
+                flags |= MTF_AMBUSH
 
             if _spawn_one(r, tdef, flags):
                 if tdef.type_id == 64:
@@ -595,7 +683,12 @@ def _place_ammo_health_decor(
 
     # Late-zone Blue Armor / Soulsphere on high/slaughter density (when health_balance != scarce)
     if config.monster_density in ("high", "slaughter") and config.health_balance != "scarce":
-        late_rooms = [r for r in non_secret if r.role in ("arena", "tiered_arena", "exit") or r.zone == max(sorted_zones, default=0)]
+        late_rooms = [
+            r for r in non_secret
+            if r.role in ("arena", "tiered_arena", "exit", "boss_arena")
+            or r.is_boss_arena
+            or r.zone == max(sorted_zones, default=0)
+        ]
         if late_rooms:
             late_rooms.sort(key=lambda r: (r.zone, room_hp_hard.get(r.room_id, 0)), reverse=True)
             for t_id in ((2019, 2013) if config.monster_density == "slaughter" else (2019,)):
@@ -640,6 +733,38 @@ def _place_ammo_health_decor(
             if pos:
                 things.append(Thing(pos[0], pos[1], 0, 2025, MTF_EASY | MTF_MEDIUM | MTF_HARD))
                 tracker.register(pos[0], pos[1], 18)
+
+    # Overlook hall upper balcony supply cache
+    for r in non_secret:
+        bal_cells = geom.balcony_cells.get(r.room_id)
+        if bal_cells:
+            clist = list(bal_cells)
+            for _ in range(24):
+                gx, gy = rng.choice(clist)
+                px = gx * MICRO_CELL + MICRO_CELL // 2
+                py = gy * MICRO_CELL + MICRO_CELL // 2
+                if tracker.is_clear(px, py, 18):
+                    cache_id = rng.choice((2012, 2049, 2018))
+                    things.append(Thing(px, py, 0, cache_id, MTF_EASY | MTF_MEDIUM | MTF_HARD))
+                    tracker.register(px, py, 18)
+                    break
+
+    # Boss arena perimeter supplies (2 bonus Medikits + 1-2 heavy ammo pickups)
+    has_cell_global = any(w in main_weapon_min_zone for w in (2004, 2006))
+    heavy_ammo_pool = [2049, 2046] + ([17] if has_cell_global else [])
+    for r in non_secret:
+        if r.role == "boss_arena" or r.is_boss_arena:
+            for _ in range(2):
+                pos = _random_spot_in_room(r, tracker, 18, rng, attempts=20, prefer_edge=True)
+                if pos:
+                    things.append(Thing(pos[0], pos[1], 0, 2012, MTF_EASY | MTF_MEDIUM | MTF_HARD))
+                    tracker.register(pos[0], pos[1], 18)
+            ammo_n = 2 if config.monster_density in ("high", "slaughter") else 1
+            for _ in range(ammo_n):
+                pos = _random_spot_in_room(r, tracker, 18, rng, attempts=20, prefer_edge=True)
+                if pos:
+                    things.append(Thing(pos[0], pos[1], 0, rng.choice(heavy_ammo_pool), MTF_EASY | MTF_MEDIUM | MTF_HARD))
+                    tracker.register(pos[0], pos[1], 18)
 
     # Explosive barrels
     if config.include_barrels:

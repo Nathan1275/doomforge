@@ -131,6 +131,8 @@ EDITABLE_ROOM_ROLES: tuple[str, ...] = (
     "spiral_tower",
     "nukage_bridge",
     "computer_lab",
+    "overlook_hall",
+    "boss_arena",
 )
 
 
@@ -140,9 +142,9 @@ def compatible_roles_for_room(width_cells: int, height_cells: int) -> list[str]:
     if width_cells >= 12 and height_cells >= 12:
         roles.extend(["pillar_hall", "octagon", "computer_lab"])
     if width_cells >= 14 and height_cells >= 14:
-        roles.extend(["courtyard", "hazard_chamber", "spiral_tower", "nukage_bridge"])
+        roles.extend(["courtyard", "hazard_chamber", "spiral_tower", "nukage_bridge", "overlook_hall"])
     if width_cells >= 16 and height_cells >= 16:
-        roles.extend(["arena", "tiered_arena"])
+        roles.extend(["arena", "tiered_arena", "boss_arena"])
     return roles
 
 
@@ -316,6 +318,9 @@ class MapConfig:
     include_bridges: bool = True
     include_crushers: bool = True
     include_parapets: bool = True
+    include_sound_blocking: bool = True
+    include_shaped_rooms: bool = True
+    include_boss_arena: bool = True
     decoration_density: str = "medium"
 
     # Progression & Combat
@@ -456,6 +461,9 @@ class MapConfig:
         self.include_bridges = bool(self.include_bridges)
         self.include_crushers = bool(self.include_crushers)
         self.include_parapets = bool(self.include_parapets)
+        self.include_sound_blocking = bool(self.include_sound_blocking)
+        self.include_shaped_rooms = bool(self.include_shaped_rooms)
+        self.include_boss_arena = bool(self.include_boss_arena)
 
         # Normalize map-0 room overrides (accept string keys from JSON cleanly)
         norm_ov: dict[int, RoomOverride] = {}

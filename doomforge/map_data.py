@@ -145,6 +145,9 @@ class RoomMeta:
     secret_parent: int | None = None
     pinned: bool = False
     prefab_name: str | None = None
+    is_boss_arena: bool = False
+    shape_kind: str = "rect"  # rect, octagon, l_shape, t_shape
+    cutout_rects: list[tuple[int, int, int, int]] = field(default_factory=list)
 
     @property
     def width_cells(self) -> int:
@@ -182,6 +185,11 @@ class RoomMeta:
     def area_units(self) -> int:
         return (self.x1 - self.x0) * (self.y1 - self.y0)
 
+    @property
+    def effective_area_units(self) -> int:
+        cut = sum((x1 - x0) * (y1 - y0) for x0, y0, x1, y1 in self.cutout_rects)
+        return max(64 * 64, self.area_units - cut)
+
 
 @dataclass
 class GenerationStats:
@@ -214,6 +222,11 @@ class GenerationStats:
     bridges: int = 0
     crushers: int = 0
     parapets: int = 0
+    soundblock_lines: int = 0
+    ambush_monsters: int = 0
+    shaped_rooms: int = 0
+    overlooks: int = 0
+    boss_arenas: int = 0
     estimated_minutes: float = 0.0
     warnings: list[str] = field(default_factory=list)
 

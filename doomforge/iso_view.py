@@ -226,6 +226,10 @@ def _poly_base_color(
         return "#ff9f1c"
     if role == "pedestal":
         return "#b59d65"
+    if role == "balcony":
+        return "#6b829c"
+    if role == "boss_dais":
+        return "#9c3b3b"
     if role == "stair":
         return _shade_hex(t.preview_corridor, 1.32)
     if role == "corridor":
@@ -253,6 +257,10 @@ def _poly_base_color(
         return "#32574a"
     if r_role == "computer_lab":
         return "#324969"
+    if r_role == "overlook_hall":
+        return "#3f536e"
+    if r_role == "boss_arena":
+        return "#5e262e"
     return t.preview_floor
 
 

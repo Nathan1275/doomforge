@@ -12,6 +12,7 @@ from .map_data import (
     ML_IMPASSABLE,
     ML_LOWER_UNPEGGED,
     ML_SECRET,
+    ML_SOUNDBLOCK,
     ML_TWO_SIDED,
     SPECIAL_DR_DOOR,
     SPECIAL_NONE,
@@ -210,6 +211,15 @@ def compile_linedefs(
             elif f_sid in geom.window_sectors or b_sid in geom.window_sectors:
                 flags |= ML_IMPASSABLE
                 kind = "window"
+
+            if getattr(geom, "enable_sound_blocking", False):
+                f_role = geom.sectors[f_sid].role
+                b_role = geom.sectors[b_sid].role
+                excluded = ("window", "trap_door", "trap_closet", "crusher")
+                if f_role not in excluded and b_role not in excluded:
+                    conn_roles = ("corridor", "stair", "door", "lift", "bar", "crusher_trig")
+                    if (f_role in conn_roles) != (b_role in conn_roles):
+                        flags |= ML_SOUNDBLOCK
 
             raw_lines.append({
                 "a": va,

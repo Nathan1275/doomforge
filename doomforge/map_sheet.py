@@ -42,6 +42,10 @@ def _room_color_for_sheet(rm: RoomMeta, map_data: MapData, heatmap_mode: str) ->
         return "#2c463d"
     if rm.role == "computer_lab":
         return "#2c3c54"
+    if rm.role == "overlook_hall":
+        return "#33475e"
+    if rm.role == "boss_arena" or rm.is_boss_arena:
+        return "#522129"
     if rm.is_outdoor:
         return t.preview_outdoor
     if rm.role == "start":
@@ -103,6 +107,10 @@ def _draw_2d_panel(
             x0, y0 = pt(rm.x0, rm.y0)
             x1, y1 = pt(rm.x1, rm.y1)
             draw.rectangle([x0, y1, x1, y0], fill=fill_col)
+        for rx0, ry0, rx1, ry1 in rm.cutout_rects:
+            cx0, cy0 = pt(rx0, ry0)
+            cx1, cy1 = pt(rx1, ry1)
+            draw.rectangle([cx0, cy1, cx1, cy0], fill="#0b0d12")
 
     for ld in md.linedefs:
         a, b = md.vertices[ld.v1], md.vertices[ld.v2]

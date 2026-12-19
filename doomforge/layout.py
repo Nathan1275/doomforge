@@ -606,6 +606,7 @@ def _assign_room_roles(
     max_zone: int,
     config: MapConfig,
     rng: random.Random,
+    map_index: int = 0,
 ) -> None:
     key_rooms = set(keys_placed.values())
     setpiece_count = 0
@@ -646,10 +647,18 @@ def _assign_room_roles(
                     setpiece_opts.append("tiered_arena")
                 if r.width_cells >= 14 and r.height_cells >= 14:
                     setpiece_opts.append("spiral_tower")
+                    setpiece_opts.append("overlook_hall")
                 if config.include_hazards and r.width_cells >= 14 and r.height_cells >= 14:
                     setpiece_opts.append("nukage_bridge")
                 if r.width_cells >= 12 and r.height_cells >= 12:
                     setpiece_opts.append("computer_lab")
+                if (
+                    config.include_boss_arena
+                    and r.zone == max_zone
+                    and r.width_cells >= 16
+                    and r.height_cells >= 16
+                ):
+                    setpiece_opts.append("boss_arena")
                 options.extend(setpiece_opts)
             # Bias slightly toward setpieces if none placed yet on small+ maps
             if setpiece_opts and setpiece_count == 0 and config.size != "tiny":
@@ -666,10 +675,15 @@ def _assign_room_roles(
                     r.name = "Blood Sanctum"
             elif r.role == "nukage_bridge":
                 r.name = "Hazard Bridge" if r.theme_name != "techbase" else "Nukage Bridge"
+            elif r.role == "overlook_hall":
+                r.name = "Overlook Hall"
+            elif r.role == "boss_arena":
+                r.name = "Boss Arena"
+                r.is_boss_arena = True
             else:
                 r.name = r.role.replace("_", " ").title()
 
-            if r.role in ("tiered_arena", "spiral_tower", "nukage_bridge", "computer_lab"):
+            if r.role in ("tiered_arena", "spiral_tower", "nukage_bridge", "computer_lab", "overlook_hall", "boss_arena"):
                 setpiece_count += 1
 
         # Apply feature flags
@@ -686,6 +700,14 @@ def _assign_room_roles(
         elif r.role == "spiral_tower":
             r.is_octagon = False
             r.has_pillars = False
+        elif r.role == "overlook_hall":
+            r.is_octagon = False
+            r.has_pillars = False
+        elif r.role == "boss_arena":
+            r.is_boss_arena = True
+            r.is_octagon = False
+            r.has_pillars = False
+            r.is_outdoor = config.include_outdoor and rng.random() < 0.35
         elif r.role == "nukage_bridge":
             r.has_hazard = True
             r.is_octagon = False
@@ -712,6 +734,37 @@ def _assign_room_roles(
                 r.has_pillars = True
             if config.include_octagons and r.width_cells >= 12 and r.height_cells >= 12 and rng.random() < 0.25:
                 r.is_octagon = True
+
+    # Finale / Boss-tier auto-upgrade to dedicated Boss Arena setpiece
+    if config.include_boss_arena and config.include_setpieces and not any(rm.is_boss_arena for rm in rooms):
+        is_finale = (
+            (config.campaign.enabled and config.map_count > 1 and map_index == config.map_count - 1)
+            or config.monster_tier == "boss"
+            or config.allow_cyber_spider
+        )
+        if is_finale:
+            exit_room = next((rm for rm in rooms if rm.room_id == exit_id), None)
+            if exit_room is not None and exit_room.width_cells >= 16 and exit_room.height_cells >= 16:
+                exit_room.is_boss_arena = True
+                exit_room.is_octagon = False
+                exit_room.has_pillars = False
+                exit_room.name = "Boss Arena"
+            else:
+                cands = [
+                    rm for rm in rooms
+                    if rm.role not in PROTECTED_ROOM_ROLES
+                    and rm.zone >= max(0, max_zone - 1)
+                    and rm.width_cells >= 16
+                    and rm.height_cells >= 16
+                ]
+                if cands:
+                    cands.sort(key=lambda rm: (rm.zone, rm.area_units), reverse=True)
+                    pick = cands[0]
+                    pick.role = "boss_arena"
+                    pick.is_boss_arena = True
+                    pick.is_octagon = False
+                    pick.has_pillars = False
+                    pick.name = "Boss Arena"
 
 
 def _attach_secret_rooms(
@@ -902,6 +955,7 @@ def _apply_room_overrides(
             r.is_octagon = False
             r.has_pillars = False
             r.has_hazard = False
+            r.is_boss_arena = (r.role == "boss_arena")
             if r.role == "courtyard":
                 r.is_outdoor = True
             elif r.role == "octagon":
@@ -920,9 +974,9 @@ def _apply_room_overrides(
 
         if ov.is_outdoor is not None and r.role not in ("secret", "spiral_tower"):
             r.is_outdoor = bool(ov.is_outdoor)
-        if ov.has_pillars is not None and r.role not in ("secret", "spiral_tower", "nukage_bridge"):
+        if ov.has_pillars is not None and not r.is_boss_arena and r.role not in ("secret", "spiral_tower", "nukage_bridge", "overlook_hall", "boss_arena"):
             r.has_pillars = bool(ov.has_pillars)
-        if ov.is_octagon is not None and r.role not in ("secret", "spiral_tower", "nukage_bridge", "computer_lab"):
+        if ov.is_octagon is not None and not r.is_boss_arena and r.role not in ("secret", "spiral_tower", "nukage_bridge", "computer_lab", "overlook_hall", "boss_arena"):
             r.is_octagon = bool(ov.is_octagon)
         if ov.custom_name:
             r.name = ov.custom_name.strip()
@@ -1121,6 +1175,7 @@ def generate_layout(
     detail_rng: random.Random | None = None,
     room_overrides: dict[int, RoomOverride] | None = None,
     edge_overrides: dict[str, EdgeOverride] | None = None,
+    map_index: int = 0,
 ) -> LayoutPlan:
     """Build complete room layout plan with guaranteed key-lock and switch-bar solvability."""
     d_rng = detail_rng if detail_rng is not None else rng
@@ -1149,7 +1204,7 @@ def generate_layout(
             _apply_edge_overrides_layout(
                 rooms, loop_edges, edges, start_id, exit_id, keys_placed, switch_bar_rooms, e_ov, edge_warnings
             )
-    _assign_room_roles(rooms, start_id, exit_id, keys_placed, max_zone, config, d_rng)
+    _assign_room_roles(rooms, start_id, exit_id, keys_placed, max_zone, config, d_rng, map_index=map_index)
     secret_ids = _attach_secret_rooms(rooms, edges, config, rng)
     if config.enabled_prefabs:
         _apply_prefabs_to_rooms(rooms, config, r_ov, d_rng)

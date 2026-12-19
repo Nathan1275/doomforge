@@ -115,11 +115,14 @@ def assign_room_elevations(
             locked_floor_ids.add(r.room_id)
 
         if ov is not None and ov.ceil_delta is not None:
-            r.ceil_h = r.floor_h + max(ov.ceil_delta, 192 if r.role == "spiral_tower" else 128)
+            min_cd = 224 if (r.role == "boss_arena" or r.is_boss_arena) else (192 if r.role in ("spiral_tower", "overlook_hall") else 128)
+            r.ceil_h = r.floor_h + max(ov.ceil_delta, min_cd)
             locked_ceil_ids.add(r.room_id)
         elif r.is_outdoor:
             r.ceil_h = r.floor_h + 256
-        elif r.role in ("arena", "hub", "tiered_arena"):
+        elif r.role == "boss_arena" or r.is_boss_arena:
+            r.ceil_h = r.floor_h + 224
+        elif r.role in ("arena", "hub", "tiered_arena", "overlook_hall"):
             r.ceil_h = r.floor_h + rng.choice((192, 224))
         elif r.role == "spiral_tower":
             r.ceil_h = r.floor_h + rng.choice((192, 224))
