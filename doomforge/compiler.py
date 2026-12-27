@@ -17,10 +17,13 @@ from .map_data import (
     SPECIAL_DR_DOOR,
     SPECIAL_NONE,
     SPECIAL_S1_BRIDGE_RAISE,
+    SPECIAL_S1_DOOR_OPEN_STAY,
     SPECIAL_S1_EXIT,
     SPECIAL_S1_FLOOR_LOWER_LOWEST,
+    SPECIAL_S1_SECRET_EXIT,
     SPECIAL_SR_LIFT,
     SPECIAL_W1_DOOR_OPEN_STAY,
+    SPECIAL_W1_FLOOR_LOWER_LOWEST,
     SPECIAL_WR_CRUSHER_SLOW,
     SPECIAL_WR_LIFT,
     SPECIAL_WR_TELEPORT,
@@ -85,13 +88,16 @@ def compile_linedefs(
         for a, b in _cell_directed_edges(gx, gy, entry):
             half_edges[(a, b)] = sid
 
-    # Pre-index bar & bridge switch back walls by switch_sector_id
+    # Pre-index bar, bridge & remote switches by switch_sector_id
     bar_switches_by_sec: dict[int, list] = defaultdict(list)
     for sb in geom.bars.values():
         bar_switches_by_sec[sb.switch_sector_id].append(sb)
     bridge_switches_by_sec: dict[int, list] = defaultdict(list)
     for br in geom.bridges.values():
         bridge_switches_by_sec[br.switch_sector_id].append(br)
+    remote_switches_by_sec: dict[int, list] = defaultdict(list)
+    for rs in geom.remote_switches.values():
+        remote_switches_by_sec[rs.switch_sector_id].append(rs)
 
     # Step 2: Cancel opposite half-edges belonging to the same sector; keep boundaries
     raw_lines: list[dict] = []
@@ -100,6 +106,10 @@ def compile_linedefs(
     exit_sign_set = set()
     if geom.exit_info is not None:
         for a, b in geom.exit_info.sign_edges:
+            exit_sign_set.add((a, b))
+            exit_sign_set.add((b, a))
+    if geom.secret_exit_info is not None:
+        for a, b in geom.secret_exit_info.sign_edges:
             exit_sign_set.add((a, b))
             exit_sign_set.add((b, a))
 
@@ -138,6 +148,8 @@ def compile_linedefs(
             b_is_tp = b_sid in geom.teleporters
             f_is_trap_door = f_sid in geom.trap_doors
             b_is_trap_door = b_sid in geom.trap_doors
+            f_is_rem_door = f_sid in geom.remote_doors
+            b_is_rem_door = b_sid in geom.remote_doors
             f_is_trig = f_sid in geom.trap_triggers
             b_is_trig = b_sid in geom.trap_triggers
 
@@ -198,14 +210,20 @@ def compile_linedefs(
                     kind = "portal"
             elif f_is_trap_door ^ b_is_trap_door:
                 flags |= ML_SECRET
-                kind = "trap_door"
+                t_info = geom.trap_doors.get(b_sid) or geom.trap_doors.get(f_sid)
+                kind = "lowering_wall" if (t_info and t_info.trap_style == "lower_wall") else "trap_door"
+                if kind == "lowering_wall":
+                    flags |= ML_LOWER_UNPEGGED
+            elif f_is_rem_door ^ b_is_rem_door:
+                flags |= ML_SECRET
+                kind = "remote_door"
             elif f_is_trig ^ b_is_trig:
-                # Trap trigger pedestal: FRONT = room, BACK = pedestal!
+                # Trap trigger pedestal/tripwire: FRONT = room, BACK = trigger!
                 if f_is_trig:
                     va, vb = b, a
                     f_sid, b_sid = back_sec_id, front_sec_id
                 t_info = geom.trap_triggers[b_sid]
-                special = SPECIAL_W1_DOOR_OPEN_STAY
+                special = SPECIAL_W1_FLOOR_LOWER_LOWEST if t_info.trap_style == "lower_wall" else SPECIAL_W1_DOOR_OPEN_STAY
                 tag = t_info.trap_tag
                 kind = "trap_trigger"
             elif f_sid in geom.window_sectors or b_sid in geom.window_sectors:
@@ -215,7 +233,7 @@ def compile_linedefs(
             if getattr(geom, "enable_sound_blocking", False):
                 f_role = geom.sectors[f_sid].role
                 b_role = geom.sectors[b_sid].role
-                excluded = ("window", "trap_door", "trap_closet", "crusher")
+                excluded = ("window", "trap_door", "lowering_wall", "trap_closet", "crusher", "remote_door", "remote_vault")
                 if f_role not in excluded and b_role not in excluded:
                     conn_roles = ("corridor", "archway", "foyer", "stair", "door", "lift", "bar", "crusher_trig")
                     if (f_role in conn_roles) != (b_role in conn_roles):
@@ -235,12 +253,14 @@ def compile_linedefs(
                 "is_exit_switch": False,
                 "is_bar_switch": False,
                 "is_bridge_switch": False,
+                "is_remote_switch": False,
             })
         else:
             visited.add((a, b))
             is_exit_sw = False
             is_bar_sw = False
             is_bridge_sw = False
+            is_remote_sw = False
             special = SPECIAL_NONE
             tag = 0
             kind = "wall"
@@ -251,6 +271,11 @@ def compile_linedefs(
                     is_exit_sw = True
                     special = SPECIAL_S1_EXIT
                     kind = "exit_switch"
+            elif geom.secret_exit_info is not None and f_sid_matches_exit(front_sec_id, geom.secret_exit_info.sector_id):
+                if _segment_on_edge_list(a, b, geom.secret_exit_info.back_edge_cells):
+                    is_exit_sw = True
+                    special = SPECIAL_S1_SECRET_EXIT
+                    kind = "secret_exit_switch"
             elif front_sec_id in bar_switches_by_sec:
                 for sb in bar_switches_by_sec[front_sec_id]:
                     if _segment_on_edge_list(a, b, sb.switch_back_edges):
@@ -267,6 +292,14 @@ def compile_linedefs(
                         tag = br.tag
                         kind = "bridge_switch"
                         break
+            if not is_exit_sw and not is_bar_sw and not is_bridge_sw and front_sec_id in remote_switches_by_sec:
+                for rs in remote_switches_by_sec[front_sec_id]:
+                    if _segment_on_edge_list(a, b, rs.switch_back_edges):
+                        is_remote_sw = True
+                        special = SPECIAL_S1_DOOR_OPEN_STAY
+                        tag = rs.tag
+                        kind = "remote_switch"
+                        break
 
             raw_lines.append({
                 "a": a,
@@ -282,6 +315,7 @@ def compile_linedefs(
                 "is_exit_switch": is_exit_sw,
                 "is_bar_switch": is_bar_sw,
                 "is_bridge_switch": is_bridge_sw,
+                "is_remote_switch": is_remote_sw,
             })
 
     # Step 3: Assign initial textures per line (before collinear merge so textures match cleanly)
@@ -396,7 +430,7 @@ def _assign_initial_textures(ln: dict, geom: BuiltGeometry) -> None:
         # 1-sided wall
         if ln["is_exit_switch"]:
             ln["f_mid"] = f_theme.switch_exit
-        elif ln["is_bar_switch"] or ln["is_bridge_switch"]:
+        elif ln["is_bar_switch"] or ln["is_bridge_switch"] or ln["is_remote_switch"]:
             ln["f_mid"] = f_theme.switch_decor
         elif ln["f_sec"] in geom.doors:
             d_info = geom.doors[ln["f_sec"]]
@@ -410,6 +444,13 @@ def _assign_initial_textures(ln: dict, geom: BuiltGeometry) -> None:
                 ln["f_mid"] = f_theme.door_track_tex
                 ln["flags"] |= ML_LOWER_UNPEGGED
         elif ln["f_sec"] in geom.trap_doors:
+            t_info = geom.trap_doors[ln["f_sec"]]
+            if t_info.trap_style == "lower_wall":
+                ln["f_mid"] = t_info.wall_tex
+            else:
+                ln["f_mid"] = f_theme.door_track_tex
+                ln["flags"] |= ML_LOWER_UNPEGGED
+        elif ln["f_sec"] in geom.remote_doors:
             ln["f_mid"] = f_theme.door_track_tex
             ln["flags"] |= ML_LOWER_UNPEGGED
         elif ln["f_sec"] in geom.lifts:
@@ -445,6 +486,26 @@ def _assign_initial_textures(ln: dict, geom: BuiltGeometry) -> None:
     if ln["kind"] == "trap_door":
         t_info = geom.trap_doors.get(ln["b_sec"]) or geom.trap_doors.get(ln["f_sec"])
         wall_tex = t_info.wall_tex if t_info else f_wall
+        ln["f_upper"] = wall_tex
+        ln["b_upper"] = wall_tex
+        return
+
+    if ln["kind"] == "lowering_wall":
+        t_info = geom.trap_doors.get(ln["b_sec"]) or geom.trap_doors.get(ln["f_sec"])
+        wall_tex = t_info.wall_tex if t_info else f_wall
+        ln["f_lower"] = wall_tex
+        ln["b_lower"] = wall_tex
+        both_sky = (f_sec.ceil_tex == SKY_FLAT and b_sec.ceil_tex == SKY_FLAT)
+        if not both_sky:
+            if f_sec.ceil_h > b_sec.ceil_h:
+                ln["f_upper"] = wall_tex
+            elif b_sec.ceil_h > f_sec.ceil_h:
+                ln["b_upper"] = wall_tex
+        return
+
+    if ln["kind"] == "remote_door":
+        rs_info = geom.remote_doors.get(ln["b_sec"]) or geom.remote_doors.get(ln["f_sec"])
+        wall_tex = rs_info.wall_tex if rs_info else f_wall
         ln["f_upper"] = wall_tex
         ln["b_upper"] = wall_tex
         return
@@ -576,6 +637,7 @@ def _merge_attr_key(ln: dict) -> tuple:
         ln["is_exit_switch"],
         ln["is_bar_switch"],
         ln["is_bridge_switch"],
+        ln["is_remote_switch"],
     )
 
 
@@ -612,6 +674,8 @@ def _merge_collinear(lines: list[dict]) -> list[dict]:
                 or second["is_bar_switch"]
                 or first["is_bridge_switch"]
                 or second["is_bridge_switch"]
+                or first["is_remote_switch"]
+                or second["is_remote_switch"]
             ):
                 continue
             if _merge_attr_key(first) != _merge_attr_key(second):

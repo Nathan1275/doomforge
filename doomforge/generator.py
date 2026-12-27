@@ -88,7 +88,14 @@ def _build_corridor_meta(corridors: list, rooms_by_id: dict, edge_warnings: dict
     return meta
 
 
-def generate_map(config: MapConfig, map_index: int = 0) -> GeneratedMap:
+def generate_map(
+    config: MapConfig,
+    map_index: int = 0,
+    *,
+    slot_override: str | None = None,
+    slot_plan_override: MapSlotPlan | None = None,
+    force_secret_exit: bool = False,
+) -> GeneratedMap:
     """Generate and BSP-compile a single complete Doom map deterministically."""
     cfg = config.copy().validate()
     # Register any custom themes & prefabs embedded in config/preset JSON before resolving rooms
@@ -99,9 +106,31 @@ def generate_map(config: MapConfig, map_index: int = 0) -> GeneratedMap:
         if name.lower() not in BUILTIN_PREFAB_NAMES:
             register_custom_prefab(prefab_from_dict({**pd, "name": name}))
 
-    slot_cfg, slot_plan = resolve_slot_config(cfg, map_index)
-    room_ov = cfg.get_room_overrides(map_index)
-    edge_ov = cfg.get_edge_overrides(map_index)
+    if slot_plan_override is not None:
+        slot_cfg = cfg.copy()
+        sp = slot_plan_override.copy().normalize(cfg.game)
+        if sp.size:
+            slot_cfg.size = sp.size
+        if sp.theme:
+            slot_cfg.theme = sp.theme
+        if sp.layout:
+            slot_cfg.layout = sp.layout
+        if sp.monster_density:
+            slot_cfg.monster_density = sp.monster_density
+        if sp.monster_tier:
+            slot_cfg.monster_tier = sp.monster_tier
+        if sp.key_count is not None:
+            slot_cfg.key_count = sp.key_count
+        if sp.allow_boss is not None:
+            slot_cfg.allow_cyber_spider = sp.allow_boss
+        slot_cfg.validate()
+        slot_plan = sp
+    else:
+        slot_cfg, slot_plan = resolve_slot_config(cfg, map_index)
+
+    room_ov = cfg.get_room_overrides(map_index) if slot_override is None else {}
+    edge_ov = cfg.get_edge_overrides(map_index) if slot_override is None else {}
+    bp_edits = cfg.get_blueprint_edits(map_index) if slot_override is None else {}
 
     layout_rng = _derive_map_rng(slot_cfg.seed, map_index)
     detail_rng = (
@@ -109,27 +138,32 @@ def generate_map(config: MapConfig, map_index: int = 0) -> GeneratedMap:
         if slot_cfg.variation_seed == 0
         else _derive_map_rng(slot_cfg.seed ^ (slot_cfg.variation_seed * 2654435761), map_index + 997)
     )
-    slot = slot_cfg.map_slot_name(map_index)
+    slot = slot_override.upper() if slot_override else slot_cfg.map_slot_name(map_index)
 
-    # 1. Macro layout (rooms, MST, progression zones, loops, secrets, prefabs, edge overrides)
+    # 1. Macro layout (rooms, MST, progression zones, loops, secrets, prefabs, edge overrides, blueprint edits)
     plan = generate_layout(
         slot_cfg, layout_rng, detail_rng=detail_rng,
         room_overrides=room_ov, edge_overrides=edge_ov,
         map_index=map_index,
+        blueprint_edits=bp_edits,
     )
 
     # 2. Elevations, corridor routing, flat doors, <=16-step stairs, lifts, lookout windows
     assign_room_elevations(plan, slot_cfg, detail_rng, room_overrides=room_ov, edge_overrides=edge_ov)
     corridors, windows = route_corridors(plan, slot_cfg, detail_rng, edge_overrides=edge_ov)
 
-    # 3. Micro-cell geometry (squares, 45° triangles, pillars, skylights, pedestals, pits, prefabs, exit)
-    geom = build_geometry(plan, corridors, windows, slot_cfg, detail_rng, room_overrides=room_ov)
+    # 3. Micro-cell geometry (squares, 45° triangles, pillars, skylights, pedestals, pits, prefabs, exits, vaults)
+    geom = build_geometry(
+        plan, corridors, windows, slot_cfg, detail_rng,
+        room_overrides=room_ov,
+        force_secret_exit=force_secret_exit,
+    )
 
     # 4. Half-edge compilation, collinear merging, textures & HOM prevention
     vertices, sidedefs, linedefs = compile_linedefs(geom)
 
-    # 5. Entities (starts, keys, weapons, monsters, ammo, health, barrels, decor)
-    things, start_pos, m_easy, m_med, m_hard = populate_entities(
+    # 5. Entities (starts, keys, weapons, monsters, ammo, health, barrels, decor, DM/Co-op gear)
+    things, start_pos, m_easy, m_med, m_hard, mp_extra_monsters = populate_entities(
         plan, geom, slot_cfg, map_index, detail_rng, room_overrides=room_ov
     )
 
@@ -155,12 +189,16 @@ def generate_map(config: MapConfig, map_index: int = 0) -> GeneratedMap:
         trap_markers=geom.trap_markers,
         bridge_links=geom.bridge_links,
         crusher_markers=geom.crusher_markers,
+        remote_switch_links=geom.remote_switch_links,
+        satellite_room_ids=list(plan.satellite_room_ids),
+        game_mode=slot_cfg.game_mode,
         progression_flow=compute_progression_flow(plan),
         corridor_meta=_build_corridor_meta(corridors, rooms_by_id, plan.edge_warnings),
         iso_polys=extract_iso_polys(geom, corridors=corridors),
         map_title=map_title,
         edges=edge_tuples,
         exit_pos=geom.exit_info.alcove_pos if geom.exit_info else None,
+        secret_exit_pos=geom.secret_exit_info.alcove_pos if geom.secret_exit_info else None,
         start_pos=start_pos,
     )
 
@@ -217,6 +255,10 @@ def generate_map(config: MapConfig, map_index: int = 0) -> GeneratedMap:
         corridor_connections=hall_conns,
         diagonal_corridors=diag_conns,
         teleport_wings=tp_wings,
+        secret_exits=1 if geom.secret_exit_info is not None else 0,
+        walkover_traps=geom.walkover_trap_count,
+        remote_switches=len(geom.remote_switches),
+        mp_extra_monsters=mp_extra_monsters,
         estimated_minutes=est_minutes,
         warnings=list(plan.edge_warnings.values()),
     )
@@ -226,26 +268,50 @@ def generate_map(config: MapConfig, map_index: int = 0) -> GeneratedMap:
 
 
 def generate_wad(config: MapConfig, output_path: str | Path | None = None) -> GeneratedWad:
-    """Generate a single-map or multi-map PWAD (plus optional campaign UMAPINFO/MAPINFO)."""
-    cfg = config.copy().validate()
-    maps: list[GeneratedMap] = [
-        generate_map(cfg, idx) for idx in range(cfg.map_count)
-    ]
+    """Generate a single-map or multi-map PWAD (plus optional campaign UMAPINFO/MAPINFO & secret maps)."""
+    from .campaign import plan_secret_bonus_maps
 
+    cfg = config.copy().validate()
+    maps: list[GeneratedMap] = []
     extra_lumps: list[tuple[str, bytes]] = []
     umap_text = ""
     mapi_text = ""
+
     if cfg.campaign.enabled:
         slot_plans: list[MapSlotPlan] = []
         for idx in range(cfg.map_count):
             _sc, sp = resolve_slot_config(cfg, idx)
             slot_plans.append(sp if sp is not None else MapSlotPlan(map_index=idx))
+        host_idx, bonuses = plan_secret_bonus_maps(cfg, slot_plans)
+        for idx in range(cfg.map_count):
+            maps.append(
+                generate_map(
+                    cfg,
+                    idx,
+                    slot_plan_override=slot_plans[idx],
+                    force_secret_exit=(idx == host_idx),
+                )
+            )
+        all_slot_plans = list(slot_plans)
+        for b_slot, b_sp in bonuses:
+            maps.append(
+                generate_map(
+                    cfg,
+                    b_sp.map_index,
+                    slot_override=b_slot,
+                    slot_plan_override=b_sp,
+                    force_secret_exit=bool(b_sp.secret_next),
+                )
+            )
+            all_slot_plans.append(b_sp)
         if cfg.campaign.emit_umapinfo:
-            umap_text = generate_umapinfo(cfg, maps, slot_plans)
+            umap_text = generate_umapinfo(cfg, maps, all_slot_plans)
             extra_lumps.append(("UMAPINFO", umap_text.encode("ascii")))
         if cfg.campaign.emit_mapinfo:
-            mapi_text = generate_mapinfo(cfg, maps, slot_plans)
+            mapi_text = generate_mapinfo(cfg, maps, all_slot_plans)
             extra_lumps.append(("MAPINFO", mapi_text.encode("ascii")))
+    else:
+        maps = [generate_map(cfg, idx) for idx in range(cfg.map_count)]
 
     lump_arg = extra_lumps if extra_lumps else None
     wad_bytes = serialize_pwad([(gm.map_data, gm.bsp) for gm in maps], extra_lumps=lump_arg)

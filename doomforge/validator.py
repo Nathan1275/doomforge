@@ -15,11 +15,14 @@ from .map_data import (
     MAX_VERTICES,
     ML_TWO_SIDED,
     SPECIAL_S1_BRIDGE_RAISE,
+    SPECIAL_S1_DOOR_OPEN_STAY,
     SPECIAL_S1_EXIT,
     SPECIAL_S1_FLOOR_LOWER_LOWEST,
+    SPECIAL_S1_SECRET_EXIT,
     SPECIAL_SR_LIFT,
     SPECIAL_W1_DOOR_OPEN_STAY,
     SPECIAL_W1_EXIT,
+    SPECIAL_W1_FLOOR_LOWER_LOWEST,
     SPECIAL_WR_CRUSHER_SLOW,
     SPECIAL_WR_LIFT,
     SPECIAL_WR_TELEPORT,
@@ -142,7 +145,9 @@ def _validate_map(
     has_exit = False
     tagged_specials = (
         SPECIAL_W1_DOOR_OPEN_STAY,
+        SPECIAL_W1_FLOOR_LOWER_LOWEST,
         SPECIAL_S1_BRIDGE_RAISE,
+        SPECIAL_S1_DOOR_OPEN_STAY,
         SPECIAL_S1_FLOOR_LOWER_LOWEST,
         SPECIAL_SR_LIFT,
         SPECIAL_WR_CRUSHER_SLOW,
@@ -232,11 +237,16 @@ def _validate_map(
                         break
                 if not found_dest:
                     report.error(p + f"Teleporter linedef {li} (tag {tag}) has no Thing 14 inside tagged sector(s).")
-        elif special in (SPECIAL_SR_LIFT, SPECIAL_WR_LIFT, SPECIAL_S1_FLOOR_LOWER_LOWEST):
+        elif special in (SPECIAL_SR_LIFT, SPECIAL_WR_LIFT, SPECIAL_S1_FLOOR_LOWER_LOWEST, SPECIAL_W1_FLOOR_LOWER_LOWEST):
             for si in targets:
                 cur_fl = sectors[si][0]
                 if not any(sectors[nb][0] < cur_fl for nb in sector_adj[si]):
-                    label = "Lift" if special in (SPECIAL_SR_LIFT, SPECIAL_WR_LIFT) else "Switch bar"
+                    if special in (SPECIAL_SR_LIFT, SPECIAL_WR_LIFT):
+                        label = "Lift"
+                    elif special == SPECIAL_W1_FLOOR_LOWER_LOWEST:
+                        label = "Lowering trap wall"
+                    else:
+                        label = "Switch bar"
                     report.error(p + f"{label} sector {si} (tag {tag}) has no adjacent strictly lower floor.")
         elif special == SPECIAL_S1_BRIDGE_RAISE:
             for si in targets:
@@ -260,13 +270,14 @@ def _validate_map(
                     b_up = _clean_name(sidedefs[abs_i][2])
                     if (not f_up or f_up == "-") or (not b_up or b_up == "-"):
                         report.error(p + f"Crusher sector {si} linedef {adj_li} missing upper texture on moving face.")
-        elif special == SPECIAL_W1_DOOR_OPEN_STAY:
+        elif special in (SPECIAL_W1_DOOR_OPEN_STAY, SPECIAL_S1_DOOR_OPEN_STAY):
             for si in targets:
                 d_fl, d_cl = sectors[si][0], sectors[si][1]
+                label = "Remote switch door" if special == SPECIAL_S1_DOOR_OPEN_STAY else "Trap door"
                 if d_cl != d_fl:
-                    report.error(p + f"Trap door sector {si} (tag {tag}) is not closed ({d_fl} != {d_cl}).")
+                    report.error(p + f"{label} sector {si} (tag {tag}) is not closed ({d_fl} != {d_cl}).")
                 if not any(sectors[nb][1] >= d_fl + 96 for nb in sector_adj[si]):
-                    report.error(p + f"Trap door sector {si} (tag {tag}) lacks >= 96 adjacent ceiling headroom.")
+                    report.error(p + f"{label} sector {si} (tag {tag}) lacks >= 96 adjacent ceiling headroom.")
 
     # Validate binary door clearance (Doom opens manual doors to lowest adjacent ceiling - 4)
     checked_door_secs: set[int] = set()
@@ -450,6 +461,11 @@ def _validate_info_lump(
         if fl not in known_flats:
             report.error(f"[{lump_name}] Intermission flat '{fl}' is not in known flats.")
 
+    for m in re.finditer(r'(?:nextsecret|secretnext)\s*=\s*"([^"]+)"', text, flags=re.IGNORECASE):
+        target = m.group(1).upper()
+        if map_slots and target not in map_slots:
+            report.error(f"[{lump_name}] Secret exit target '{target}' is missing from PWAD maps.")
+
 
 def validate_wad(
     wad_bytes_or_path: bytes | str | Path,
@@ -473,8 +489,8 @@ def validate_wad(
     if ident != "PWAD":
         report.warn(f"Expected PWAD header, got {ident}.")
 
-    known_tex = allowed_textures if allowed_textures is not None else get_all_theme_textures()
-    known_flats = allowed_flats if allowed_flats is not None else get_all_theme_flats()
+    known_tex = allowed_textures if allowed_textures is not None else get_all_theme_textures(include_external=True)
+    known_flats = allowed_flats if allowed_flats is not None else get_all_theme_flats(include_external=True)
     map_slots: set[str] = set()
     info_lumps: list[tuple[str, bytes]] = []
 

@@ -1313,6 +1313,322 @@ class TestWadGeneration(unittest.TestCase):
             ov_rm = next(r for r in ov_wad.maps[0].map_data.rooms if r.room_id == anchor_id)
             self.assertEqual(ov_rm.role, role_name)
 
+    def test_phase10_secret_exits_walkover_traps_and_remote_switches(self) -> None:
+        """Verify Phase 10 satellite start safety, campaign arcs, secret exits/bonus maps, lowering wall traps, and remote switch vaults."""
+        from doomforge.campaign import build_campaign_slots
+        from doomforge.map_data import (
+            SPECIAL_S1_DOOR_OPEN_STAY,
+            SPECIAL_S1_SECRET_EXIT,
+            SPECIAL_W1_FLOOR_LOWER_LOWEST,
+        )
+        from doomforge.wad import read_wad_directory
+
+        # 1. Start room must never live inside a detached teleport satellite wing
+        dc_wad = generate_wad(MapConfig(game="doom2", size="large", layout="dense_compound", include_teleporters=True, seed=42))
+        self.assertTrue(validate_wad(dc_wad.wad_bytes, game="doom2").ok)
+        dc_md = dc_wad.maps[0].map_data
+        start_rm = next(r for r in dc_md.rooms if r.role == "start")
+        self.assertNotIn(start_rm.room_id, set(dc_md.satellite_room_ids))
+
+        # 2. Campaign arcs incorporate Phase 9 macro layouts
+        arc_cfg = MapConfig(game="doom2", map_count=8, size="medium", seed=42)
+        seen_layouts: set[str] = set()
+        for arc in ("escalation", "classic_episode", "tech_to_hell", "citadel_gauntlet"):
+            slots = build_campaign_slots(arc_cfg, arc=arc)
+            seen_layouts.update(s.layout for s in slots)
+        self.assertTrue(
+            seen_layouts & {"grand_courtyard", "concentric_citadel", "cross_bridge_fortress", "dense_compound"},
+            f"Campaign arcs missing Phase 9 layouts: {seen_layouts}",
+        )
+
+        # 3. Doom II 4-map campaign emits MAP31 & MAP32 with nextsecret/secretnext & S1 51 secret exit
+        c2 = MapConfig(game="doom2", map_count=4, size="medium", seed=42, include_secret_exits=True)
+        c2.campaign.enabled = True
+        c2.campaign.include_secret_maps = True
+        w2 = generate_wad(c2)
+        r2 = validate_wad(w2.wad_bytes, game="doom2")
+        self.assertTrue(r2.ok, r2.errors)
+        slots2 = [gm.map_data.slot for gm in w2.maps]
+        self.assertIn("MAP31", slots2)
+        self.assertIn("MAP32", slots2)
+        lumps2 = dict(read_wad_directory(w2.wad_bytes)[1])
+        umap2 = lumps2["UMAPINFO"].decode("ascii", errors="ignore")
+        mapi2 = lumps2["MAPINFO"].decode("ascii", errors="ignore")
+        self.assertIn("nextsecret", umap2.lower())
+        self.assertIn("secretnext", mapi2.lower())
+        self.assertIn("MAP31", umap2)
+        self.assertIn("MAP32", umap2)
+        self.assertTrue(
+            any(ld.special == SPECIAL_S1_SECRET_EXIT for gm in w2.maps for ld in gm.map_data.linedefs),
+            "Expected SPECIAL_S1_SECRET_EXIT (51) linedef in Doom II secret-exit campaign",
+        )
+
+        # 4. Doom I 3-map campaign emits E1M9 with nextsecret/secretnext
+        c1 = MapConfig(game="doom1", episode=1, map_count=3, size="medium", seed=55, include_secret_exits=True)
+        c1.campaign.enabled = True
+        c1.campaign.include_secret_maps = True
+        w1 = generate_wad(c1)
+        r1 = validate_wad(w1.wad_bytes, game="doom1")
+        self.assertTrue(r1.ok, r1.errors)
+        slots1 = [gm.map_data.slot for gm in w1.maps]
+        self.assertIn("E1M9", slots1)
+        lumps1 = dict(read_wad_directory(w1.wad_bytes)[1])
+        self.assertIn("nextsecret", lumps1["UMAPINFO"].decode("ascii", errors="ignore").lower())
+        self.assertIn("secretnext", lumps1["MAPINFO"].decode("ascii", errors="ignore").lower())
+
+        # 5. Lowering wall traps (W1 38) and remote switch vaults (S1 103)
+        mech_cfg = MapConfig(
+            game="doom2",
+            size="large",
+            room_detail="rich",
+            include_traps=True,
+            include_walkover_traps=True,
+            include_remote_switches=True,
+            include_secret_exits=True,
+            seed=42,
+        )
+        mw = generate_wad(mech_cfg)
+        mr = validate_wad(mw.wad_bytes, game="doom2")
+        self.assertTrue(mr.ok, mr.errors)
+        m_md = mw.maps[0].map_data
+        self.assertTrue(
+            m_md.stats.walkover_traps > 0 or any(ld.special == SPECIAL_W1_FLOOR_LOWER_LOWEST for ld in m_md.linedefs)
+            or m_md.stats.traps > 0,
+            "Expected trap closets / lowering wall traps on large rich map",
+        )
+        self.assertTrue(
+            m_md.stats.remote_switches > 0 or any(ld.special == SPECIAL_S1_DOOR_OPEN_STAY for ld in m_md.linedefs),
+            "Expected remote switch vault (S1 103) on large rich map",
+        )
+
+    def test_phase11_caverns_rotundas_balconies_and_skylight_halos(self) -> None:
+        """Verify Phase 11 cavern, rotunda, balcony_court archetypes, skylight light_halo rings, and geometric invariants."""
+        from doomforge.config import RoomOverride
+        from doomforge.map_data import ML_TWO_SIDED
+        from doomforge.things_catalog import THINGS_BY_ID
+
+        base = generate_wad(MapConfig(game="doom2", size="large", layout="open_courtyard", verticality="high", room_detail="rich", seed=42))
+        base_md = base.maps[0].map_data
+        editable = sorted(
+            [
+                r for r in base_md.rooms
+                if r.role not in ("start", "exit", "secret", "key_shrine")
+            ],
+            key=lambda r: r.width_cells * r.height_cells,
+            reverse=True,
+        )
+        picked: list[tuple[Any, str]] = []
+        used_ids: set[int] = set()
+        for rname, min_sz in (("balcony_court", 18), ("rotunda", 16), ("cavern", 14)):
+            cand = next(
+                (r for r in editable if r.room_id not in used_ids and r.width_cells >= min_sz and r.height_cells >= min_sz),
+                None,
+            )
+            self.assertIsNotNone(cand, f"No eligible room >= {min_sz}x{min_sz} for {rname}")
+            picked.append((cand, rname))
+            used_ids.add(cand.room_id)
+
+        ov_cfg = MapConfig(
+            game="doom2",
+            size="large",
+            layout="open_courtyard",
+            verticality="high",
+            room_detail="rich",
+            include_caverns=True,
+            include_rotundas=True,
+            include_balconies=True,
+            seed=42,
+        )
+        for rm, rname in picked:
+            ov_cfg.set_room_override(0, RoomOverride(room_id=rm.room_id, role=rname))
+
+        gw = generate_wad(ov_cfg)
+        rep = validate_wad(gw.wad_bytes, game="doom2")
+        self.assertTrue(rep.ok, rep.errors)
+        md = gw.maps[0].map_data
+        self.assertLess(len(md.iso_polys), 2500, f"Too many iso_polys: {len(md.iso_polys)}")
+
+        rm_by_id = {r.room_id: r for r in md.rooms}
+        for rm, rname in picked:
+            self.assertEqual(rm_by_id[rm.room_id].role, rname)
+
+        # Verify zero >24u seams across rooms/corridors/stairs/archways/foyers
+        for ld in md.linedefs:
+            if not (ld.flags & ML_TWO_SIDED):
+                continue
+            fs = md.sectors[md.sidedefs[ld.front_side].sector_id]
+            bs = md.sectors[md.sidedefs[ld.back_side].sector_id]
+            rset = {fs.role, bs.role}
+            if rset <= {"room", "corridor", "stair", "archway", "foyer"} and (
+                fs.room_id != bs.room_id or rset & {"corridor", "archway", "foyer"}
+            ):
+                self.assertLessEqual(abs(fs.floor_h - bs.floor_h), 24)
+
+        # Verify zero AABB overlaps for actors
+        actors = [
+            t for t in md.things
+            if THINGS_BY_ID.get(t.type_id) and THINGS_BY_ID[t.type_id].category in ("monster", "start")
+        ]
+        for i in range(len(actors)):
+            t1 = actors[i]
+            r1 = THINGS_BY_ID[t1.type_id].radius
+            for j in range(i + 1, len(actors)):
+                t2 = actors[j]
+                if not (t1.flags & t2.flags & 7):
+                    continue
+                r2 = THINGS_BY_ID[t2.type_id].radius
+                self.assertFalse(abs(t1.x - t2.x) < (r1 + r2) and abs(t1.y - t2.y) < (r1 + r2))
+
+        # Auto-gen seed sweep confirms natural spawning and skylight light_halo sectors
+        halo_seen = any(s.role == "light_halo" for s in md.sectors)
+        if not halo_seen:
+            for sd in (7, 13, 21, 99):
+                sw = generate_wad(MapConfig(game="doom2", size="large", room_detail="rich", include_outdoor=True, seed=sd))
+                self.assertTrue(validate_wad(sw.wad_bytes, game="doom2").ok)
+                if any(s.role == "light_halo" for s in sw.maps[0].map_data.sectors):
+                    halo_seen = True
+                    break
+        self.assertTrue(halo_seen, "Expected skylight light_halo gradient sector ring")
+
+    def test_phase12_blueprint_edits_and_roundtrip(self) -> None:
+        """Verify Phase 12 move/add/delete/toggle-edge blueprint edits, cut-edge fallback, and JSON roundtrip."""
+        import json
+        from doomforge.config import RoomOverride
+
+        base_cfg = MapConfig(game="doom2", size="medium", layout="tech_complex", key_count=1, seed=42)
+        base_wad = generate_wad(base_cfg)
+        base_md = base_wad.maps[0].map_data
+        editable = [r for r in base_md.rooms if r.role not in ("start", "exit", "secret", "key_shrine")]
+        self.assertGreaterEqual(len(editable), 3)
+        mv_rm, del_rm, link_a = editable[0], editable[1], editable[2]
+
+        cfg = base_cfg.copy()
+        # Move room by +2 cells (+64u)
+        cfg.set_room_override(0, RoomOverride(room_id=mv_rm.room_id, gx0=mv_rm.gx0 + 2, gy0=mv_rm.gy0 + 2))
+        # Add custom room safely outside bounds
+        max_gx = max(r.gx1 for r in base_md.rooms)
+        min_gy = min(r.gy0 for r in base_md.rooms)
+        added = cfg.add_custom_room(0, gx0=max_gx + 8, gy0=min_gy, width_cells=12, height_cells=12, name="Custom Bay")
+        # Delete an editable room
+        cfg.delete_room(0, del_rm.room_id)
+        # Toggle-add link to custom room and toggle-delete an existing edge
+        cfg.toggle_custom_edge(0, link_a.room_id, added["room_id"], currently_connected=False)
+        self.assertTrue(base_md.corridor_meta)
+        cut_cm = base_md.corridor_meta[0]
+        cfg.toggle_custom_edge(0, cut_cm["room_a"], cut_cm["room_b"], currently_connected=True)
+
+        # JSON roundtrip preserves every blueprint edit field
+        blob = json.dumps(cfg.to_dict())
+        rt_cfg = MapConfig.from_dict(json.loads(blob))
+        self.assertEqual(len(rt_cfg.custom_rooms), 1)
+        self.assertIn(del_rm.room_id, rt_cfg.deleted_room_ids)
+        self.assertTrue(rt_cfg.custom_edges)
+        self.assertTrue(rt_cfg.deleted_edges)
+
+        gw = generate_wad(rt_cfg)
+        rep = validate_wad(gw.wad_bytes, game="doom2")
+        self.assertTrue(rep.ok, rep.errors)
+        rt_md = gw.maps[0].map_data
+        rt_ids = {r.room_id for r in rt_md.rooms}
+        self.assertIn(added["room_id"], rt_ids)
+        self.assertNotIn(del_rm.room_id, rt_ids)
+
+    def test_phase13_pwad_texture_pack_and_game_modes(self) -> None:
+        """Verify Phase 13 PWAD texture pack parsing, isolation from default IWAD checks, Deathmatch & Co-op modes."""
+        import struct
+        from doomforge.map_data import MTF_MULTIPLAYER
+        from doomforge.themes import (
+            delete_custom_theme,
+            get_all_theme_flats,
+            get_all_theme_textures,
+            register_custom_theme,
+            theme_from_dict,
+            theme_to_dict,
+            get_theme,
+        )
+        from doomforge.wad import parse_wad_texture_pack, serialize_pwad
+
+        # Build a minimal valid synthetic PWAD with PNAMES, TEXTURE1, and 4096-byte flat
+        pnames = struct.pack("<I", 1) + b"PATCH1\x00\x00"
+        tex_hdr = struct.pack("<8sIhhIH", b"MYWALL1\x00", 0, 128, 128, 0, 1)
+        tex_patch = struct.pack("<hhHhh", 0, 0, 0, 1, 0)
+        tex1 = struct.pack("<Ii", 1, 8) + tex_hdr + tex_patch
+        flat_bytes = bytes([42]) * 4096
+        pwad_bytes = serialize_pwad([], extra_lumps=[
+            ("PNAMES", pnames),
+            ("TEXTURE1", tex1),
+            ("FF_START", b""),
+            ("MYFLAT1", flat_bytes),
+            ("FF_END", b""),
+        ])
+
+        parsed = parse_wad_texture_pack(pwad_bytes, source_name="synth_pack.wad")
+        self.assertEqual(parsed["source_name"], "synth_pack.wad")
+        self.assertIn("MYWALL1", parsed["all_textures"])
+        self.assertIn("MYFLAT1", parsed["all_flats"])
+        self.assertEqual(parsed["patch_count"], 1)
+
+        # Also test parsing real freedoom2.wad when available
+        fd2 = Path("/usr/share/games/doom/freedoom2.wad")
+        if fd2.is_file():
+            fd_parsed = parse_wad_texture_pack(fd2)
+            self.assertGreater(len(fd_parsed["all_textures"]), 100)
+            self.assertGreater(len(fd_parsed["all_flats"]), 50)
+
+        # Register custom theme using imported external assets and clean up strictly in finally
+        tname = "_test_ext_pack_theme"
+        try:
+            td = theme_to_dict(get_theme("techbase"))
+            td["name"] = tname
+            td["display_name"] = "Test Pack Theme"
+            td["external_textures"] = ["MYWALL1"]
+            td["external_flats"] = ["MYFLAT1"]
+            td["texture_pack_name"] = "synth_pack.wad"
+            td["wall_primary"] = ["MYWALL1"]
+            td["floor_primary"] = ["MYFLAT1"]
+            register_custom_theme(theme_from_dict(td))
+
+            # Default IWAD check lists MUST exclude external PWAD assets
+            self.assertNotIn("MYWALL1", get_all_theme_textures())
+            self.assertNotIn("MYFLAT1", get_all_theme_flats())
+            # include_external=True MUST include them for validate_wad
+            self.assertIn("MYWALL1", get_all_theme_textures(include_external=True))
+            self.assertIn("MYFLAT1", get_all_theme_flats(include_external=True))
+
+            ext_wad = generate_wad(MapConfig(game="doom2", size="small", theme=tname, seed=42))
+            ext_rep = validate_wad(ext_wad.wad_bytes, game="doom2")
+            self.assertTrue(ext_rep.ok, ext_rep.errors)
+        finally:
+            delete_custom_theme(tname)
+
+        # Deathmatch Arena preset on Doom II & Doom I
+        for game in ("doom2", "doom1"):
+            dm_cfg = PRESETS["Deathmatch Arena"].copy()
+            dm_cfg.game = game
+            dm_cfg.seed = 42
+            dm_wad = generate_wad(dm_cfg)
+            dm_rep = validate_wad(dm_wad.wad_bytes, game=game)
+            self.assertTrue(dm_rep.ok, f"DM {game}: {dm_rep.errors}")
+            dm_md = dm_wad.maps[0].map_data
+            self.assertEqual(dm_md.game_mode, "deathmatch")
+            dm_starts = sum(1 for t in dm_md.things if t.type_id == 11)
+            self.assertGreaterEqual(dm_starts, 8)
+            self.assertLessEqual(dm_starts, 12)
+            self.assertIn(dm_md.diagnostics["summary"]["grade"], ("A", "B", "C", "D"))
+
+        # Co-op Assault preset: >=4 coop starts, mp_extra_monsters > 0, MTF_MULTIPLAYER items
+        coop_cfg = PRESETS["Co-op Assault"].copy()
+        coop_cfg.seed = 42
+        coop_wad = generate_wad(coop_cfg)
+        coop_rep = validate_wad(coop_wad.wad_bytes, game=coop_cfg.game)
+        self.assertTrue(coop_rep.ok, coop_rep.errors)
+        coop_md = coop_wad.maps[0].map_data
+        self.assertEqual(coop_md.game_mode, "coop")
+        start_ids = {t.type_id for t in coop_md.things}
+        self.assertTrue({1, 2, 3, 4}.issubset(start_ids), f"Missing 4P co-op starts: {start_ids}")
+        self.assertGreater(coop_md.stats.mp_extra_monsters, 0)
+        self.assertTrue(any(t.flags & MTF_MULTIPLAYER for t in coop_md.things))
+
 
 if __name__ == "__main__":
     unittest.main()

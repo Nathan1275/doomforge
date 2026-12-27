@@ -125,8 +125,12 @@ class MapSlotPlan:
     par_time: int = 0
     intertext: str = ""
     end_game: bool = False
+    secret_next: str = ""
+    next_map: str = ""
 
     def normalize(self, game: str = "doom2") -> "MapSlotPlan":
+        import re
+        slot_re = re.compile(r"^(MAP\d\d|E[1-4]M[1-9])$")
         self.map_index = max(0, int(self.map_index))
         self.title = _ascii_clean(self.title).replace("\n", " ").strip()
         if self.size is not None and self.size not in _VALID_SIZES:
@@ -152,6 +156,10 @@ class MapSlotPlan:
         self.par_time = max(0, min(3600, int(self.par_time)))
         self.intertext = _ascii_clean(self.intertext).strip()
         self.end_game = bool(self.end_game)
+        sn = str(self.secret_next or "").strip().upper()
+        self.secret_next = sn if slot_re.match(sn) else ""
+        nm = str(self.next_map or "").strip().upper()
+        self.next_map = nm if slot_re.match(nm) else ""
         return self
 
     def copy(self) -> "MapSlotPlan":
@@ -177,6 +185,8 @@ class MapSlotPlan:
             par_time=int(data.get("par_time", 0)),
             intertext=str(data.get("intertext", "")),
             end_game=bool(data.get("end_game", False)),
+            secret_next=str(data.get("secret_next", "")),
+            next_map=str(data.get("next_map", "")),
         ).normalize(game)
 
 
@@ -190,6 +200,7 @@ class CampaignSettings:
     arc: str = "Classic Escalation"
     emit_umapinfo: bool = True
     emit_mapinfo: bool = True
+    include_secret_maps: bool = True
     intermission_flat: str = "FLOOR4_8"
     finale_text: str = "You have conquered the DoomForge stronghold.\nThe dimensional gate collapses behind you."
     slots: list[MapSlotPlan] = field(default_factory=list)
@@ -202,6 +213,7 @@ class CampaignSettings:
             self.arc = "Classic Escalation"
         self.emit_umapinfo = bool(self.emit_umapinfo)
         self.emit_mapinfo = bool(self.emit_mapinfo)
+        self.include_secret_maps = bool(self.include_secret_maps)
         self.intermission_flat = str(self.intermission_flat or "FLOOR4_8").strip().upper() or "FLOOR4_8"
         self.finale_text = _ascii_clean(self.finale_text or "").strip()
         cleaned: list[MapSlotPlan] = []
@@ -224,6 +236,7 @@ class CampaignSettings:
             arc=self.arc,
             emit_umapinfo=self.emit_umapinfo,
             emit_mapinfo=self.emit_mapinfo,
+            include_secret_maps=self.include_secret_maps,
             intermission_flat=self.intermission_flat,
             finale_text=self.finale_text,
             slots=[s.copy() for s in self.slots],
@@ -237,6 +250,7 @@ class CampaignSettings:
             "arc": self.arc,
             "emit_umapinfo": self.emit_umapinfo,
             "emit_mapinfo": self.emit_mapinfo,
+            "include_secret_maps": self.include_secret_maps,
             "intermission_flat": self.intermission_flat,
             "finale_text": self.finale_text,
             "slots": [s.to_dict() for s in self.slots],
@@ -251,6 +265,7 @@ class CampaignSettings:
             arc=str(data.get("arc", "Classic Escalation")),
             emit_umapinfo=bool(data.get("emit_umapinfo", True)),
             emit_mapinfo=bool(data.get("emit_mapinfo", True)),
+            include_secret_maps=bool(data.get("include_secret_maps", True)),
             intermission_flat=str(data.get("intermission_flat", "FLOOR4_8")),
             finale_text=str(
                 data.get(
@@ -281,7 +296,10 @@ def _pick_arc_profile(arc: str, frac: float, idx: int, count: int, base_cfg: Map
         }
     if arc == "Hellish Descent":
         theme = "fortress" if frac < 0.25 else ("mixed" if frac < 0.50 else "hell")
-        layout = ("dungeon", "labyrinth", "arena_hub")[idx % 3]
+        if is_final:
+            layout = "concentric_citadel" if count % 2 == 0 else "cross_bridge_fortress"
+        else:
+            layout = ("dungeon", "dense_compound", "concentric_citadel", "labyrinth", "cross_bridge_fortress", "arena_hub")[idx % 6]
         size = "medium" if frac < 0.45 else "large"
         density = "medium" if frac < 0.35 else "high"
         tier = "balanced" if frac < 0.30 else ("heavy" if not is_final else "boss")
@@ -290,7 +308,7 @@ def _pick_arc_profile(arc: str, frac: float, idx: int, count: int, base_cfg: Map
         boss = is_final or frac >= 0.70
     elif arc == "Episodic Techbase":
         theme = "techbase" if frac < 0.60 else ("industrial" if not is_final else "mixed")
-        layout = ("tech_complex", "open_courtyard", "arena_hub")[idx % 3]
+        layout = ("tech_complex", "dense_compound", "open_courtyard", "grand_courtyard", "arena_hub")[idx % 5]
         size = "small" if frac < 0.30 else ("medium" if frac < 0.75 else "large")
         density = "low" if idx == 0 else ("medium" if frac < 0.75 else "high")
         tier = "low" if idx == 0 else ("balanced" if not is_final else "heavy")
@@ -299,7 +317,7 @@ def _pick_arc_profile(arc: str, frac: float, idx: int, count: int, base_cfg: Map
         boss = is_final and count >= 3
     elif arc == "Slaughter Gauntlet":
         theme = ("industrial", "fortress", "hell")[idx % 3] if not is_final else "hell"
-        layout = ("open_courtyard", "arena_hub")[idx % 2]
+        layout = ("grand_courtyard", "cross_bridge_fortress", "concentric_citadel", "open_courtyard", "arena_hub")[idx % 5]
         size = "large" if frac < 0.75 else "huge"
         density = "high" if idx == 0 else "slaughter"
         tier = "heavy" if frac < 0.4 else "boss"
@@ -309,7 +327,7 @@ def _pick_arc_profile(arc: str, frac: float, idx: int, count: int, base_cfg: Map
     else:  # Classic Escalation
         if frac < 0.34:
             theme = "techbase"
-            layout = "tech_complex" if idx % 2 == 0 else "open_courtyard"
+            layout = ("tech_complex", "dense_compound", "open_courtyard")[idx % 3]
             size = "small" if idx == 0 else "medium"
             density = "low" if idx == 0 else "medium"
             tier = "low" if idx == 0 else "balanced"
@@ -318,7 +336,7 @@ def _pick_arc_profile(arc: str, frac: float, idx: int, count: int, base_cfg: Map
             boss = False
         elif frac < 0.68:
             theme = "industrial" if idx % 2 == 0 else "fortress"
-            layout = "dungeon" if idx % 2 == 0 else "labyrinth"
+            layout = ("dungeon", "grand_courtyard", "labyrinth")[idx % 3]
             size = "medium" if frac < 0.55 else "large"
             density = "medium"
             tier = "balanced" if frac < 0.55 else "heavy"
@@ -327,7 +345,7 @@ def _pick_arc_profile(arc: str, frac: float, idx: int, count: int, base_cfg: Map
             boss = False
         else:
             theme = "hell" if frac >= 0.78 else "mixed"
-            layout = "arena_hub" if is_final else "dungeon"
+            layout = "concentric_citadel" if is_final else ("cross_bridge_fortress" if idx % 2 == 0 else "dungeon")
             size = "large"
             density = "high"
             tier = "boss" if is_final else "heavy"
@@ -427,6 +445,82 @@ def _format_intertext_umapinfo(text: str) -> str:
     return quoted
 
 
+def plan_secret_bonus_maps(cfg: MapConfig, regular_slot_plans: list[MapSlotPlan]) -> tuple[int | None, list[tuple[str, MapSlotPlan]]]:
+    """Configure host secret_next and return (host_idx, [(slot_name, bonus_slot_plan), ...])."""
+    if not (cfg.campaign.enabled and cfg.campaign.include_secret_maps and cfg.include_secret_exits and cfg.map_count >= 2):
+        return None, []
+
+    bonuses: list[tuple[str, MapSlotPlan]] = []
+    if cfg.game == "doom2" and cfg.map_count < 31:
+        host_idx = min(cfg.map_count - 2, 14)
+        ret_slot = cfg.map_slot_name(host_idx + 1)
+        regular_slot_plans[host_idx].secret_next = "MAP31"
+        has_super = cfg.map_count >= 4
+        sp31 = MapSlotPlan(
+            map_index=30,
+            title="Secret Vault",
+            size=cfg.size,
+            theme="fortress",
+            layout="concentric_citadel",
+            monster_density=cfg.monster_density,
+            monster_tier="heavy" if cfg.monster_density != "none" else "balanced",
+            key_count=min(2, cfg.key_count) if cfg.key_count > 0 else 1,
+            allow_boss=False,
+            sky="SKY2",
+            music="D_EVIL",
+            par_time=210,
+            end_game=False,
+            secret_next="MAP32" if has_super else "",
+            next_map=ret_slot,
+        ).normalize("doom2")
+        bonuses.append(("MAP31", sp31))
+        if has_super:
+            sp32 = MapSlotPlan(
+                map_index=31,
+                title="Super Secret Sanctum",
+                size=cfg.size,
+                theme="hell",
+                layout="cross_bridge_fortress",
+                monster_density=cfg.monster_density,
+                monster_tier="boss" if cfg.monster_density != "none" else "balanced",
+                key_count=min(2, cfg.key_count) if cfg.key_count > 0 else 1,
+                allow_boss=cfg.allow_cyber_spider,
+                sky="SKY3",
+                music="D_ULTIMA",
+                par_time=240,
+                end_game=False,
+                next_map=ret_slot,
+            ).normalize("doom2")
+            bonuses.append(("MAP32", sp32))
+        return host_idx, bonuses
+
+    if cfg.game == "doom1" and cfg.map_count < 9:
+        host_idx = min(cfg.map_count - 2, 2)
+        ret_slot = cfg.map_slot_name(host_idx + 1)
+        secret_slot = f"E{cfg.episode}M9"
+        regular_slot_plans[host_idx].secret_next = secret_slot
+        sp9 = MapSlotPlan(
+            map_index=8,
+            title="Secret Sanctum",
+            size=cfg.size,
+            theme="fortress" if cfg.episode == 1 else "hell",
+            layout="concentric_citadel",
+            monster_density=cfg.monster_density,
+            monster_tier="heavy" if cfg.monster_density != "none" else "balanced",
+            key_count=min(2, cfg.key_count) if cfg.key_count > 0 else 1,
+            allow_boss=False,
+            sky=default_sky_for_slot("doom1", cfg.episode, 8, 9),
+            music=default_music_for_slot("doom1", cfg.episode, 8),
+            par_time=210,
+            end_game=False,
+            next_map=ret_slot,
+        ).normalize("doom1")
+        bonuses.append((secret_slot, sp9))
+        return host_idx, bonuses
+
+    return None, []
+
+
 def generate_umapinfo(cfg: MapConfig, maps: list[Any], slot_plans: list[MapSlotPlan]) -> str:
     """Emit UMAPINFO Rev 2.2 lump compatible with DSDA-Doom, PrBoom+, Woof, and GZDoom."""
     blocks: list[str] = []
@@ -443,7 +537,7 @@ def generate_umapinfo(cfg: MapConfig, maps: list[Any], slot_plans: list[MapSlotP
         music = (sp.music or default_music_for_slot(cfg.game, cfg.episode, idx)).upper()
         par = sp.par_time if sp.par_time > 0 else max(30, int(round((gm.map_data.stats.estimated_minutes if gm.map_data.stats else 2.5) * 60)))
 
-        is_last = idx == total - 1 or sp.end_game
+        is_last = (idx == total - 1 and not sp.next_map) or sp.end_game
         lines = [
             f"map {slot_name}",
             "{",
@@ -461,8 +555,10 @@ def generate_umapinfo(cfg: MapConfig, maps: list[Any], slot_plans: list[MapSlotP
                 lines.append(f'  interbackdrop = "{backdrop}"')
                 lines.append(f"  intertext = {_format_intertext_umapinfo(finale)}")
         else:
-            next_slot = maps[idx + 1].map_data.slot.upper()
+            next_slot = sp.next_map.upper() if sp.next_map else maps[idx + 1].map_data.slot.upper()
             lines.append(f'  next = "{next_slot}"')
+            if sp.secret_next:
+                lines.append(f'  nextsecret = "{sp.secret_next.upper()}"')
             if sp.intertext:
                 lines.append(f'  interbackdrop = "{backdrop}"')
                 lines.append(f"  intertext = {_format_intertext_umapinfo(sp.intertext)}")
@@ -487,7 +583,7 @@ def generate_mapinfo(cfg: MapConfig, maps: list[Any], slot_plans: list[MapSlotPl
         sky = (sp.sky or default_sky_for_slot(cfg.game, cfg.episode, idx, total)).upper()
         music = (sp.music or default_music_for_slot(cfg.game, cfg.episode, idx)).upper()
         par = sp.par_time if sp.par_time > 0 else max(30, int(round((gm.map_data.stats.estimated_minutes if gm.map_data.stats else 2.5) * 60)))
-        is_last = idx == total - 1 or sp.end_game
+        is_last = (idx == total - 1 and not sp.next_map) or sp.end_game
 
         lines = [
             f'map {slot_name} "{title}"',
@@ -502,8 +598,10 @@ def generate_mapinfo(cfg: MapConfig, maps: list[Any], slot_plans: list[MapSlotPl
             end_target = "EndGame1" if cfg.game == "doom1" else "EndGameC"
             lines.append(f'  next = "{end_target}"')
         else:
-            next_slot = maps[idx + 1].map_data.slot.upper()
+            next_slot = sp.next_map.upper() if sp.next_map else maps[idx + 1].map_data.slot.upper()
             lines.append(f'  next = "{next_slot}"')
+            if sp.secret_next:
+                lines.append(f'  secretnext = "{sp.secret_next.upper()}"')
         lines.append("}")
         blocks.append("\n".join(lines))
 

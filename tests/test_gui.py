@@ -52,6 +52,8 @@ class TestGuiSmoke(unittest.TestCase):
             # Phase 8: verify Overlays menu, live Map Overview card, HoverTooltip show/hide, and zero binding leak
             self.assertIn("Rooms:", app._overview_var.get())
             self.assertIn("direct /", app._overview_var.get())
+            self.assertIn("Diag:", app._overview_var.get())
+            self.assertIn("SatTP:", app._overview_var.get())
             self.assertTrue(hasattr(app, "_overlays_menu"))
             self.assertGreaterEqual(app._overlays_menu.index("end"), 11)
             app._overlays_menu.invoke(12)  # Show All
@@ -93,11 +95,11 @@ class TestGuiSmoke(unittest.TestCase):
             root.update()
             self.assertEqual(app.notebook.bind("<Motion>"), before_motion)
 
-            # Phase 8: verify header and 2-row viewport toolbar fit at 1200x720 min-width
+            # Phase 8/12: verify header and 3-row viewport toolbar fit at 1200x720 min-width
             root.geometry("1200x720")
             root.update_idletasks()
             root.update()
-            for bar in (app._vbar_top, app._vbar_diag):
+            for bar in (app._vbar_top, app._vbar_diag, app._vbar_edit):
                 bw = bar.winfo_width()
                 self.assertGreater(bw, 400)
                 for child in bar.winfo_children():
@@ -392,6 +394,89 @@ class TestGuiSmoke(unittest.TestCase):
             self._pump_until_ready(root, app)
             self.assertEqual(app.current_wad.maps[0].map_data.layout, "cross_bridge_fortress")
             self.assertTrue(any(r.role == "cross_bridge_hall" for r in app.current_wad.maps[0].map_data.rooms))
+
+            # Phase 12-13 smoke checks: Blueprint Edit Mode, DM/Co-op presets, PWAD texture pack import
+            app.set_edit_mode("move")
+            self.assertEqual(app._edit_mode_var.get(), "move")
+            md_bp = app.current_wad.maps[0].map_data
+            ed_rms = [r for r in md_bp.rooms if r.role not in ("start", "exit", "secret", "key_shrine")]
+            self.assertGreaterEqual(len(ed_rms), 2)
+            self.assertTrue(app.move_room_to(ed_rms[0].room_id, ed_rms[0].gx0 + 2, ed_rms[0].gy0))
+            self._pump_until_ready(root, app)
+            self.assertTrue(app.current_report.ok, app.current_report.errors)
+
+            max_gx = max(r.gx1 for r in app.current_wad.maps[0].map_data.rooms)
+            min_gy = min(r.gy0 for r in app.current_wad.maps[0].map_data.rooms)
+            new_rid = app.add_custom_room_at(max_gx + 8, min_gy, width_cells=12, height_cells=12)
+            self._pump_until_ready(root, app)
+            self.assertTrue(app.current_report.ok, app.current_report.errors)
+            self.assertIsNotNone(app._room_by_id(new_rid))
+
+            app.set_edit_mode("link")
+            ed2 = [r for r in app.current_wad.maps[0].map_data.rooms if r.role not in ("start", "exit", "secret") and r.room_id != new_rid]
+            app.toggle_room_link(ed2[0].room_id, new_rid)
+            self._pump_until_ready(root, app)
+            self.assertTrue(app.current_report.ok, app.current_report.errors)
+
+            self.assertTrue(app.delete_room_by_id(new_rid))
+            self._pump_until_ready(root, app)
+            self.assertIsNone(app._room_by_id(new_rid))
+
+            app.reset_blueprint_edits()
+            self._pump_until_ready(root, app)
+            app.set_edit_mode("select")
+            self.assertTrue(app.current_report.ok, app.current_report.errors)
+
+            # Deathmatch Arena & Co-op Assault presets
+            app.preset_var.set("Deathmatch Arena")
+            app._on_preset_selected()
+            self._pump_until_ready(root, app)
+            self.assertEqual(app.current_wad.maps[0].map_data.game_mode, "deathmatch")
+            self.assertTrue(app.current_report.ok, app.current_report.errors)
+
+            app.preset_var.set("Co-op Assault")
+            app._on_preset_selected()
+            self._pump_until_ready(root, app)
+            self.assertEqual(app.current_wad.maps[0].map_data.game_mode, "coop")
+            self.assertTrue(app.current_report.ok, app.current_report.errors)
+
+            # ThemeEditorDialog.import_texture_pack + _on_autofill_pack using temp themes path
+            import struct
+            from doomforge.wad import serialize_pwad
+            from doomforge.themes import delete_custom_theme
+
+            pnames = struct.pack("<I", 1) + b"PATCH1\x00\x00"
+            tex_hdr = struct.pack("<8sIhhIH", b"GUIPACK1", 0, 128, 128, 0, 1)
+            tex_patch = struct.pack("<hhHhh", 0, 0, 0, 1, 0)
+            tex1 = struct.pack("<Ii", 1, 8) + tex_hdr + tex_patch
+            synth_wad = serialize_pwad([], extra_lumps=[
+                ("PNAMES", pnames),
+                ("TEXTURE1", tex1),
+                ("FF_START", b""),
+                ("GUIFLAT1", bytes([7]) * 4096),
+                ("FF_END", b""),
+            ])
+            with tempfile.TemporaryDirectory() as tmp:
+                dlg = ThemeEditorDialog(
+                    root,
+                    initial_theme="techbase",
+                    themes_path=Path(tmp) / "custom_themes.json",
+                    ui_font=app.ui_font,
+                    mono_font=app.mono_font,
+                )
+                try:
+                    res = dlg.import_texture_pack(synth_wad, source_name="guitest.wad")
+                    self.assertIn("GUIPACK1", res["all_textures"])
+                    self.assertIn("GUIFLAT1", res["all_flats"])
+                    self.assertTrue(dlg._on_autofill_pack())
+                    self.assertEqual(dlg._vars["wall_primary"].get(), "GUIPACK1")
+                    self.assertEqual(dlg._vars["floor_primary"].get(), "GUIFLAT1")
+                    td_col = dlg._collect_theme_def()
+                    self.assertIn("GUIPACK1", td_col.external_textures)
+                    self.assertIn("GUIFLAT1", td_col.external_flats)
+                    delete_custom_theme(td_col.name)
+                finally:
+                    dlg.destroy()
 
             # Phase 8 screenshot hooks (World tab w/ Overview Card, Architecture tab, Live Hover Tooltip)
             shot_world = os.environ.get("DOOMFORGE_GUI_SHOT_WORLD")

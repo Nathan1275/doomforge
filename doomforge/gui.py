@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 import queue
 import random
@@ -24,6 +25,7 @@ from .config import (
     EDGE_LIFT_MODES,
     EdgeOverride,
     GAMES,
+    GAME_MODES,
     HEALTH_BALANCES,
     LAYOUT_STYLES,
     LIGHTING_MOODS,
@@ -46,7 +48,7 @@ from .campaign_editor import CampaignEditorDialog
 from .diagnostics import compute_balance_autofix
 from .diagnostics_dialog import GRADE_COLORS, PlayabilityDiagnosticsDialog
 from .generator import GeneratedMap, GeneratedWad, generate_wad
-from .iso_view import draw_iso_canvas, hit_test_iso, render_iso_png
+from .iso_view import _shade_hex, draw_iso_canvas, hit_test_iso, render_iso_png, sample_quad_bezier
 from .launcher import (
     detect_iwads,
     detect_source_ports,
@@ -216,6 +218,11 @@ class DoomForgeApp:
         self._pan_y: float = 0.0
         self._drag_start: tuple[int, int, float, float] | None = None
         self._drag_origin_px: tuple[int, int] | None = None
+        self._edit_mode_var = tk.StringVar(value="select")
+        self._edit_mode_btns: dict[str, ttk.Button] = {}
+        self._link_src_room_id: int | None = None
+        self._move_drag: dict[str, Any] | None = None
+        self._edit_hint_var = tk.StringVar(value="Click to inspect • Drag bg to pan")
 
         # Tk Variables bound to MapConfig
         self._vars: dict[str, tk.Variable] = {}
@@ -547,6 +554,13 @@ class DoomForgeApp:
             "include_sound_blocking": tk.BooleanVar(value=self.config.include_sound_blocking),
             "include_shaped_rooms": tk.BooleanVar(value=self.config.include_shaped_rooms),
             "include_boss_arena": tk.BooleanVar(value=self.config.include_boss_arena),
+            "include_secret_exits": tk.BooleanVar(value=self.config.include_secret_exits),
+            "include_walkover_traps": tk.BooleanVar(value=self.config.include_walkover_traps),
+            "include_remote_switches": tk.BooleanVar(value=self.config.include_remote_switches),
+            "include_caverns": tk.BooleanVar(value=self.config.include_caverns),
+            "include_rotundas": tk.BooleanVar(value=self.config.include_rotundas),
+            "include_balconies": tk.BooleanVar(value=self.config.include_balconies),
+            "game_mode": tk.StringVar(value=self.config.game_mode),
             "key_count": tk.IntVar(value=self.config.key_count),
             "secret_count": tk.IntVar(value=self.config.secret_count),
             "monster_density": tk.StringVar(value=self.config.monster_density),
@@ -613,10 +627,18 @@ class DoomForgeApp:
         d["variation_seed"] = self.config.variation_seed
         d["room_overrides"] = {str(k): v.to_dict() for k, v in self.config.room_overrides.items()}
         d["edge_overrides"] = {k: v.to_dict() for k, v in self.config.edge_overrides.items()}
+        d["custom_rooms"] = copy.deepcopy(self.config.custom_rooms)
+        d["deleted_room_ids"] = list(self.config.deleted_room_ids)
+        d["custom_edges"] = list(self.config.custom_edges)
+        d["deleted_edges"] = list(self.config.deleted_edges)
         d["extra_map_overrides"] = {
             str(mk): {
                 "rooms": {str(rk): rv.to_dict() for rk, rv in mv.get("rooms", {}).items()},
                 "edges": {ek: ev.to_dict() for ek, ev in mv.get("edges", {}).items()},
+                "custom_rooms": copy.deepcopy(mv.get("custom_rooms", [])),
+                "deleted_room_ids": list(mv.get("deleted_room_ids", [])),
+                "custom_edges": list(mv.get("custom_edges", [])),
+                "deleted_edges": list(mv.get("deleted_edges", [])),
             }
             for mk, mv in self.config.extra_map_overrides.items()
         }
@@ -646,12 +668,15 @@ class DoomForgeApp:
     def _update_counts_label(self) -> None:
         r_ov = self.config.get_room_overrides(self.active_map_index)
         e_ov = self.config.get_edge_overrides(self.active_map_index)
+        bp = self.config.get_blueprint_edits(self.active_map_index)
+        bp_cnt = len(bp["custom_rooms"]) + len(bp["deleted_room_ids"]) + len(bp["custom_edges"]) + len(bp["deleted_edges"])
         pinned = sum(1 for ov in r_ov.values() if ov.pinned)
-        edited = len(r_ov) + len(e_ov)
+        edited = len(r_ov) + len(e_ov) + bp_cnt
         nr, ne = len(r_ov), len(e_ov)
         self._insp_counts_var.set(f"{pinned} pin • {edited} edit{'s' if edited != 1 else ''}")
+        bp_part = f" • {bp_cnt} bp" if bp_cnt else ""
         self.sel_summary_var.set(
-            f"{pinned} pinned • {nr} room{'s' if nr != 1 else ''} • {ne} corridor{'s' if ne != 1 else ''}" if edited else ""
+            f"{pinned} pinned • {nr} room{'s' if nr != 1 else ''} • {ne} corridor{'s' if ne != 1 else ''}{bp_part}" if edited else ""
         )
 
     def _update_map_count_limit(self) -> None:
@@ -996,6 +1021,30 @@ class DoomForgeApp:
         seeds_btn.pack(side="right", padx=1)
         attach_tooltip(seeds_btn, "seed_browser_btn")
 
+        # Row 3: Interactive Blueprint Edit Mode bar (dedicated row keeps rows 1 & 2 unclipped at 1200x720)
+        self._vbar_edit = ttk.Frame(vbar, style="Header.TFrame")
+        self._vbar_edit.pack(side="top", fill="x", pady=(2, 0))
+        ttk.Label(self._vbar_edit, text="Edit:", style="Bar.TLabel").pack(side="left", padx=(0, 3))
+        for mk, lbl, tkey in (
+            ("select", "Select", "edit_select"),
+            ("move", "Move", "edit_move"),
+            ("add_room", "+ Room", "edit_add_room"),
+            ("link", "Link", "edit_link"),
+        ):
+            eb = ttk.Button(
+                self._vbar_edit,
+                text=lbl,
+                style="HeaderActive.TButton" if mk == "select" else "Header.TButton",
+                command=lambda m=mk: self.set_edit_mode(m),
+            )
+            eb.pack(side="left", padx=1)
+            attach_tooltip(eb, tkey)
+            self._edit_mode_btns[mk] = eb
+        rst_btn = ttk.Button(self._vbar_edit, text="Reset Edits", style="Header.TButton", command=self.reset_blueprint_edits)
+        rst_btn.pack(side="left", padx=(4, 4))
+        attach_tooltip(rst_btn, "edit_reset")
+        ttk.Label(self._vbar_edit, textvariable=self._edit_hint_var, style="Bar.TLabel").pack(side="right", padx=(2, 2))
+
         # Dedicated Hover / Selection Strip (packed before expanding canvas so it never clips!)
         hover_strip = ttk.Frame(center, style="HoverStrip.TFrame", padding=(10, 3))
         hover_strip.pack(side="bottom", fill="x")
@@ -1181,6 +1230,9 @@ class DoomForgeApp:
                 "include_crushers": True,
                 "include_setpieces": True,
                 "include_boss_arena": True,
+                "include_secret_exits": True,
+                "include_walkover_traps": True,
+                "include_remote_switches": True,
             }
         else:
             vals = {
@@ -1193,6 +1245,9 @@ class DoomForgeApp:
                 "include_crushers": False,
                 "include_setpieces": True,
                 "include_boss_arena": False,
+                "include_secret_exits": False,
+                "include_walkover_traps": False,
+                "include_remote_switches": False,
             }
         for k, v in vals.items():
             self._vars[k].set(v)
@@ -1319,6 +1374,9 @@ class DoomForgeApp:
         cr = self._add_check(c2, "Courtyard Battlements / Parapets", "include_parapets", cr)
         cr = self._add_check(c2, "Recessed Lookout Windows", "include_windows", cr)
         cr = self._add_check(c2, "Dynamic Lighting (Flicker / Blink / Glow)", "include_dynamic_lights", cr)
+        cr = self._add_check(c2, "Organic Caverns (Natural Rock Caves)", "include_caverns", cr)
+        cr = self._add_check(c2, "Circular Rotundas (Arc Stairs + Oculus)", "include_rotundas", cr)
+        cr = self._add_check(c2, "Balcony Courtyards (+48u Sniper Ring)", "include_balconies", cr)
         pf_btn = ttk.Button(c2, text="Prefab Library…", style="Dark.TButton", command=self._on_open_prefab_library)
         pf_btn.grid(row=cr, column=0, columnspan=2, sticky="ew", pady=(6, 2))
         attach_tooltip(pf_btn, "prefabs_btn")
@@ -1336,11 +1394,14 @@ class DoomForgeApp:
         cr = self._add_check(c1, "Teleporter Pairs (Same Sub-Zone)", "include_teleporters", cr)
         cr = self._add_check(c1, "Switch-Operated Security Bars", "include_switch_bars", cr)
         cr = self._add_check(c1, "Hazard Bridges (S1 20)", "include_bridges", cr)
+        cr = self._add_check(c1, "Remote Switch Vaults (S1 103)", "include_remote_switches", cr)
+        cr = self._add_check(c1, "Secret Exit Switch (S1 51)", "include_secret_exits", cr)
 
         c2, r = self._make_card(f, "Hazards, Traps & Setpieces", r)
         cr = 1
         cr = self._add_check(c2, "Damaging Hazard Pits (Nukage/Lava)", "include_hazards", cr)
         cr = self._add_check(c2, "Ambush Trap Closets", "include_traps", cr)
+        cr = self._add_check(c2, "Lowering Wall Traps (W1 38)", "include_walkover_traps", cr)
         cr = self._add_check(c2, "Crushing Ceilings (WR 73)", "include_crushers", cr)
         cr = self._add_check(c2, "Setpiece Rooms (Arenas, Towers, Labs)", "include_setpieces", cr)
         cr = self._add_check(c2, "Boss Arena Finale Setpiece", "include_boss_arena", cr)
@@ -1373,6 +1434,7 @@ class DoomForgeApp:
 
         c1, r = self._make_card(f, "Progression & AI", r)
         cr = 1
+        _, cr = self._add_combo(c1, "Game Mode", "game_mode", GAME_MODES, cr)
         _, cr = self._add_spin(c1, "Key Locks (0–3)", "key_count", 0, 3, cr)
         _, cr = self._add_spin(c1, "Secret Rooms (0–5)", "secret_count", 0, 5, cr)
         cr = self._add_check(c1, "Sound Blocking & Ambush AI", "include_sound_blocking", cr)
@@ -1702,6 +1764,9 @@ class DoomForgeApp:
         b_rs = ttk.Button(btn_wrap, text="Reset Room", style="Dark.TButton", command=lambda: self._reset_single_room(self.selected_room_id))
         b_rs.pack(fill="x", pady=2)
         attach_tooltip(b_rs, "insp_reset")
+        self._insp_delete_btn = ttk.Button(btn_wrap, text="Delete Room", style="Dark.TButton", command=lambda: self.delete_room_by_id(self.selected_room_id))
+        self._insp_delete_btn.pack(fill="x", pady=2)
+        attach_tooltip(self._insp_delete_btn, "insp_delete_room")
         b_cl = ttk.Button(btn_wrap, text="Clear All Edits", style="Dark.TButton", command=self._on_clear_all_overrides)
         b_cl.pack(fill="x", pady=2)
         attach_tooltip(b_cl, "insp_clear_all")
@@ -1940,9 +2005,10 @@ class DoomForgeApp:
                 "secret", "spiral_tower", "nukage_bridge", "overlook_hall", "boss_arena",
                 "grand_plaza", "concentric_ring", "cross_bridge_hall",
                 "watchtower_court", "flared_bastion", "causeway_nave",
+                "cavern", "rotunda", "balcony_court",
             )
             self._insp_outdoor_chk.configure(
-                state="disabled" if rm.role in ("secret", "spiral_tower", "causeway_nave") else "normal"
+                state="disabled" if rm.role in ("secret", "spiral_tower", "causeway_nave", "cavern") else "normal"
             )
             self._insp_pillars_chk.configure(
                 state="disabled"
@@ -1954,6 +2020,8 @@ class DoomForgeApp:
                 if (rm.is_boss_arena or rm.role in (_self_struct_roles + ("computer_lab",)))
                 else "normal"
             )
+            if hasattr(self, "_insp_delete_btn"):
+                self._insp_delete_btn.configure(state="normal" if self._can_delete_room(rm) else "disabled")
         finally:
             self._inspector_loading = False
 
@@ -2237,9 +2305,138 @@ class DoomForgeApp:
         self.config.clear_map_overrides(self.active_map_index)
         if self.active_map_index == 0:
             self.config.variation_seed = 0
+        self._link_src_room_id = None
+        self._move_drag = None
         self._preserve_camera = True
         self._update_counts_label()
         self._populate_inspector()
+        self.trigger_generate(immediate=True)
+
+    # ------------------------------------------------------------------ Interactive Blueprint Editing
+    def set_edit_mode(self, mode: str) -> None:
+        if mode not in ("select", "move", "add_room", "link"):
+            return
+        self._edit_mode_var.set(mode)
+        self._link_src_room_id = None
+        self._move_drag = None
+        if hasattr(self, "canvas"):
+            self.canvas.delete("move_ghost")
+            cursor_map = {
+                "select": "crosshair",
+                "move": "fleur",
+                "add_room": "plus",
+                "link": "hand2",
+            }
+            self.canvas.configure(cursor=cursor_map[mode])
+        for mk, btn in self._edit_mode_btns.items():
+            btn.configure(style="HeaderActive.TButton" if mk == mode else "Header.TButton")
+        hints = {
+            "select": "Click to inspect • Drag bg to pan",
+            "move": "Drag room (64u snap)",
+            "add_room": "Click empty space to add",
+            "link": "Click 2 rooms or corridor",
+        }
+        self._edit_hint_var.set(hints[mode])
+        self._redraw_map()
+
+    def move_room_to(self, room_id: int, gx0: int, gy0: int) -> bool:
+        rm = self._room_by_id(room_id)
+        if rm is None or rm.role == "secret":
+            return False
+        nx0 = (int(gx0) // 2) * 2
+        ny0 = (int(gy0) // 2) * 2
+        self._push_undo_snapshot()
+        ov = self._ensure_override(room_id)
+        ov.gx0 = nx0
+        ov.gy0 = ny0
+        ov.normalize()
+        self._preserve_camera = True
+        self.preset_var.set("Custom")
+        self._update_counts_label()
+        self.status_var.set(f"Moved room #{room_id} to ({nx0 * 32}, {ny0 * 32}).")
+        self.trigger_generate(immediate=True)
+        return True
+
+    def add_custom_room_at(self, gx0: int, gy0: int, width_cells: int = 12, height_cells: int = 12) -> int:
+        self._push_undo_snapshot()
+        entry = self.config.add_custom_room(
+            self.active_map_index,
+            gx0=gx0,
+            gy0=gy0,
+            width_cells=width_cells,
+            height_cells=height_cells,
+        )
+        new_id = int(entry["room_id"])
+        self.selected_room_id = new_id
+        self.selected_edge_key = None
+        self._preserve_camera = True
+        self.preset_var.set("Custom")
+        self._update_counts_label()
+        self.status_var.set(f"Added custom room #{new_id} at ({entry['gx0'] * 32}, {entry['gy0'] * 32}).")
+        self.trigger_generate(immediate=True)
+        return new_id
+
+    def _can_delete_room(self, rm: RoomMeta | None) -> bool:
+        if rm is None or rm.role in ("start", "exit", "secret"):
+            return False
+        gm = self._active_map()
+        if not gm:
+            return False
+        non_secret = sum(1 for r in gm.map_data.rooms if r.role != "secret")
+        return non_secret > 3
+
+    def delete_room_by_id(self, room_id: int | None) -> bool:
+        rm = self._room_by_id(room_id)
+        if not self._can_delete_room(rm):
+            self.status_var.set("Cannot delete Start/Exit/Secret room or drop below 3 rooms.")
+            return False
+        assert rm is not None
+        self._push_undo_snapshot()
+        self.config.delete_room(self.active_map_index, rm.room_id)
+        if self.selected_room_id == rm.room_id:
+            self.selected_room_id = None
+        if self._link_src_room_id == rm.room_id:
+            self._link_src_room_id = None
+        self._preserve_camera = True
+        self.preset_var.set("Custom")
+        self._update_counts_label()
+        self.status_var.set(f"Deleted room #{rm.room_id} ({rm.name}).")
+        self.trigger_generate(immediate=True)
+        return True
+
+    def toggle_room_link(self, room_a: int, room_b: int) -> str:
+        if int(room_a) == int(room_b):
+            self._link_src_room_id = None
+            return "noop"
+        gm = self._active_map()
+        ek = canonical_edge_key(room_a, room_b)
+        connected = False
+        if gm:
+            connected = any(cm.get("edge_key") == ek for cm in gm.map_data.corridor_meta)
+        self._push_undo_snapshot()
+        action = self.config.toggle_custom_edge(
+            self.active_map_index,
+            room_a,
+            room_b,
+            currently_connected=connected,
+        )
+        self._link_src_room_id = None
+        self._preserve_camera = True
+        self.preset_var.set("Custom")
+        self._update_counts_label()
+        self.status_var.set(f"Corridor link #{room_a} ↔ #{room_b}: {action}.")
+        self.trigger_generate(immediate=True)
+        return action
+
+    def reset_blueprint_edits(self) -> None:
+        self._push_undo_snapshot()
+        self.config.clear_blueprint_edits(self.active_map_index)
+        self._link_src_room_id = None
+        self._move_drag = None
+        self._preserve_camera = True
+        self._update_counts_label()
+        self._populate_inspector()
+        self.status_var.set("Cleared blueprint moves, custom rooms, deletions, and custom links.")
         self.trigger_generate(immediate=True)
 
     # ------------------------------------------------------------------ View Mode & Studio Dialogs
@@ -2258,6 +2455,8 @@ class DoomForgeApp:
         if mode not in ("2d", "iso"):
             return
         self._view_mode = mode
+        if mode == "iso" and self._edit_mode_var.get() != "select":
+            self.set_edit_mode("select")
         self._update_view_buttons()
         self.fit_view()
 
@@ -2337,7 +2536,7 @@ class DoomForgeApp:
         if idx == 0:
             self.config.room_overrides = pinned_ov
         else:
-            self.config.extra_map_overrides.setdefault(idx, {"rooms": {}, "edges": {}})["rooms"] = pinned_ov
+            self.config._ensure_extra_bucket(idx)["rooms"] = pinned_ov
         self.config.variation_seed += 1
         self._preserve_camera = True
         self._update_counts_label()
@@ -2652,10 +2851,20 @@ class DoomForgeApp:
                 1 for th in md.things
                 if (td := get_thing_def(th.type_id)) is not None and td.category == "weapon"
             )
+            extra_parts: list[str] = [
+                f"Diag: {st.diagonal_corridors}",
+                f"SatTP: {st.teleport_wings}",
+            ]
+            if st.secret_exits:
+                extra_parts.append(f"SecEx: {st.secret_exits}")
+            if st.remote_switches:
+                extra_parts.append(f"RemSw: {st.remote_switches}")
+            mode_tag = "" if md.game_mode == "singleplayer" else f" [{md.game_mode.upper()}]"
             self._overview_var.set(
-                f"Slot:    {md.slot}  ({md.theme})\n"
+                f"Slot:    {md.slot}  ({md.theme}){mode_tag}\n"
                 f"Rooms:   {len(md.rooms)}  (Secrets: {st.secrets})\n"
                 f"Links:   {st.direct_connections} direct / {st.corridor_connections} hall\n"
+                f"Phase9+: {'  •  '.join(extra_parts)}\n"
                 f"Enemies: {st.monsters_easy}E / {st.monsters_medium}M / {st.monsters_hard}H\n"
                 f"Weapons: {weap_cnt}  •  Grade: {grade}\n"
                 f"Shapes:  {st.shaped_rooms}  •  Boss: {st.boss_arenas}"
@@ -2834,11 +3043,53 @@ class DoomForgeApp:
     def _on_pan_start(self, evt: Any) -> None:
         if self._view_mode == "iso":
             self._drag_start = (evt.x, evt.y, self._iso_pan_x, self._iso_pan_y)
-        else:
-            self._drag_start = (evt.x, evt.y, self._pan_x, self._pan_y)
+            self._drag_origin_px = (evt.x, evt.y)
+            return
+        mode = self._edit_mode_var.get()
+        if mode == "move":
+            wx, wy = self._s2w(evt.x, evt.y)
+            rm = self._room_at_world(wx, wy)
+            if rm is not None and rm.role != "secret":
+                self._move_drag = {
+                    "room_id": rm.room_id,
+                    "start_wx": wx,
+                    "start_wy": wy,
+                    "orig_gx0": rm.gx0,
+                    "orig_gy0": rm.gy0,
+                    "width_cells": rm.width_cells,
+                    "height_cells": rm.height_cells,
+                    "new_gx0": rm.gx0,
+                    "new_gy0": rm.gy0,
+                }
+                self._drag_origin_px = (evt.x, evt.y)
+                self._drag_start = None
+                return
+        self._move_drag = None
+        self._drag_start = (evt.x, evt.y, self._pan_x, self._pan_y)
         self._drag_origin_px = (evt.x, evt.y)
 
     def _on_pan_move(self, evt: Any) -> None:
+        if self._move_drag is not None and self._view_mode == "2d":
+            wx, wy = self._s2w(evt.x, evt.y)
+            dx_cells = int(round((wx - self._move_drag["start_wx"]) / 64.0)) * 2
+            dy_cells = int(round((wy - self._move_drag["start_wy"]) / 64.0)) * 2
+            new_gx0 = self._move_drag["orig_gx0"] + dx_cells
+            new_gy0 = self._move_drag["orig_gy0"] + dy_cells
+            self._move_drag["new_gx0"] = new_gx0
+            self._move_drag["new_gy0"] = new_gy0
+            w_cells = self._move_drag["width_cells"]
+            h_cells = self._move_drag["height_cells"]
+            self.canvas.delete("move_ghost")
+            sx0, sy1 = self._w2s(new_gx0 * 32, (new_gy0 + h_cells) * 32)
+            sx1, sy0 = self._w2s((new_gx0 + w_cells) * 32, new_gy0 * 32)
+            self.canvas.create_rectangle(
+                sx0, sy1, sx1, sy0,
+                fill="", outline="#ffd43b", width=2.5, dash=(6, 4), tags="move_ghost",
+            )
+            self.hover_var.set(
+                f"Move Room #{self._move_drag['room_id']} → ({new_gx0 * 32}, {new_gy0 * 32})  •  Δ({dx_cells * 32:+d}, {dy_cells * 32:+d})"
+            )
+            return
         if not self._drag_start:
             return
         sx, sy, px, py = self._drag_start
@@ -2855,6 +3106,19 @@ class DoomForgeApp:
         self._redraw_map()
 
     def _on_canvas_release(self, evt: Any) -> None:
+        if self._move_drag is not None and self._view_mode == "2d":
+            mdrag = self._move_drag
+            self._move_drag = None
+            origin = self._drag_origin_px
+            self._drag_origin_px = None
+            self.canvas.delete("move_ghost")
+            if mdrag["new_gx0"] != mdrag["orig_gx0"] or mdrag["new_gy0"] != mdrag["orig_gy0"]:
+                self.move_room_to(mdrag["room_id"], mdrag["new_gx0"], mdrag["new_gy0"])
+                return
+            if origin is not None and math.hypot(evt.x - origin[0], evt.y - origin[1]) <= 4.0:
+                self.select_room(mdrag["room_id"])
+            return
+
         origin = self._drag_origin_px
         self._drag_start = None
         self._drag_origin_px = None
@@ -2870,11 +3134,38 @@ class DoomForgeApp:
                     self.select_corridor(str(hit[1]))
                 return
             wx, wy = self._s2w(evt.x, evt.y)
+            mode = self._edit_mode_var.get()
             rm = self._room_at_world(wx, wy)
+            cm = self._corridor_at_world(wx, wy) if rm is None else None
+            if mode == "add_room":
+                if rm is None and cm is None:
+                    gx0 = int(round((wx - 12 * 16) / 64.0)) * 2
+                    gy0 = int(round((wy - 12 * 16) / 64.0)) * 2
+                    self.add_custom_room_at(gx0, gy0, width_cells=12, height_cells=12)
+                else:
+                    self.status_var.set("Click empty blueprint space to add a custom room.")
+                return
+            if mode == "link":
+                if cm is not None:
+                    self.toggle_room_link(int(cm["room_a"]), int(cm["room_b"]))
+                    return
+                if rm is not None and rm.role != "secret":
+                    if self._link_src_room_id is None:
+                        self._link_src_room_id = rm.room_id
+                        self.status_var.set(f"Link mode: Room #{rm.room_id} selected — click a second room to toggle link.")
+                        self._redraw_map()
+                    elif self._link_src_room_id == rm.room_id:
+                        self._link_src_room_id = None
+                        self._redraw_map()
+                    else:
+                        self.toggle_room_link(self._link_src_room_id, rm.room_id)
+                    return
+                self._link_src_room_id = None
+                self._redraw_map()
+                return
             if rm is not None:
                 self.select_room(rm.room_id)
                 return
-            cm = self._corridor_at_world(wx, wy)
             if cm is not None:
                 self.select_corridor(cm["edge_key"])
                 return
@@ -2912,6 +3203,11 @@ class DoomForgeApp:
             menu.add_command(label="Re-roll This Room", command=lambda r=rm.room_id: self._reroll_single_room(r))
             menu.add_command(label="Save Room as Prefab…", command=lambda: self._on_open_prefab_library(capture=True))
             menu.add_command(label="Reset Room Overrides", command=lambda r=rm.room_id: self._reset_single_room(r))
+            menu.add_command(
+                label=f"Delete Room (#{rm.room_id})",
+                state="normal" if self._can_delete_room(rm) else "disabled",
+                command=lambda r=rm.room_id: self.delete_room_by_id(r),
+            )
             menu.add_separator()
         elif cm is not None:
             ek = cm["edge_key"]
@@ -3056,6 +3352,12 @@ class DoomForgeApp:
             return "#473c4f"
         if rm.role == "causeway_nave":
             return "#37435c"
+        if rm.role == "cavern":
+            return "#4b3b36"
+        if rm.role == "rotunda":
+            return "#3f3d5c"
+        if rm.role == "balcony_court":
+            return "#3a524c"
         if rm.role == "boss_arena" or rm.is_boss_arena:
             return "#522129"
         if rm.is_outdoor:
@@ -3083,8 +3385,14 @@ class DoomForgeApp:
             return "#e63946"
         if role == "parapet":
             return "#6c7a89"
-        if role == "tripwire":
+        if role in ("tripwire", "lowering_wall"):
             return "#ff6b35"
+        if role == "remote_vault":
+            return "#4d3b63"
+        if role == "remote_door":
+            return "#ffd43b"
+        if role == "secret_exit":
+            return "#9c36b5"
         if role == "door":
             return "#ff9f1c"
         if role == "pedestal":
@@ -3109,6 +3417,8 @@ class DoomForgeApp:
             return "#3e8d80"
         if role == "skylight" or poly.get("is_sky"):
             return t.preview_outdoor
+        if role == "light_halo":
+            return _shade_hex(t.preview_floor, 1.18)
         rm = rooms_by_id.get(int(poly.get("room_id", -1)))
         if rm is not None:
             return self._room_fill_color(rm, md)
@@ -3246,6 +3556,7 @@ class DoomForgeApp:
                         "overlook_hall", "boss_arena",
                         "grand_plaza", "concentric_ring", "cross_bridge_hall",
                         "watchtower_court", "flared_bastion", "causeway_nave",
+                        "cavern", "rotunda", "balcony_court",
                     )
                     label = rm.name if (is_key_room or rm.room_id == self.selected_room_id or self._zoom >= 0.24) else ""
                     if label:
@@ -3291,15 +3602,21 @@ class DoomForgeApp:
             elif ld.kind == "secret_door":
                 col = "#b197fc" if show_secrets else "#95a3b8"
                 c.create_line(sx0, sy0, sx1, sy1, fill=col, width=2, dash=(4, 2) if show_secrets else ())
-            elif ld.kind == "trap_door":
+            elif ld.kind in ("trap_door", "lowering_wall"):
                 col = "#ff6b35" if show_mechanics else "#cbd5e1"
                 c.create_line(sx0, sy0, sx1, sy1, fill=col, width=2, dash=(2, 2) if show_mechanics else ())
             elif ld.kind == "exit_switch":
                 c.create_line(sx0, sy0, sx1, sy1, fill="#ff3b30", width=4)
+            elif ld.kind == "secret_exit_switch":
+                c.create_line(sx0, sy0, sx1, sy1, fill="#be4bdb", width=4)
             elif ld.kind == "bar_switch":
                 c.create_line(sx0, sy0, sx1, sy1, fill="#f72585", width=4)
             elif ld.kind == "bar":
                 c.create_line(sx0, sy0, sx1, sy1, fill="#f72585" if show_mechanics else "#cbd5e1", width=3)
+            elif ld.kind == "remote_switch":
+                c.create_line(sx0, sy0, sx1, sy1, fill="#ffd43b" if show_mechanics else "#cbd5e1", width=4)
+            elif ld.kind == "remote_door":
+                c.create_line(sx0, sy0, sx1, sy1, fill="#ffd43b" if show_mechanics else "#cbd5e1", width=3, dash=(3, 2) if show_mechanics else ())
             elif ld.kind == "bridge_switch":
                 c.create_line(sx0, sy0, sx1, sy1, fill="#2a9d8f", width=4)
             elif ld.kind == "bridge":
@@ -3324,18 +3641,30 @@ class DoomForgeApp:
             else:
                 c.create_line(sx0, sy0, sx1, sy1, fill="#cbd5e1", width=2)
 
-        # 3b. Selected & Pinned room highlight borders + PIN badges
+        # 3a. Dashed satellite wing hull around teleport-detached rooms
+        sat_ids = set(getattr(md, "satellite_room_ids", ()) or ())
+        if show_mechanics and sat_ids:
+            sat_rms = [rm for rm in md.rooms if rm.room_id in sat_ids]
+            if sat_rms:
+                sx0, sy1 = self._w2s(min(r.x0 for r in sat_rms) - 28, max(r.y1 for r in sat_rms) + 28)
+                sx1, sy0 = self._w2s(max(r.x1 for r in sat_rms) + 28, min(r.y0 for r in sat_rms) - 28)
+                c.create_rectangle(sx0, sy1, sx1, sy0, fill="", outline="#00f5d4", width=1.8, dash=(7, 5))
+                c.create_rectangle(sx0, sy1 - 15, sx0 + 96, sy1 - 1, fill="#0b2326", outline="#00f5d4", width=1)
+                c.create_text(sx0 + 48, sy1 - 8, text="SATELLITE WING", fill="#00f5d4", font=(self.mono_font, 6, "bold"))
+
+        # 3b. Selected, Link-Source & Pinned room highlight borders + PIN badges
         for rm in md.rooms:
             if rm.role == "secret" and not show_secrets:
                 continue
             ov = room_ovs.get(rm.room_id)
             is_pinned = bool(ov.pinned) if ov is not None else bool(rm.pinned)
             is_selected = rm.room_id == self.selected_room_id
-            if is_pinned or is_selected:
+            is_link_src = self._link_src_room_id is not None and rm.room_id == self._link_src_room_id
+            if is_pinned or is_selected or is_link_src:
                 pts = self._room_outline_points(rm)
-                outline_col = "#ffd43b" if is_selected else GOLD
-                width = 3 if is_selected else 2.5
-                dash = () if is_selected else (6, 3)
+                outline_col = "#00f5d4" if is_link_src else ("#ffd43b" if is_selected else GOLD)
+                width = 3 if (is_selected or is_link_src) else 2.5
+                dash = (5, 3) if (is_link_src and not is_selected) else (() if is_selected else (6, 3))
                 c.create_polygon(pts, fill="", outline=outline_col, width=width, dash=dash)
             if is_pinned:
                 bx, by = self._w2s(rm.x1, rm.y1)
@@ -3371,7 +3700,7 @@ class DoomForgeApp:
                 r = max(3, min(7, 16 * self._zoom))
                 c.create_rectangle(sx - r, sy - r, sx + r, sy + r, fill=col, outline="#0b0d12")
 
-        # 4b. Mechanics link overlays (teleporters, switch bars, lifts, trap closets)
+        # 4b. Mechanics link overlays (teleporters, switch bars, remote switches, lifts, trap closets)
         if show_mechanics:
             for lm in md.lift_markers:
                 sx, sy = self._w2s(lm["x"], lm["y"])
@@ -3382,11 +3711,19 @@ class DoomForgeApp:
             for tp in md.teleporter_links:
                 sx, sy = self._w2s(*tp["src"])
                 dx, dy = self._w2s(*tp["dst"])
+                is_sat = bool(tp.get("satellite_link"))
+                col_tp = "#00f5d4" if is_sat else "#00e5ff"
+                curve = sample_quad_bezier((sx, sy), (dx, dy), steps=16, lift=0.22)
+                flat = [coord for pt in curve for coord in pt]
                 arr = tk.BOTH if tp.get("bidirectional") else tk.LAST
-                c.create_line(sx, sy, dx, dy, fill="#00e5ff", dash=(5, 4), width=1.5, arrow=arr)
+                c.create_line(*flat, fill=col_tp, dash=(6, 4), width=2.4 if is_sat else 1.6, arrow=arr)
+                if is_sat:
+                    mx, my = curve[len(curve) // 2]
+                    c.create_rectangle(mx - 26, my - 7, mx + 26, my + 7, fill="#0b2326", outline="#00f5d4", width=1)
+                    c.create_text(mx, my, text="TP WING", fill="#00f5d4", font=(self.mono_font, 6, "bold"))
                 r = max(4, min(7, 16 * self._zoom))
-                c.create_rectangle(sx - r, sy - r, sx + r, sy + r, fill="#00e5ff", outline="#0b0d12")
-                c.create_rectangle(dx - r, dy - r, dx + r, dy + r, fill="#0091ad", outline="#00e5ff", width=1.5)
+                c.create_rectangle(sx - r, sy - r, sx + r, sy + r, fill=col_tp, outline="#0b0d12")
+                c.create_rectangle(dx - r, dy - r, dx + r, dy + r, fill="#0091ad", outline=col_tp, width=1.5)
 
             for sb in md.switch_bar_links:
                 sx, sy = self._w2s(*sb["switch_pos"])
@@ -3395,6 +3732,15 @@ class DoomForgeApp:
                 r = max(4, min(7, 16 * self._zoom))
                 c.create_oval(sx - r, sy - r, sx + r, sy + r, fill="#f72585", outline="#ffffff", width=1)
                 c.create_rectangle(bx - r, by - r, bx + r, by + r, fill="#b5179e", outline="#ffffff", width=1)
+
+            for rsw in getattr(md, "remote_switch_links", ()) or ():
+                sx, sy = self._w2s(*rsw["switch_pos"])
+                vx, vy = self._w2s(*rsw["vault_pos"])
+                curve = sample_quad_bezier((sx, sy), (vx, vy), steps=12, lift=0.18)
+                flat = [coord for pt in curve for coord in pt]
+                c.create_line(*flat, fill="#ffd43b", dash=(4, 3), width=1.6, arrow=tk.LAST)
+                r = max(3.5, min(6.5, 14 * self._zoom))
+                c.create_oval(sx - r, sy - r, sx + r, sy + r, fill="#ffd43b", outline="#0b0d12", width=1)
 
             for tr in md.trap_markers:
                 tx, ty = self._w2s(*tr["trigger_pos"])
@@ -3505,10 +3851,14 @@ class DoomForgeApp:
                 d = max(5, min(9, 18 * self._zoom))
                 c.create_polygon(px, py - d, px + d, py, px, py + d, px - d, py, fill=fill_cp, outline="#0b0d12", width=1.5)
 
-        # Exit badge
+        # Exit & Secret Exit badges
         if md.exit_pos:
             ex, ey = self._w2s(md.exit_pos[0], md.exit_pos[1])
             c.create_text(ex, ey - 10, text="EXIT", fill="#ff6b6b", font=(self.mono_font, 8, "bold"))
+        if getattr(md, "secret_exit_pos", None):
+            sx, sy = self._w2s(md.secret_exit_pos[0], md.secret_exit_pos[1])
+            c.create_rectangle(sx - 28, sy - 16, sx + 28, sy - 2, fill="#2b1238", outline="#be4bdb", width=1)
+            c.create_text(sx, sy - 9, text="SEC EXIT", fill="#f3d9fa", font=(self.mono_font, 6, "bold"))
 
         # 7. Compact corner legend when Mechanics, Flow, Diagnostics, or Heatmap overlay is enabled
         if show_mechanics or show_flow or show_sightlines or show_chokepoints or heatmap_mode in ("combat", "resources"):
@@ -3516,7 +3866,9 @@ class DoomForgeApp:
             if show_mechanics:
                 legend_items.extend([
                     ("#2ec4b6", "Lift (SR/WR)"),
-                    ("#00e5ff", "Teleporter"),
+                    ("#00f5d4", "TP / Sat Wing"),
+                    ("#be4bdb", "Sec Exit"),
+                    ("#ffd43b", "Rem Switch"),
                     ("#ff6b35", "Trap Closet"),
                     ("#f72585", "Bar / Switch"),
                     ("#2a9d8f", "Bridge (S1 20)"),
@@ -3634,8 +3986,12 @@ class DoomForgeApp:
                 col, w = "#b197fc", 2
             elif ld.kind == "exit_switch":
                 col, w = "#ff3b30", 4
+            elif ld.kind == "secret_exit_switch":
+                col, w = "#be4bdb", 4
             elif ld.kind in ("bar", "bar_switch"):
                 col, w = "#f72585", 3
+            elif ld.kind in ("remote_door", "remote_switch"):
+                col, w = "#ffd43b", 3
             elif ld.kind in ("bridge", "bridge_switch"):
                 col, w = "#2a9d8f", 3
             elif ld.kind in ("crusher", "crusher_trigger"):
@@ -3644,7 +4000,7 @@ class DoomForgeApp:
                 col, w = "#2ec4b6", 3
             elif ld.kind == "teleporter":
                 col, w = "#00e5ff", 2
-            elif ld.kind in ("trap_door", "trap_trigger"):
+            elif ld.kind in ("trap_door", "trap_trigger", "lowering_wall"):
                 col, w = "#ff6b35", 2
             elif ld.flags & ML_TWO_SIDED:
                 col, w = "#3a4559", 1
@@ -3652,10 +4008,39 @@ class DoomForgeApp:
                 col, w = "#cbd5e1", 2
             draw.line([pt(a.x, a.y), pt(b.x, b.y)], fill=col, width=w)
 
+        def _dashed_poly(seq: list[tuple[float, float]], col_str: str, w_px: int = 2) -> None:
+            for i in range(len(seq) - 1):
+                if i % 2 == 0:
+                    draw.line([seq[i], seq[i + 1]], fill=col_str, width=w_px)
+
+        sat_ids = set(getattr(md, "satellite_room_ids", ()) or ())
+        if sat_ids:
+            sat_rms = [rm for rm in md.rooms if rm.room_id in sat_ids]
+            if sat_rms:
+                sx0, sy1 = pt(min(r.x0 for r in sat_rms) - 28, max(r.y1 for r in sat_rms) + 28)
+                sx1, sy0 = pt(max(r.x1 for r in sat_rms) + 28, min(r.y0 for r in sat_rms) - 28)
+                for ax, ay, bx, by in ((sx0, sy1, sx1, sy1), (sx1, sy1, sx1, sy0), (sx1, sy0, sx0, sy0), (sx0, sy0, sx0, sy1)):
+                    ln = max(1.0, math.hypot(bx - ax, by - ay))
+                    ns = max(2, int(ln / 9))
+                    for si in range(0, ns, 2):
+                        t0, t1 = si / ns, min(1.0, (si + 1) / ns)
+                        draw.line([(ax + (bx - ax) * t0, ay + (by - ay) * t0), (ax + (bx - ax) * t1, ay + (by - ay) * t1)], fill="#00f5d4", width=2)
+                draw.rectangle([sx0, max(4, sy1 - 15), sx0 + 98, max(18, sy1 - 1)], fill="#0b2326", outline="#00f5d4")
+                draw.text((sx0 + 5, max(5, sy1 - 14)), "SATELLITE WING", fill="#00f5d4")
+
         for tp in md.teleporter_links:
-            draw.line([pt(*tp["src"]), pt(*tp["dst"])], fill="#00e5ff", width=2)
+            is_sat = bool(tp.get("satellite_link"))
+            col_tp = "#00f5d4" if is_sat else "#00e5ff"
+            curve = sample_quad_bezier(pt(*tp["src"]), pt(*tp["dst"]), steps=16, lift=0.22)
+            _dashed_poly(curve, col_tp, w_px=3 if is_sat else 2)
+            if is_sat:
+                mx, my = curve[len(curve) // 2]
+                draw.rectangle([mx - 28, my - 8, mx + 28, my + 8], fill="#0b2326", outline="#00f5d4")
+                draw.text((mx - 23, my - 6), "TP WING", fill="#00f5d4")
         for sb in md.switch_bar_links:
             draw.line([pt(*sb["switch_pos"]), pt(*sb["bar_pos"])], fill="#f72585", width=2)
+        for rsw in getattr(md, "remote_switch_links", ()) or ():
+            _dashed_poly(sample_quad_bezier(pt(*rsw["switch_pos"]), pt(*rsw["vault_pos"]), steps=12, lift=0.18), "#ffd43b", w_px=2)
         for tr in md.trap_markers:
             draw.line([pt(*tr["trigger_pos"]), pt(*tr["closet_pos"])], fill="#ff6b35", width=2)
         for br in md.bridge_links:
@@ -3663,6 +4048,10 @@ class DoomForgeApp:
         for cr in md.crusher_markers:
             cx_p, cy_p = pt(cr["x"], cr["y"])
             draw.rectangle([cx_p - 5, cy_p - 5, cx_p + 5, cy_p + 5], fill="#e63946", outline="#0b0d12")
+        if getattr(md, "secret_exit_pos", None):
+            sx, sy = pt(*md.secret_exit_pos)
+            draw.rectangle([sx - 28, sy - 16, sx + 28, sy - 1], fill="#2b1238", outline="#be4bdb")
+            draw.text((sx - 24, sy - 14), "SEC EXIT", fill="#f3d9fa")
 
         for th in md.things:
             tdef = get_thing_def(th.type_id)

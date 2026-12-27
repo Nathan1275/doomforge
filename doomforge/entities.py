@@ -50,7 +50,8 @@ class PlacementTracker:
                 sid = entry[-1]
                 sec = self.geom.sectors[sid]
                 if not allow_door and sec.role in (
-                    "door", "trap_door", "trap_closet", "lift", "bar",
+                    "door", "trap_door", "lowering_wall", "trap_closet", "lift", "bar",
+                    "remote_door", "remote_vault", "secret_exit",
                     "bridge", "crusher", "crusher_trig", "tripwire",
                     "teleporter", "console", "archway", "foyer", "corridor", "stair",
                 ):
@@ -159,8 +160,8 @@ def _place_starts(
     things.append(Thing(p1_pos[0], p1_pos[1], p1_ang, 1, MTF_EASY | MTF_MEDIUM | MTF_HARD))
     tracker.register(p1_pos[0], p1_pos[1], 24)
 
-    if config.include_coop_starts:
-        offsets = [(-48, -48), (48, -48), (-48, 48), (48, 48), (0, -64), (0, 64)]
+    if config.include_coop_starts or config.game_mode == "coop":
+        offsets = [(-48, -48), (48, -48), (-48, 48), (48, 48), (0, -64), (0, 64), (-64, 0), (64, 0)]
         coop_idx = 0
         for ox, oy in offsets:
             if coop_idx >= 3:
@@ -172,8 +173,67 @@ def _place_starts(
                 )
                 tracker.register(cx, cy, 20)
                 coop_idx += 1
+        if coop_idx < 3:
+            for wx in range(start_room.x0 + 48, start_room.x1 - 47, 32):
+                for wy in range(start_room.y0 + 48, start_room.y1 - 47, 32):
+                    if coop_idx >= 3:
+                        break
+                    if tracker.is_clear(wx, wy, 18):
+                        things.append(
+                            Thing(wx, wy, p1_ang, 2 + coop_idx, MTF_EASY | MTF_MEDIUM | MTF_HARD)
+                        )
+                        tracker.register(wx, wy, 18)
+                        coop_idx += 1
+                if coop_idx >= 3:
+                    break
 
-    if config.include_dm_starts:
+    if config.game_mode == "deathmatch":
+        dm_target = 12 if config.size in ("large", "huge") else 10
+        dm_cands: list[tuple[int, int, int, int]] = []  # (x, y, ang, room_id)
+        for r in plan.rooms:
+            if r.role == "secret":
+                continue
+            r_portals = geom.portal_cells_by_room.get(r.room_id, set())
+            if r_portals:
+                pt_x = int(sum((c[0] + 0.5) * MICRO_CELL for c in r_portals) / len(r_portals))
+                pt_y = int(sum((c[1] + 0.5) * MICRO_CELL for c in r_portals) / len(r_portals))
+            else:
+                pt_x, pt_y = r.cx, r.cy
+            # Sample center and corner quadrant anchor spots inside room
+            if r.width_cells >= 14 and r.height_cells >= 14:
+                dx = max(96, (r.x1 - r.x0) // 4)
+                dy = max(96, (r.y1 - r.y0) // 4)
+                spots = [(r.cx - dx, r.cy - dy), (r.cx + dx, r.cy + dy), (r.cx - dx, r.cy + dy), (r.cx + dx, r.cy - dy), (r.cx, r.cy)]
+            else:
+                spots = [(r.cx, r.cy), (r.x0 + 64, r.y0 + 64), (r.x1 - 64, r.y1 - 64)]
+            for sx, sy in spots:
+                dm_cands.append((sx, sy, _angle_deg((sx, sy), (pt_x, pt_y)), r.room_id))
+
+        chosen_dm: list[tuple[int, int]] = []
+        room_dm_cnt: dict[int, int] = {}
+        while len(chosen_dm) < dm_target:
+            best_pt: tuple[int, int, int, int] | None = None
+            best_score = -1.0
+            for sx, sy, ang, rid in dm_cands:
+                if room_dm_cnt.get(rid, 0) >= 2:
+                    continue
+                if not tracker.is_clear(sx, sy, 20):
+                    continue
+                min_d = min((math.hypot(sx - cx, sy - cy) for cx, cy in chosen_dm), default=9999.0)
+                if chosen_dm and min_d < 288.0:
+                    continue
+                score = min_d - room_dm_cnt.get(rid, 0) * 400.0
+                if score > best_score:
+                    best_score = score
+                    best_pt = (sx, sy, ang, rid)
+            if best_pt is None:
+                break
+            sx, sy, ang, rid = best_pt
+            things.append(Thing(sx, sy, ang, 11, MTF_EASY | MTF_MEDIUM | MTF_HARD | MTF_MULTIPLAYER))
+            tracker.register(sx, sy, 20)
+            chosen_dm.append((sx, sy))
+            room_dm_cnt[rid] = room_dm_cnt.get(rid, 0) + 1
+    elif config.include_dm_starts:
         dm_candidates = [r for r in plan.rooms if r.role != "secret"]
         dm_placed = 0
         for r in dm_candidates:
@@ -610,11 +670,11 @@ def _place_monsters(
             base_count = max(2, int(round(base_count * 1.40)))
         elif r.role in (
             "nukage_bridge", "spiral_tower", "overlook_hall",
-            "causeway_nave", "flared_bastion",
+            "causeway_nave", "flared_bastion", "cavern", "rotunda",
         ):
             base_count = max(2, int(round(base_count * 1.15)))
         elif r.role in (
-            "grand_plaza", "concentric_ring", "cross_bridge_hall", "watchtower_court",
+            "grand_plaza", "concentric_ring", "cross_bridge_hall", "watchtower_court", "balcony_court",
         ):
             base_count = max(3, int(round(base_count * 1.25)))
         elif tiles < 140 and r.role == "standard":
@@ -997,7 +1057,9 @@ def _place_ammo_health_decor(
                 px = gx * MICRO_CELL + MICRO_CELL // 2
                 py = gy * MICRO_CELL + MICRO_CELL // 2
                 if tracker.is_clear(px, py, 18):
-                    cache_id = rng.choice((2012, 2049, 2018))
+                    cur_green = sum(1 for t in things if t.type_id == 2018 and (t.flags & 2))
+                    cache_pool = (2012, 2049, 2018) if cur_green < 4 else (2012, 2049)
+                    cache_id = rng.choice(cache_pool)
                     things.append(Thing(px, py, 0, cache_id, MTF_EASY | MTF_MEDIUM | MTF_HARD))
                     tracker.register(px, py, 18)
                     break
@@ -1207,16 +1269,150 @@ def _place_setpiece_rewards(
     tracker: PlacementTracker,
     things: list[Thing],
 ) -> None:
-    """Reward players for climbing spiral tower overlook balconies."""
+    """Reward players for spiral towers, rotunda galleries, and remote switch bonus vaults."""
     rewards = [2019, 2013, 2004 if config.game == "doom1" else 82, 2012]
     idx = 0
     for r in plan.rooms:
-        if r.role == "spiral_tower" and r.room_id in geom.pedestal_positions:
+        if r.role in ("spiral_tower", "rotunda") and r.room_id in geom.pedestal_positions:
             bx, by = geom.pedestal_positions[r.room_id]
-            t_id = rewards[idx % len(rewards)]
-            things.append(Thing(bx, by, 0, t_id, MTF_EASY | MTF_MEDIUM | MTF_HARD))
-            tracker.register(bx, by, 20)
+            if tracker.is_clear(bx, by, 18):
+                t_id = rewards[idx % len(rewards)]
+                things.append(Thing(bx, by, 0, t_id, MTF_EASY | MTF_MEDIUM | MTF_HARD))
+                tracker.register(bx, by, 20)
+                idx += 1
+
+    vault_rewards = [2013, 2019, 8, 17, 2046]  # Soul Sphere, Megaarmor, Backpack, Cell Pack, Rocket Box
+    for rs_info in geom.remote_switches.values():
+        vx, vy = rs_info.vault_pos
+        if rs_info.vault_cells:
+            t_id = vault_rewards[idx % len(vault_rewards)]
+            things.append(Thing(vx, vy, 0, t_id, MTF_EASY | MTF_MEDIUM | MTF_HARD))
+            tracker.register(vx, vy, 20)
             idx += 1
+
+
+def _place_dm_roster(
+    plan: LayoutPlan,
+    geom: BuiltGeometry,
+    config: MapConfig,
+    tracker: PlacementTracker,
+    things: list[Thing],
+    rng: random.Random,
+) -> None:
+    """Populate balanced contested Deathmatch weapons, armor, medikits, and matching ammo."""
+    mp_flags = MTF_EASY | MTF_MEDIUM | MTF_HARD
+    if config.game == "doom2":
+        weapons = [2001, 82, 2002, 2003, 2004, 2006]
+    else:
+        weapons = [2001, 2002, 2003, 2004, 2006]
+    ammo_for = {
+        2001: 2049, 82: 2049,  # Box of Shells
+        2002: 2048,            # Box of Bullets
+        2003: 2046,            # Box of Rockets
+        2004: 2047, 2006: 17,  # Energy Cell / Cell Pack
+    }
+    rooms = [r for r in plan.rooms if r.role != "secret"]
+    rooms.sort(key=lambda r: r.width_cells * r.height_cells, reverse=True)
+    if not rooms:
+        return
+
+    placed_weap_ids: set[int] = {
+        th.type_id for th in things
+        if (td := get_thing_def(th.type_id)) is not None and td.category == "weapon"
+    }
+    for w_idx, wid in enumerate(weapons):
+        if wid in placed_weap_ids:
+            continue
+        rm = rooms[w_idx % len(rooms)]
+        pos = _random_spot_in_room(rm, tracker, 20, rng, attempts=40)
+        if pos is None:
+            for alt in rooms:
+                pos = _random_spot_in_room(alt, tracker, 20, rng, attempts=24)
+                if pos is not None:
+                    rm = alt
+                    break
+        if pos is None:
+            continue
+        things.append(Thing(pos[0], pos[1], 0, wid, mp_flags))
+        tracker.register(pos[0], pos[1], 20)
+        a_id = ammo_for.get(wid)
+        if a_id:
+            apos = _random_spot_in_room(rm, tracker, 16, rng, attempts=24)
+            if apos is not None:
+                things.append(Thing(apos[0], apos[1], 0, a_id, mp_flags))
+                tracker.register(apos[0], apos[1], 16)
+
+    # Armor + Medikit pickups distributed across arenas
+    pickups = [2018, 2019, 2012, 2012, 2012, 2013]
+    for p_idx, pid in enumerate(pickups):
+        rm = rooms[p_idx % len(rooms)]
+        pos = _random_spot_in_room(rm, tracker, 18, rng, attempts=28)
+        if pos is not None:
+            things.append(Thing(pos[0], pos[1], 0, pid, mp_flags))
+            tracker.register(pos[0], pos[1], 18)
+
+
+def _place_coop_reinforcements(
+    plan: LayoutPlan,
+    geom: BuiltGeometry,
+    config: MapConfig,
+    tracker: PlacementTracker,
+    things: list[Thing],
+    rng: random.Random,
+) -> int:
+    """Spawn MTF_MULTIPLAYER spare weapons, ammo, medikits, and reinforcement monsters for Co-op."""
+    mp_flags = MTF_EASY | MTF_MEDIUM | MTF_HARD | MTF_MULTIPLAYER
+    spare_weapons = [2001, 2002, 2003]
+    if config.game == "doom2":
+        spare_weapons.append(82)
+    combat_rooms = [r for r in plan.rooms if r.role not in ("secret", "start")]
+    start_room = next((r for r in plan.rooms if r.room_id == plan.start_room_id), None)
+
+    if start_room is not None:
+        for wid in (2001, 2002):
+            pos = _random_spot_in_room(start_room, tracker, 20, rng, attempts=24)
+            if pos is not None:
+                things.append(Thing(pos[0], pos[1], 0, wid, mp_flags))
+                tracker.register(pos[0], pos[1], 20)
+
+    for idx, wid in enumerate(spare_weapons):
+        if not combat_rooms:
+            break
+        rm = combat_rooms[(idx * 2) % len(combat_rooms)]
+        pos = _random_spot_in_room(rm, tracker, 20, rng, attempts=24)
+        if pos is not None:
+            things.append(Thing(pos[0], pos[1], 0, wid, mp_flags))
+            tracker.register(pos[0], pos[1], 20)
+
+    # Extra ammo & medikits (~40% supply bump for 2-4 players)
+    extra_sup = [2049, 2048, 2046, 2012, 2011]
+    for rm in combat_rooms[: max(3, len(combat_rooms) // 2)]:
+        for _ in range(2):
+            sid = rng.choice(extra_sup)
+            pos = _random_spot_in_room(rm, tracker, 16, rng, attempts=20)
+            if pos is not None:
+                things.append(Thing(pos[0], pos[1], 0, sid, mp_flags))
+                tracker.register(pos[0], pos[1], 16)
+
+    # Extra multiplayer-flagged monsters in non-start combat rooms
+    mp_mon_count = 0
+    if config.monster_density != "none":
+        target_extra = max(2, len(combat_rooms) // 2)
+        for rm in combat_rooms:
+            if mp_mon_count >= target_extra:
+                break
+            pool = get_monster_pool(config.game, config.monster_tier, max(1, rm.zone), False)
+            pool = [m for m in pool if m.radius <= 30 and m.type_id not in (16, 7)]
+            if not pool:
+                continue
+            tdef = rng.choice(pool)
+            pos = _random_spot_in_room(rm, tracker, tdef.radius, rng, attempts=28)
+            if pos is None:
+                continue
+            things.append(Thing(pos[0], pos[1], rng.choice((0, 90, 180, 270)), tdef.type_id, mp_flags))
+            tracker.register(pos[0], pos[1], tdef.radius)
+            mp_mon_count += 1
+    return mp_mon_count
 
 
 def populate_entities(
@@ -1226,8 +1422,8 @@ def populate_entities(
     map_index: int,
     rng: random.Random,
     room_overrides: dict[int, Any] | None = None,
-) -> tuple[list[Thing], tuple[int, int], int, int, int]:
-    """Place all map entities with collision clearance and balanced combat resources."""
+) -> tuple[list[Thing], tuple[int, int], int, int, int, int]:
+    """Place all map entities with collision clearance and balanced combat/multiplayer resources."""
     tracker = PlacementTracker(placed=[], geom=geom)
     things: list[Thing] = []
 
@@ -1259,4 +1455,9 @@ def populate_entities(
         total_hp_hard, room_hp_hard, zone_hp_med, zone_hp_hard,
         tracker, things, rng,
     )
-    return things, start_pos, c_easy, c_med, c_hard
+    mp_extra_monsters = 0
+    if config.game_mode == "deathmatch":
+        _place_dm_roster(plan, geom, config, tracker, things, rng)
+    elif config.game_mode == "coop":
+        mp_extra_monsters = _place_coop_reinforcements(plan, geom, config, tracker, things, rng)
+    return things, start_pos, c_easy, c_med, c_hard, mp_extra_monsters

@@ -5,6 +5,7 @@ from __future__ import annotations
 import random
 from collections import deque
 from dataclasses import dataclass, field
+from typing import Any
 
 from .config import (
     EdgeOverride,
@@ -913,11 +914,15 @@ def _build_mst(
     preferred_edges: list[tuple[int, int, dict[str, bool]]] | None = None,
     satellite_ids: set[int] | None = None,
     allow_teleport: bool = True,
+    deleted_edges: set[str] | None = None,
+    edge_warnings: dict[str, str] | None = None,
 ) -> list[LayoutEdge]:
     n = len(rooms)
     if n <= 1:
         return []
     sat = satellite_ids or set()
+    del_set = deleted_edges or set()
+    id_to_idx = {r.room_id: i for i, r in enumerate(rooms)}
     parent = list(range(n))
 
     def find(x: int) -> int:
@@ -933,11 +938,17 @@ def _build_mst(
         parent[rb] = ra
         return True
 
+    def _ek(rid_a: int, rid_b: int) -> str:
+        return f"{rid_a}-{rid_b}" if rid_a <= rid_b else f"{rid_b}-{rid_a}"
+
     edges: list[LayoutEdge] = []
     if preferred_edges:
-        for u, v, flags in preferred_edges:
-            if u == v or not (0 <= u < n and 0 <= v < n):
+        for u_id, v_id, flags in preferred_edges:
+            if u_id == v_id or u_id not in id_to_idx or v_id not in id_to_idx:
                 continue
+            if _ek(u_id, v_id) in del_set:
+                continue
+            u, v = id_to_idx[u_id], id_to_idx[v_id]
             is_tp = bool(flags.get("is_teleport", False)) and allow_teleport
             is_diag = bool(flags.get("prefer_diagonal", False))
             if is_diag and not is_tp:
@@ -960,38 +971,48 @@ def _build_mst(
                 if blocked_by_other:
                     continue
             if union(u, v):
-                edges.append(LayoutEdge(a=u, b=v, is_mst=True, is_teleport=is_tp, prefer_diagonal=is_diag))
+                edges.append(LayoutEdge(a=u_id, b=v_id, is_mst=True, is_teleport=is_tp, prefer_diagonal=is_diag))
 
-    # Connect remaining components with minimum cost (avoid non-teleport bridges into satellites)
+    # Connect remaining components with minimum cost (avoid non-teleport bridges into satellites & deleted edges)
     while len({find(i) for i in range(n)}) > 1:
-        best_pair: tuple[int, int, bool] | None = None
+        best_pair: tuple[int, int, bool, bool] | None = None
         best_cost = float("inf")
         for u in range(n):
             fu = find(u)
+            rid_u = rooms[u].room_id
             for v in range(u + 1, n):
                 if fu == find(v):
                     continue
-                cross_sat = (u in sat) != (v in sat)
+                rid_v = rooms[v].room_id
+                is_del = _ek(rid_u, rid_v) in del_set
+                cross_sat = (rid_u in sat) != (rid_v in sat)
+                d = _room_center_dist(rooms[u], rooms[v]) + rng.uniform(0.0, 2.5)
                 if cross_sat and sat:
-                    d = 100_000.0 + _room_center_dist(rooms[u], rooms[v])
-                else:
-                    d = _room_center_dist(rooms[u], rooms[v]) + rng.uniform(0.0, 2.5)
+                    d += 100_000.0
+                if is_del:
+                    d += 1_000_000.0
                 if d < best_cost:
                     best_cost = d
-                    best_pair = (u, v, cross_sat and allow_teleport)
+                    best_pair = (u, v, cross_sat and allow_teleport, is_del)
         assert best_pair is not None
-        u, v, is_tp = best_pair
+        u, v, is_tp, was_del = best_pair
+        rid_u, rid_v = rooms[u].room_id, rooms[v].room_id
         union(u, v)
-        edges.append(LayoutEdge(a=u, b=v, is_mst=True, is_teleport=is_tp))
+        if was_del and edge_warnings is not None:
+            edge_warnings[_ek(rid_u, rid_v)] = "Kept passage to preserve connectivity"
+        edges.append(LayoutEdge(a=rid_u, b=rid_v, is_mst=True, is_teleport=is_tp))
     return edges
 
 
-def _tree_adj(n: int, edges: list[LayoutEdge]) -> list[list[int]]:
-    adj: list[list[int]] = [[] for _ in range(n)]
+def _tree_adj(rooms_or_n: Any, edges: list[LayoutEdge]) -> dict[int, list[int]]:
+    if isinstance(rooms_or_n, int):
+        adj: dict[int, list[int]] = {i: [] for i in range(rooms_or_n)}
+    else:
+        adj = {r.room_id: [] for r in rooms_or_n}
     for e in edges:
         if not e.is_secret:
-            adj[e.a].append(e.b)
-            adj[e.b].append(e.a)
+            adj.setdefault(e.a, []).append(e.b)
+            adj.setdefault(e.b, []).append(e.a)
     return adj
 
 
@@ -1042,7 +1063,7 @@ def _assign_start_exit_and_zones(
 ) -> tuple[int, int, dict[str, int], int]:
     """Select start/exit rooms and partition MST into K+1 single-bridge progression zones."""
     n = len(rooms)
-    adj = _tree_adj(n, mst_edges)
+    adj = _tree_adj(rooms, mst_edges)
     anchors = anchor_room_ids or set()
     sat = satellite_ids or set()
 
@@ -1051,17 +1072,23 @@ def _assign_start_exit_and_zones(
         q = deque([src])
         while q:
             u = q.popleft()
-            for v in adj[u]:
+            for v in adj.get(u, ()):
                 if v not in dist:
                     dist[v] = dist[u] + 1
                     q.append(v)
         return dist
 
+    rooms_by_id = {r.room_id: r for r in rooms}
+    seed_id = 0 if 0 in rooms_by_id else rooms[0].room_id
     if config.layout in ("arena_hub", "grand_courtyard", "concentric_citadel", "cross_bridge_fortress") or anchors:
-        d0 = _dist_map(0)
+        d0 = _dist_map(seed_id)
         start_cands = [r.room_id for r in rooms if r.room_id not in sat and r.room_id not in anchors]
         if not start_cands:
-            start_cands = [r.room_id for r in rooms if r.room_id not in anchors] or [0]
+            start_cands = [r.room_id for r in rooms if r.room_id not in anchors] or [seed_id]
+        if config.game_mode == "coop":
+            roomy = [rid for rid in start_cands if rooms_by_id[rid].width_cells >= 12 and rooms_by_id[rid].height_cells >= 12]
+            if roomy:
+                start_cands = roomy
         start_id = max(start_cands, key=lambda rid: d0.get(rid, 0))
         ds = _dist_map(start_id)
         exit_cands = [r.room_id for r in rooms if r.room_id != start_id and r.room_id not in sat and r.room_id not in anchors]
@@ -1070,13 +1097,27 @@ def _assign_start_exit_and_zones(
         exit_id = max(exit_cands, key=lambda rid: ds.get(rid, 0))
         spine = _bfs_path(adj, start_id, exit_id)
     else:
-        # Diameter endpoints make great Start and Exit rooms
-        end_a, _ = _farthest_node(adj, 0)
-        exit_id, spine = _farthest_node(adj, end_a)
-        start_id = end_a
+        non_sat = [r.room_id for r in rooms if r.room_id not in sat]
+        if non_sat:
+            d0 = _dist_map(non_sat[0])
+            start_cands = list(non_sat)
+            if config.game_mode == "coop":
+                roomy = [rid for rid in start_cands if rooms_by_id[rid].width_cells >= 12 and rooms_by_id[rid].height_cells >= 12]
+                if roomy:
+                    start_cands = roomy
+            start_id = max(start_cands, key=lambda rid: d0.get(rid, 0))
+            ds = _dist_map(start_id)
+            exit_cands = [rid for rid in non_sat if rid != start_id] or [r.room_id for r in rooms if r.room_id != start_id] or [start_id]
+            exit_id = max(exit_cands, key=lambda rid: ds.get(rid, 0))
+            spine = _bfs_path(adj, start_id, exit_id)
+        else:
+            # Diameter endpoints make great Start and Exit rooms
+            end_a, _ = _farthest_node(adj, seed_id)
+            exit_id, spine = _farthest_node(adj, end_a)
+            start_id = end_a
 
-    # Keep effective key count <= number of spine edges and room count - 2
-    eff_keys = min(config.key_count, max(0, len(spine) - 1), max(0, n - 2))
+    # Keep effective key count <= number of spine edges and room count - 2 (0 in Deathmatch)
+    eff_keys = 0 if config.game_mode == "deathmatch" else min(config.key_count, max(0, len(spine) - 1), max(0, n - 2))
     if eff_keys == 0:
         for r in rooms:
             r.zone = 0
@@ -1230,12 +1271,12 @@ def _assign_switch_bars(
 ) -> dict[int, int]:
     """Place 1 (or 2 on large/huge) switch-operated security bars on unlocked MST edges."""
     switch_bar_rooms: dict[int, int] = {}
-    if not config.include_switch_bars or len(rooms) < 6:
+    if not config.include_switch_bars or config.game_mode == "deathmatch" or len(rooms) < 6:
         return switch_bar_rooms
 
     target_bars = 2 if config.size in ("large", "huge") and len(rooms) >= 14 else 1
     rooms_by_id = {r.room_id: r for r in rooms}
-    adj = _tree_adj(len(rooms), mst_edges)
+    adj = _tree_adj(rooms, mst_edges)
     spine = set(_bfs_path(adj, start_id, exit_id))
     key_room_ids = set(keys_placed.values())
 
@@ -1356,59 +1397,68 @@ def _add_same_zone_loops(
     rng: random.Random,
     blueprint_loop_edges: list[tuple[int, int, dict[str, bool]]] | None = None,
     satellite_ids: set[int] | None = None,
+    deleted_edges: set[str] | None = None,
 ) -> None:
     sub_zones = _compute_subzones(rooms, edges)
     existing = {frozenset((e.a, e.b)) for e in edges}
     sat = satellite_ids or set()
+    del_set = deleted_edges or set()
+    rooms_by_id = {r.room_id: r for r in rooms}
     n = len(rooms)
+
+    def _ek(a: int, b: int) -> str:
+        return f"{a}-{b}" if a <= b else f"{b}-{a}"
 
     # First honor authored symmetrical / subdivided blueprint loop edges within the same sub-zone
     if blueprint_loop_edges:
-        for u, v, flags in blueprint_loop_edges:
-            if u == v or not (0 <= u < n and 0 <= v < n):
+        for u_id, v_id, flags in blueprint_loop_edges:
+            if u_id == v_id or u_id not in rooms_by_id or v_id not in rooms_by_id:
                 continue
-            if frozenset((u, v)) in existing:
+            if frozenset((u_id, v_id)) in existing or _ek(u_id, v_id) in del_set:
                 continue
-            if (u in sat) != (v in sat):
+            if (u_id in sat) != (v_id in sat):
                 continue
-            if sub_zones[rooms[u].room_id] != sub_zones[rooms[v].room_id]:
+            if sub_zones[u_id] != sub_zones[v_id]:
                 continue
             edges.append(
                 LayoutEdge(
-                    a=u, b=v, is_mst=False, is_loop=True,
+                    a=u_id, b=v_id, is_mst=False, is_loop=True,
                     prefer_diagonal=bool(flags.get("prefer_diagonal", False)),
                 )
             )
-            existing.add(frozenset((u, v)))
+            existing.add(frozenset((u_id, v_id)))
 
-    if config.loop_factor <= 0.0:
+    eff_loop = max(config.loop_factor, 0.72) if config.game_mode == "deathmatch" else config.loop_factor
+    if eff_loop <= 0.0:
         return
     candidates: list[tuple[int, float, int, int]] = []
     for i in range(n):
+        rid_i = rooms[i].room_id
         for j in range(i + 1, n):
-            if (i in sat) != (j in sat):
+            rid_j = rooms[j].room_id
+            if (rid_i in sat) != (rid_j in sat):
                 continue  # NEVER bridge void gaps into detached teleport satellite wings!
-            if sub_zones[rooms[i].room_id] != sub_zones[rooms[j].room_id]:
+            if sub_zones[rid_i] != sub_zones[rid_j]:
                 continue  # NEVER bypass a key lock OR switch-bar gate!
-            if frozenset((i, j)) in existing:
+            if frozenset((rid_i, rid_j)) in existing or _ek(rid_i, rid_j) in del_set:
                 continue
             gap, ov = _shared_wall_metrics(rooms[i], rooms[j])
             d = _room_center_dist(rooms[i], rooms[j])
             if gap <= 3 and ov >= 6:
-                candidates.append((0, float(gap), i, j))
+                candidates.append((0, float(gap), rid_i, rid_j))
             elif gap <= 10 and ov >= 4:
-                candidates.append((1, d, i, j))
+                candidates.append((1, d, rid_i, rid_j))
     candidates.sort()
-    max_loops = max(0, int(round(len(candidates) * max(config.loop_factor, 0.25) * 0.75)))
+    max_loops = max(0, int(round(len(candidates) * max(eff_loop, 0.25) * 0.75)))
     max_loops = min(max_loops, max(2, n // 2))
     added = 0
-    for tier, _d, i, j in candidates:
+    for tier, _d, rid_i, rid_j in candidates:
         if added >= max_loops:
             break
-        prob = max(0.65, config.loop_factor) if tier == 0 else max(0.25, config.loop_factor * 0.7)
+        prob = max(0.65, eff_loop) if tier == 0 else max(0.25, eff_loop * 0.7)
         if rng.random() < prob:
-            edges.append(LayoutEdge(a=i, b=j, is_mst=False, is_loop=True))
-            existing.add(frozenset((i, j)))
+            edges.append(LayoutEdge(a=rid_i, b=rid_j, is_mst=False, is_loop=True))
+            existing.add(frozenset((rid_i, rid_j)))
             added += 1
 
 
@@ -1465,6 +1515,12 @@ def _assign_room_roles(
             pool = ["Flared Bastion", "Trapezoid Keep", "Iron Prow"]
         elif role == "causeway_nave":
             pool = ["Causeway Nave", "Pillared Basilica", "Procession Hall"]
+        elif role == "cavern":
+            pool = ["Stone Cavern", "Fissure Grotto", "Magma Hollow", "Rock Chasm"]
+        elif role == "rotunda":
+            pool = ["Grand Rotunda", "Dome Sanctum", "Oculus Hall", "Circular Vault"]
+        elif role == "balcony_court":
+            pool = ["Balcony Court", "Overlook Atrium", "Gallery Yard", "Sniper Terrace"]
         elif role == "courtyard":
             pool = ["Courtyard", "Sky Atrium", "Outer Yard", "Central Plaza"]
         elif role == "hazard_chamber":
@@ -1506,6 +1562,7 @@ def _assign_room_roles(
                 "overlook_hall", "boss_arena",
                 "grand_plaza", "concentric_ring", "cross_bridge_hall",
                 "watchtower_court", "flared_bastion", "causeway_nave",
+                "cavern", "rotunda", "balcony_court",
             ):
                 setpiece_count += 1
         else:
@@ -1531,6 +1588,18 @@ def _assign_room_roles(
                         setpiece_opts.append("spiral_tower")
                     if role_counts.get("overlook_hall", 0) < 2:
                         setpiece_opts.append("overlook_hall")
+                    if config.include_caverns and role_counts.get("cavern", 0) < 2:
+                        setpiece_opts.append("cavern")
+                        if r.theme_name in ("hell", "fortress") or config.layout in ("dungeon", "labyrinth"):
+                            setpiece_opts.append("cavern")
+                if r.width_cells >= 16 and r.height_cells >= 16 and config.include_rotundas and role_counts.get("rotunda", 0) < 2:
+                    setpiece_opts.append("rotunda")
+                    if r.theme_name == "fortress" or config.layout in ("arena_hub", "concentric_citadel"):
+                        setpiece_opts.append("rotunda")
+                if r.width_cells >= 18 and r.height_cells >= 18 and config.include_balconies and role_counts.get("balcony_court", 0) < 1:
+                    setpiece_opts.append("balcony_court")
+                    if config.layout in ("open_courtyard", "grand_courtyard", "tech_complex"):
+                        setpiece_opts.append("balcony_court")
                 if ((r.width_cells >= 18 and r.height_cells >= 16) or (r.width_cells >= 16 and r.height_cells >= 18)) and role_counts.get("causeway_nave", 0) < 1:
                     setpiece_opts.append("causeway_nave")
                 if r.width_cells >= 18 and r.height_cells >= 18 and role_counts.get("flared_bastion", 0) < 1:
@@ -1565,6 +1634,7 @@ def _assign_room_roles(
                 "overlook_hall", "boss_arena",
                 "grand_plaza", "concentric_ring", "cross_bridge_hall",
                 "watchtower_court", "flared_bastion", "causeway_nave",
+                "cavern", "rotunda", "balcony_court",
             ):
                 setpiece_count += 1
 
@@ -2147,6 +2217,36 @@ def _assign_room_progress(plan: LayoutPlan) -> None:
             r.progress = rooms_by_id[r.secret_parent].progress
 
 
+def _spiral_nudge_clear(
+    gx0: int,
+    gy0: int,
+    w: int,
+    h: int,
+    others: list[RoomMeta],
+    pad: int = 1,
+    max_ring: int = 12,
+) -> tuple[int, int] | None:
+    def _clear(x: int, y: int) -> bool:
+        for o in others:
+            if not (x + w + pad <= o.gx0 or x >= o.gx1 + pad or y + h + pad <= o.gy0 or y >= o.gy1 + pad):
+                return False
+        return True
+
+    if _clear(gx0, gy0):
+        return gx0, gy0
+    for ring in range(1, max_ring + 1):
+        step = ring * 2
+        for dx in range(-step, step + 1, 2):
+            for dy in (-step, step):
+                if _clear(gx0 + dx, gy0 + dy):
+                    return gx0 + dx, gy0 + dy
+        for dy in range(-step + 2, step, 2):
+            for dx in (-step, step):
+                if _clear(gx0 + dx, gy0 + dy):
+                    return gx0 + dx, gy0 + dy
+    return None
+
+
 def generate_layout(
     config: MapConfig,
     rng: random.Random,
@@ -2154,21 +2254,106 @@ def generate_layout(
     room_overrides: dict[int, RoomOverride] | None = None,
     edge_overrides: dict[str, EdgeOverride] | None = None,
     map_index: int = 0,
+    blueprint_edits: dict[str, Any] | None = None,
 ) -> LayoutPlan:
-    """Build complete room layout plan with guaranteed key-lock and switch-bar solvability."""
+    """Build complete room layout plan with guaranteed key-lock, switch-bar, and blueprint-edit solvability."""
     d_rng = detail_rng if detail_rng is not None else rng
     r_ov = room_overrides if room_overrides is not None else config.room_overrides
     e_ov = edge_overrides if edge_overrides is not None else config.edge_overrides
+    bp = blueprint_edits if blueprint_edits is not None else config.get_blueprint_edits(map_index)
     edge_warnings: dict[str, str] = {}
 
     mp = _place_rooms_macro(config, rng)
     rooms = mp.rooms
+
+    # 1. Apply blueprint room deletions (preserve minimum of 3 rooms)
+    del_room_ids = {int(x) for x in (bp.get("deleted_room_ids") or [])}
+    if del_room_ids:
+        kept: list[RoomMeta] = []
+        removed_ids: set[int] = set()
+        for r in rooms:
+            if r.room_id in del_room_ids and (len(rooms) - len(removed_ids) > 3):
+                removed_ids.add(r.room_id)
+            else:
+                kept.append(r)
+        if removed_ids:
+            rooms = kept
+            mp.anchor_room_ids -= removed_ids
+            mp.satellite_room_ids -= removed_ids
+            mp.preferred_mst_edges = [
+                (u, v, fl) for (u, v, fl) in mp.preferred_mst_edges
+                if u not in removed_ids and v not in removed_ids
+            ]
+            mp.blueprint_loop_edges = [
+                (u, v, fl) for (u, v, fl) in mp.blueprint_loop_edges
+                if u not in removed_ids and v not in removed_ids
+            ]
+            for rid in removed_ids:
+                mp.preset_roles.pop(rid, None)
+
+    # 2. Apply RoomOverride geometry moves / resizes with spiral-nudge
+    if r_ov:
+        for r in rooms:
+            ov = r_ov.get(r.room_id)
+            if ov is None:
+                continue
+            if ov.gx0 is None and ov.gy0 is None and ov.width_cells is None and ov.height_cells is None:
+                continue
+            new_w = ov.width_cells if ov.width_cells is not None else r.width_cells
+            new_h = ov.height_cells if ov.height_cells is not None else r.height_cells
+            new_x0 = ov.gx0 if ov.gx0 is not None else r.gx0
+            new_y0 = ov.gy0 if ov.gy0 is not None else r.gy0
+            others = [o for o in rooms if o.room_id != r.room_id]
+            spot = _spiral_nudge_clear(new_x0, new_y0, new_w, new_h, others, pad=1)
+            if spot is not None:
+                r.gx0, r.gy0 = spot
+                r.gx1, r.gy1 = spot[0] + new_w, spot[1] + new_h
+            else:
+                edge_warnings[f"room-{r.room_id}"] = f"Could not move {r.name} without overlap"
+
+    # 3. Append user-added custom rooms with collision-free spiral nudge
+    custom_room_defs = bp.get("custom_rooms") or []
+    existing_ids = {r.room_id for r in rooms}
+    for idx_cr, cr in enumerate(custom_room_defs):
+        if not isinstance(cr, dict):
+            continue
+        req_id = int(cr.get("room_id", 101 + idx_cr))
+        rid = req_id if req_id not in existing_ids else max(existing_ids, default=100) + 1
+        existing_ids.add(rid)
+        w = (max(8, min(30, int(cr.get("width_cells", 12)))) // 2) * 2
+        h = (max(8, min(30, int(cr.get("height_cells", 12)))) // 2) * 2
+        x0 = (int(cr.get("gx0", 0)) // 2) * 2
+        y0 = (int(cr.get("gy0", 0)) // 2) * 2
+        spot = _spiral_nudge_clear(x0, y0, w, h, rooms, pad=1)
+        if spot is None:
+            edge_warnings[f"room-{rid}"] = "Skipped custom room (no clear space)"
+            continue
+        cr_role = str(cr.get("role", "standard")).strip()
+        if cr_role not in compatible_roles_for_room(w, h):
+            cr_role = "standard"
+        cr_name = str(cr.get("name") or f"Custom Room {idx_cr + 1}").strip()
+        rm = RoomMeta(
+            room_id=rid,
+            name=cr_name,
+            role=cr_role,
+            zone=0,
+            gx0=spot[0],
+            gy0=spot[1],
+            gx1=spot[0] + w,
+            gy1=spot[1] + h,
+        )
+        rooms.append(rm)
+        mp.preset_roles[rid] = (cr_role, cr_name)
+
+    del_edge_set = {str(ek).strip() for ek in (bp.get("deleted_edges") or []) if "-" in str(ek)}
     mst_edges = _build_mst(
         rooms,
         rng,
         preferred_edges=mp.preferred_mst_edges,
         satellite_ids=mp.satellite_room_ids,
         allow_teleport=config.include_teleporters,
+        deleted_edges=del_edge_set,
+        edge_warnings=edge_warnings,
     )
     start_id, exit_id, keys_placed, max_zone = _assign_start_exit_and_zones(
         rooms,
@@ -2194,7 +2379,54 @@ def generate_layout(
         rng,
         blueprint_loop_edges=mp.blueprint_loop_edges,
         satellite_ids=mp.satellite_room_ids,
+        deleted_edges=del_edge_set,
     )
+
+    # 4. Honor user-requested custom_edges (same sub-zone or zero-key / DM mode)
+    custom_edges_list = bp.get("custom_edges") or []
+    if custom_edges_list:
+        sub_zones = _compute_subzones(rooms, edges)
+        existing_pairs = {frozenset((e.a, e.b)) for e in edges}
+        room_ids_set = {r.room_id for r in rooms}
+        for ek in custom_edges_list:
+            if "-" not in str(ek):
+                continue
+            pa, pb = str(ek).split("-", 1)
+            try:
+                ua, ub = int(pa), int(pb)
+            except ValueError:
+                continue
+            if ua == ub or ua not in room_ids_set or ub not in room_ids_set:
+                continue
+            if frozenset((ua, ub)) in existing_pairs:
+                continue
+            canon = f"{ua}-{ub}" if ua <= ub else f"{ub}-{ua}"
+            if (ua in mp.satellite_room_ids) != (ub in mp.satellite_room_ids):
+                edge_warnings[canon] = "Skipped bridge into detached teleport satellite wing"
+                continue
+            same_sz = sub_zones.get(ua) == sub_zones.get(ub)
+            zero_key_mode = (config.key_count == 0 or config.game_mode == "deathmatch") and not switch_bar_rooms
+            if not same_sz and not zero_key_mode:
+                edge_warnings[canon] = "Skipped cross-zone link to protect key progression"
+                continue
+            cand_edge = LayoutEdge(a=ua, b=ub, is_mst=False, is_loop=True)
+            edges.append(cand_edge)
+            tmp_plan = LayoutPlan(
+                rooms=rooms,
+                edges=edges,
+                start_room_id=start_id,
+                exit_room_id=exit_id,
+                keys_placed=keys_placed,
+                max_zone=max_zone,
+                secret_room_ids=[],
+                switch_bar_rooms=switch_bar_rooms,
+            )
+            if not verify_solvability(tmp_plan):
+                edges.pop()
+                edge_warnings[canon] = "Skipped link that broke solvability"
+            else:
+                existing_pairs.add(frozenset((ua, ub)))
+
     if e_ov:
         loop_edges = [e for e in edges if e.is_loop]
         if loop_edges:

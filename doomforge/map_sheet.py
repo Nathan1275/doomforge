@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .diagnostics_dialog import GRADE_COLORS
-from .iso_view import render_iso_png
+from .iso_view import render_iso_png, sample_quad_bezier
 from .map_data import ML_TWO_SIDED, MapData, RoomMeta
 from .themes import get_theme
 from .things_catalog import get_thing_def
@@ -56,6 +56,12 @@ def _room_color_for_sheet(rm: RoomMeta, map_data: MapData, heatmap_mode: str) ->
         return "#473c4f"
     if rm.role == "causeway_nave":
         return "#37435c"
+    if rm.role == "cavern":
+        return "#4b3b36"
+    if rm.role == "rotunda":
+        return "#3f3d5c"
+    if rm.role == "balcony_court":
+        return "#3a524c"
     if rm.role == "boss_arena" or rm.is_boss_arena:
         return "#522129"
     if rm.is_outdoor:
@@ -87,8 +93,14 @@ def _poly_color_for_sheet(
         return "#e63946"
     if role == "parapet":
         return "#6c7a89"
-    if role == "tripwire":
+    if role in ("tripwire", "lowering_wall"):
         return "#ff6b35"
+    if role == "remote_vault":
+        return "#4d3b63"
+    if role == "remote_door":
+        return "#ffd43b"
+    if role == "secret_exit":
+        return "#9c36b5"
     if role == "door":
         return "#ff9f1c"
     if role == "pedestal":
@@ -113,6 +125,9 @@ def _poly_color_for_sheet(
         return "#3e8d80"
     if role == "skylight" or poly.get("is_sky"):
         return t.preview_outdoor
+    if role == "light_halo":
+        from .iso_view import _shade_hex
+        return _shade_hex(t.preview_floor, 1.18)
     rm = rooms_by_id.get(int(poly.get("room_id", -1)))
     if rm is not None:
         return _room_color_for_sheet(rm, map_data, heatmap_mode)
@@ -183,8 +198,12 @@ def _draw_2d_panel(
             col, w = "#b197fc", 2
         elif ld.kind == "exit_switch":
             col, w = "#ff3b30", 4
+        elif ld.kind == "secret_exit_switch":
+            col, w = "#be4bdb", 4
         elif ld.kind in ("bar", "bar_switch"):
             col, w = "#f72585", 3
+        elif ld.kind in ("remote_door", "remote_switch"):
+            col, w = "#ffd43b", 3
         elif ld.kind in ("bridge", "bridge_switch"):
             col, w = "#2a9d8f", 3
         elif ld.kind in ("crusher", "crusher_trigger"):
@@ -193,7 +212,7 @@ def _draw_2d_panel(
             col, w = "#2ec4b6", 3
         elif ld.kind == "teleporter":
             col, w = "#00e5ff", 2
-        elif ld.kind in ("trap_door", "trap_trigger"):
+        elif ld.kind in ("trap_door", "trap_trigger", "lowering_wall"):
             col, w = "#ff6b35", 2
         elif ld.flags & ML_TWO_SIDED:
             col, w = "#3a4559", 1
@@ -201,10 +220,49 @@ def _draw_2d_panel(
             col, w = "#cbd5e1", 2
         draw.line([pt(a.x, a.y), pt(b.x, b.y)], fill=col, width=w)
 
+    def _draw_dashed_poly(pts_seq: list[tuple[float, float]], fill_col: str, width_px: int = 2) -> None:
+        for i in range(len(pts_seq) - 1):
+            if i % 2 == 0:
+                draw.line([pts_seq[i], pts_seq[i + 1]], fill=fill_col, width=width_px)
+
+    def _draw_dashed_rect(x0: float, y0: float, x1: float, y1: float, fill_col: str, dash_px: int = 8) -> None:
+        for sx, sy, ex, ey in ((x0, y0, x1, y0), (x1, y0, x1, y1), (x1, y1, x0, y1), (x0, y1, x0, y0)):
+            length = max(1.0, ((ex - sx) ** 2 + (ey - sy) ** 2) ** 0.5)
+            n_seg = max(2, int(length / dash_px))
+            for i in range(0, n_seg, 2):
+                t0 = i / n_seg
+                t1 = min(1.0, (i + 1) / n_seg)
+                draw.line(
+                    [(sx + (ex - sx) * t0, sy + (ey - sy) * t0), (sx + (ex - sx) * t1, sy + (ey - sy) * t1)],
+                    fill=fill_col,
+                    width=2,
+                )
+
+    sat_ids = set(getattr(md, "satellite_room_ids", ()) or ())
+    if sat_ids:
+        sat_rooms = [rm for rm in md.rooms if rm.room_id in sat_ids]
+        if sat_rooms:
+            sx0, sy1 = pt(min(r.x0 for r in sat_rooms) - 28, max(r.y1 for r in sat_rooms) + 28)
+            sx1, sy0 = pt(max(r.x1 for r in sat_rooms) + 28, min(r.y0 for r in sat_rooms) - 28)
+            _draw_dashed_rect(sx0, sy1, sx1, sy0, "#00f5d4", dash_px=9)
+            draw.rectangle([sx0, max(4, sy1 - 15), sx0 + 98, max(18, sy1 - 1)], fill="#0b2326", outline="#00f5d4")
+            draw.text((sx0 + 5, max(5, sy1 - 14)), "SATELLITE WING", fill="#00f5d4", font=font_small)
+
     for tp in md.teleporter_links:
-        draw.line([pt(*tp["src"]), pt(*tp["dst"])], fill="#00e5ff", width=2)
+        p0, p1 = pt(*tp["src"]), pt(*tp["dst"])
+        is_sat = bool(tp.get("satellite_link"))
+        col = "#00f5d4" if is_sat else "#00e5ff"
+        curve = sample_quad_bezier(p0, p1, steps=16, lift=0.22)
+        _draw_dashed_poly(curve, col, width_px=3 if is_sat else 2)
+        if is_sat:
+            mx, my = curve[len(curve) // 2]
+            draw.rectangle([mx - 28, my - 8, mx + 28, my + 8], fill="#0b2326", outline="#00f5d4")
+            draw.text((mx - 23, my - 6), "TP WING", fill="#00f5d4", font=font_small)
     for sb in md.switch_bar_links:
         draw.line([pt(*sb["switch_pos"]), pt(*sb["bar_pos"])], fill="#f72585", width=2)
+    for rsw in getattr(md, "remote_switch_links", ()) or ():
+        curve = sample_quad_bezier(pt(*rsw["switch_pos"]), pt(*rsw["vault_pos"]), steps=12, lift=0.18)
+        _draw_dashed_poly(curve, "#ffd43b", width_px=2)
     for tr in md.trap_markers:
         draw.line([pt(*tr["trigger_pos"]), pt(*tr["closet_pos"])], fill="#ff6b35", width=2)
     for br in md.bridge_links:
@@ -245,15 +303,21 @@ def _draw_2d_panel(
     if md.exit_pos:
         ex, ey = pt(md.exit_pos[0], md.exit_pos[1])
         draw.text((ex - 14, ey - 18), "EXIT", fill="#ff6b6b", font=font_small)
+    if getattr(md, "secret_exit_pos", None):
+        sx, sy = pt(md.secret_exit_pos[0], md.secret_exit_pos[1])
+        draw.rectangle([sx - 28, sy - 16, sx + 28, sy - 1], fill="#2b1238", outline="#be4bdb")
+        draw.text((sx - 24, sy - 14), "SEC EXIT", fill="#f3d9fa", font=font_small)
 
     # Compact corner legend
     legend = [
         ("#39ff14", "Start"),
         ("#ff4d4d", "Exit"),
+        ("#be4bdb", "Sec Exit"),
         ("#2ec4b6", "Lift"),
-        ("#00e5ff", "Teleporter"),
+        ("#00f5d4", "TP Wing"),
         ("#ff6b35", "Trap"),
         ("#f72585", "Bar"),
+        ("#ffd43b", "Rem Switch"),
         ("#2a9d8f", "Bridge"),
         ("#e63946", "Crusher"),
     ]
@@ -332,9 +396,10 @@ def render_map_sheet_png(
     draw.rectangle([16, 16, width - 16, 96], fill="#151821", outline="#2a3140", width=2)
     title = map_data.map_title or map_data.slot
     draw.text((34, 24), f"DOOMFORGE  •  {title}", fill="#f2b84b", font=f_title)
+    mode_suffix = f"  •  {map_data.game_mode.upper()}" if getattr(map_data, "game_mode", "singleplayer") != "singleplayer" else ""
     subtitle = (
         f"{map_data.game.upper()}  •  {map_data.slot}  •  Seed {map_data.seed}  •  "
-        f"{map_data.theme}  •  {map_data.layout}"
+        f"{map_data.theme}  •  {map_data.layout}{mode_suffix}"
     )
     draw.text((36, 62), subtitle, fill="#909ab0", font=f_sub)
 
@@ -393,14 +458,15 @@ def render_map_sheet_png(
     draw.rectangle([16, bot_y0, width - 16, bot_y1], fill="#151821", outline="#2a3140", width=2)
 
     if st is not None:
-        geom_val = f"{st.rooms}rm • {st.sectors}sec • {st.linedefs}ld"
+        geom_val = f"{st.rooms}rm • {st.sectors}sec • Dg:{st.diagonal_corridors}"
         mon_val = f"{st.monsters_easy}/{st.monsters_medium}/{st.monsters_hard}"
-        mech_val = f"L:{st.lifts} T:{st.teleporters} Tr:{st.traps} B:{st.switch_bars} Br:{st.bridges} C:{st.crushers}"
+        mech_val = f"L{st.lifts} T{st.teleporters} SW{st.teleport_wings} Tr{st.traps} B{st.switch_bars} Br{st.bridges} C{st.crushers}"
     else:
         geom_val = f"{len(map_data.rooms)}rm • {len(map_data.sectors)}sec"
         mon_val = "-"
         mech_val = "-"
 
+    f_kpi_val_sm = _load_font(mono_bold, 13)
     kpis = [
         ("GEOMETRY", geom_val),
         ("MONSTERS (E/M/H)", mon_val),
@@ -417,7 +483,8 @@ def render_map_sheet_png(
         kx1 = kx0 + card_w
         draw.rectangle([kx0, bot_y0 + 18, kx1, bot_y0 + 102], fill="#1b202b", outline="#2a3140", width=1)
         draw.text((kx0 + 14, bot_y0 + 28), lbl, fill="#909ab0", font=f_kpi_lbl)
-        draw.text((kx0 + 14, bot_y0 + 56), val, fill="#edf1f7", font=f_kpi_val)
+        use_font = f_kpi_val_sm if len(val) > 22 else f_kpi_val
+        draw.text((kx0 + 14, bot_y0 + 57), val, fill="#edf1f7", font=use_font)
 
     alerts = summary.get("alerts") or []
     if alerts:

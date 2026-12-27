@@ -16,6 +16,7 @@ from .campaign import (
     build_campaign_slots,
     generate_mapinfo,
     generate_umapinfo,
+    plan_secret_bonus_maps,
 )
 from .config import LAYOUT_STYLES, MAP_SIZES, MONSTER_DENSITIES, MONSTER_TIERS, MapConfig
 from .themes import UNIVERSAL_FLOOR_FLATS, list_all_theme_names
@@ -83,6 +84,7 @@ class CampaignEditorDialog(tk.Toplevel):
         self._flat_var = tk.StringVar(value=self._campaign.intermission_flat)
         self._emit_umap_var = tk.BooleanVar(value=self._campaign.emit_umapinfo)
         self._emit_mapi_var = tk.BooleanVar(value=self._campaign.emit_mapinfo)
+        self._include_secret_maps_var = tk.BooleanVar(value=self._campaign.include_secret_maps)
 
         # Selected slot vars
         self._sl_title_var = tk.StringVar()
@@ -185,6 +187,9 @@ class CampaignEditorDialog(tk.Toplevel):
         m_chk = ttk.Checkbutton(r1, text="MAPINFO", variable=self._emit_mapi_var, style="Dark.TCheckbutton")
         m_chk.pack(side="left", padx=4)
         attach_tooltip(m_chk, "Embed a ZDoom/GZDoom MAPINFO lump for custom map titles, skies, and par times.", title="MAPINFO")
+        s_chk = ttk.Checkbutton(r1, text="Secret Maps", variable=self._include_secret_maps_var, style="Dark.TCheckbutton")
+        s_chk.pack(side="left", padx=4)
+        attach_tooltip(s_chk, "Append playable secret maps (MAP31/MAP32 in Doom II, E*M9 in Doom I) wired via nextsecret/secretnext.", title="Include Secret Maps (MAP31/32 / E*M9)")
 
         # Body split: left Treeview, right slot editor
         body = ttk.Frame(self, style="Root.TFrame")
@@ -374,6 +379,7 @@ class CampaignEditorDialog(tk.Toplevel):
         self._campaign.intermission_flat = self._flat_var.get()
         self._campaign.emit_umapinfo = bool(self._emit_umap_var.get())
         self._campaign.emit_mapinfo = bool(self._emit_mapi_var.get())
+        self._campaign.include_secret_maps = bool(self._include_secret_maps_var.get())
         self._campaign.finale_text = self._finale_text.get("1.0", tk.END).strip()
 
     # ------------------------------------------------------------------ Actions
@@ -436,12 +442,18 @@ class CampaignEditorDialog(tk.Toplevel):
         preview_cfg = self._base_cfg.copy()
         preview_cfg.map_count = self._map_count
         preview_cfg.campaign = self._campaign.copy()
+        slot_plans = [sp.copy() for sp in preview_cfg.campaign.slots]
+        _host_idx, bonus_plans = plan_secret_bonus_maps(preview_cfg, slot_plans)
+        all_plans = list(slot_plans)
         dummies = [
             _DummyMap(preview_cfg.map_slot_name(i), sp.title)
-            for i, sp in enumerate(self._campaign.slots)
+            for i, sp in enumerate(slot_plans)
         ]
-        umap = generate_umapinfo(preview_cfg, dummies, self._campaign.slots)
-        mapi = generate_mapinfo(preview_cfg, dummies, self._campaign.slots)
+        for b_slot, b_plan in bonus_plans:
+            all_plans.append(b_plan)
+            dummies.append(_DummyMap(b_slot, b_plan.title))
+        umap = generate_umapinfo(preview_cfg, dummies, all_plans)
+        mapi = generate_mapinfo(preview_cfg, dummies, all_plans)
 
         win = tk.Toplevel(self)
         win.title("UMAPINFO / MAPINFO Preview")

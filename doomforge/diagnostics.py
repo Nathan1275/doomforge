@@ -308,9 +308,69 @@ def analyze_map(map_data: MapData) -> dict[str, Any]:
     hotspot_id = hotspot["room_id"] if (hotspot and hotspot["hp_density"] > 0) else None
     hotspot_name = hotspot["name"] if hotspot_id is not None else "None"
 
+    # Multiplayer / mode metrics
+    game_mode = str(getattr(map_data, "game_mode", "singleplayer") or "singleplayer")
+    dm_pts = [(th.x, th.y) for th in map_data.things if th.type_id == 11]
+    dm_start_count = len(dm_pts)
+    dm_min_spacing = 0
+    if len(dm_pts) >= 2:
+        dm_min_spacing = int(round(min(
+            math.hypot(dm_pts[i][0] - dm_pts[j][0], dm_pts[i][1] - dm_pts[j][1])
+            for i in range(len(dm_pts))
+            for j in range(i + 1, len(dm_pts))
+        )))
+    coop_start_count = sum(1 for th in map_data.things if th.type_id in (1, 2, 3, 4))
+    mp_extra_monsters = int(getattr(map_data.stats, "mp_extra_monsters", 0)) if map_data.stats else 0
+    weapon_types = len({
+        th.type_id for th in map_data.things
+        if (td := get_thing_def(th.type_id)) is not None and td.category == "weapon"
+    })
+    loop_count = sum(1 for cm in map_data.corridor_meta if cm.get("kind") == "loop")
+
     alerts: list[dict[str, Any]] = []
     score = 100
-    if total_hp_hard > 0:
+    if game_mode == "deathmatch" and total_hp_hard == 0:
+        if dm_start_count < 4:
+            alerts.append({
+                "severity": "warn",
+                "message": f"Only {dm_start_count} Deathmatch starts placed (target 8–12).",
+                "room_id": None,
+                "edge_key": None,
+            })
+            score -= 28
+        elif dm_start_count < 8:
+            alerts.append({
+                "severity": "info",
+                "message": f"{dm_start_count} Deathmatch starts placed (8+ recommended for lively FFA).",
+                "room_id": None,
+                "edge_key": None,
+            })
+            score -= 8
+        if len(dm_pts) >= 2 and dm_min_spacing < 256:
+            alerts.append({
+                "severity": "warn",
+                "message": f"Tight DM spawn spacing ({dm_min_spacing}u < 256u).",
+                "room_id": None,
+                "edge_key": None,
+            })
+            score -= 14
+        if weapon_types < 3:
+            alerts.append({
+                "severity": "warn",
+                "message": f"Limited DM weapon variety ({weapon_types} weapon types).",
+                "room_id": None,
+                "edge_key": None,
+            })
+            score -= 16
+        if loop_count < 1 and len(rooms) >= 4:
+            alerts.append({
+                "severity": "info",
+                "message": "Few looping paths detected — raise Loop Factor for better DM flow.",
+                "room_id": None,
+                "edge_key": None,
+            })
+            score -= 10
+    elif total_hp_hard > 0:
         if ammo_ratio_hard < 1.35:
             alerts.append({
                 "severity": "warn",
@@ -388,6 +448,11 @@ def analyze_map(map_data: MapData) -> dict[str, Any]:
     summary = {
         "grade": grade,
         "score": score,
+        "game_mode": game_mode,
+        "dm_start_count": dm_start_count,
+        "dm_min_spacing": dm_min_spacing,
+        "coop_start_count": coop_start_count,
+        "mp_extra_monsters": mp_extra_monsters,
         "total_hp_med": total_hp_med,
         "total_hp_hard": total_hp_hard,
         "ammo_ratio_med": ammo_ratio_med,

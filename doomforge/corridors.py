@@ -146,8 +146,10 @@ def assign_room_elevations(
         if ov is not None and ov.ceil_delta is not None:
             if r.role == "boss_arena" or r.is_boss_arena or r.role in ("grand_plaza", "concentric_ring", "cross_bridge_hall", "watchtower_court"):
                 min_cd = 224
-            elif r.role in ("spiral_tower", "overlook_hall", "flared_bastion", "causeway_nave"):
+            elif r.role in ("spiral_tower", "overlook_hall", "flared_bastion", "causeway_nave", "rotunda", "balcony_court"):
                 min_cd = 192
+            elif r.role == "cavern":
+                min_cd = 144
             else:
                 min_cd = 128
             r.ceil_h = r.floor_h + max(ov.ceil_delta, min_cd)
@@ -156,10 +158,12 @@ def assign_room_elevations(
             r.ceil_h = r.floor_h + 256
         elif r.role == "boss_arena" or r.is_boss_arena or r.role in ("concentric_ring", "cross_bridge_hall"):
             r.ceil_h = r.floor_h + 224
-        elif r.role in ("arena", "hub", "tiered_arena", "overlook_hall", "flared_bastion", "causeway_nave"):
+        elif r.role in ("arena", "hub", "tiered_arena", "overlook_hall", "flared_bastion", "causeway_nave", "rotunda", "balcony_court"):
             r.ceil_h = r.floor_h + rng.choice((192, 224))
         elif r.role == "spiral_tower":
             r.ceil_h = r.floor_h + rng.choice((192, 224))
+        elif r.role == "cavern":
+            r.ceil_h = r.floor_h + rng.choice((144, 160, 192))
         elif r.role in ("pillar_hall", "key_shrine", "exit"):
             r.ceil_h = r.floor_h + rng.choice((160, 192))
         elif r.role == "octagon":

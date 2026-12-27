@@ -30,6 +30,33 @@ def _shade_hex(hx: str, factor: float) -> str:
     return f"#{r:02x}{g:02x}{b:02x}"
 
 
+def sample_quad_bezier(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    steps: int = 14,
+    lift: float = 0.22,
+) -> list[tuple[float, float]]:
+    """Sample a graceful quadratic Bézier arc between two 2D points (screen or world space)."""
+    x0, y0 = float(p0[0]), float(p0[1])
+    x1, y1 = float(p1[0]), float(p1[1])
+    dx, dy = x1 - x0, y1 - y0
+    dist = math.hypot(dx, dy)
+    if dist < 1e-3 or steps < 2:
+        return [(x0, y0), (x1, y1)]
+    # Perpendicular lift consistently curving upward/leftward for visual clarity
+    nx, ny = -dy / dist, dx / dist
+    if ny > 0:
+        nx, ny = -nx, -ny
+    offset = min(max(dist * lift, 18.0), max(dist * 0.45, 220.0))
+    cx, cy = (x0 + x1) * 0.5 + nx * offset, (y0 + y1) * 0.5 + ny * offset
+    pts: list[tuple[float, float]] = []
+    for i in range(steps + 1):
+        t = i / steps
+        mt = 1.0 - t
+        pts.append((mt * mt * x0 + 2.0 * mt * t * cx + t * t * x1, mt * mt * y0 + 2.0 * mt * t * cy + t * t * y1))
+    return pts
+
+
 def _point_in_poly(px: float, py: float, poly: list[tuple[float, float]]) -> bool:
     inside = False
     n = len(poly)
@@ -210,6 +237,14 @@ def _poly_base_color(
         return "#6c7a89"
     if role == "tripwire":
         return "#ff6b35"
+    if role == "lowering_wall":
+        return "#ff6b35"
+    if role == "remote_vault":
+        return "#4d3b63"
+    if role == "secret_exit":
+        return "#9c36b5"
+    if role == "remote_door":
+        return "#ffd43b"
     if heatmap_mode in ("combat", "resources") and room_metrics and role not in ("corridor", "door", "bar", "lift"):
         rid = int(poly.get("room_id", -1))
         rm_m = room_metrics.get(rid)
@@ -246,6 +281,8 @@ def _poly_base_color(
         return "#3e8d80"
     if role == "skylight" or poly.get("is_sky"):
         return t.preview_outdoor
+    if role == "light_halo":
+        return _shade_hex(t.preview_floor, 1.18)
     if role == "switch_alcove":
         return "#8f2c5b"
     if role == "exit_alcove":
@@ -277,6 +314,12 @@ def _poly_base_color(
         return "#54485c"
     if r_role == "causeway_nave":
         return "#424f6b"
+    if r_role == "cavern":
+        return "#4b3b36"
+    if r_role == "rotunda":
+        return "#3f3d5c"
+    if r_role == "balcony_court":
+        return "#3a524c"
     if r_role == "boss_arena":
         return "#5e262e"
     return t.preview_floor
@@ -528,6 +571,44 @@ def draw_iso_canvas(
         canvas.create_line(e0[0], e0[1], e1[0], e1[1], fill="#ff4d4d", width=2)
         canvas.create_text(e1[0], e1[1] - 8, text="EXIT", fill="#ff6b6b", font=(mono_font, 8, "bold"))
 
+    # Secret exit beacon
+    if map_data.secret_exit_pos:
+        sx_w, sy_w = map_data.secret_exit_pos
+        sz = _floor_at(sx_w, sy_w)
+        s0 = proj(sx_w, sy_w, sz)
+        s1 = proj(sx_w, sy_w, sz + 110)
+        canvas.create_line(s0[0], s0[1], s1[0], s1[1], fill="#be4bdb", width=2, dash=(4, 2))
+        canvas.create_rectangle(s1[0] - 28, s1[1] - 16, s1[0] + 28, s1[1] - 2, fill="#2b1238", outline="#be4bdb", width=1)
+        canvas.create_text(s1[0], s1[1] - 9, text="SEC EXIT", fill="#f3d9fa", font=(mono_font, 6, "bold"))
+
+    # Curved dashed teleport arcs & remote switch links
+    for tp in map_data.teleporter_links:
+        fx, fy = tp["src"]
+        tx, ty = tp["dst"]
+        fz = _floor_at(fx, fy) + 40
+        tz = _floor_at(tx, ty) + 40
+        p0 = proj(fx, fy, fz)
+        p1 = proj(tx, ty, tz)
+        curve = sample_quad_bezier((p0[0], p0[1]), (p1[0], p1[1]), steps=14, lift=0.24)
+        flat = [coord for pt in curve for coord in pt]
+        is_sat = bool(tp.get("satellite_link"))
+        col = "#00f5d4" if is_sat else "#00e5ff"
+        arr = tk.BOTH if tp.get("bidirectional") else tk.LAST
+        canvas.create_line(*flat, fill=col, dash=(5, 4), width=2.2 if is_sat else 1.6, arrow=arr)
+        if is_sat:
+            mx, my = curve[len(curve) // 2]
+            canvas.create_rectangle(mx - 26, my - 7, mx + 26, my + 7, fill="#0b2326", outline="#00f5d4", width=1)
+            canvas.create_text(mx, my, text="TP WING", fill="#00f5d4", font=(mono_font, 6, "bold"))
+
+    for rsw in map_data.remote_switch_links:
+        sx_w, sy_w = rsw["switch_pos"]
+        vx_w, vy_w = rsw["vault_pos"]
+        sp0 = proj(sx_w, sy_w, _floor_at(sx_w, sy_w) + 36)
+        vp1 = proj(vx_w, vy_w, _floor_at(vx_w, vy_w) + 36)
+        curve = sample_quad_bezier((sp0[0], sp0[1]), (vp1[0], vp1[1]), steps=12, lift=0.18)
+        flat = [coord for pt in curve for coord in pt]
+        canvas.create_line(*flat, fill="#ffd43b", dash=(4, 3), width=1.6, arrow=tk.LAST)
+
     # Room labels for selected / pinned / key rooms
     for rm in map_data.rooms:
         if rm.role == "secret" and not show_secrets:
@@ -681,8 +762,39 @@ def render_iso_png(
 
         draw.polygon([(sp[0], sp[1]) for sp in top_s], fill=top_col, outline="#12161f")
 
+    # Curved teleport arcs & secret exit marker in static PNG
+    elev = _room_elevation_lookup(map_data)
+    room_bounds = [(rm.x0, rm.y0, rm.x1, rm.y1, rm.floor_h) for rm in map_data.rooms]
+
+    def _floor_at_png(x: float, y: float) -> int:
+        for rx0, ry0, rx1, ry1, fl in room_bounds:
+            if rx0 <= x <= rx1 and ry0 <= y <= ry1:
+                return int(fl)
+        return 0
+
+    for tp in map_data.teleporter_links:
+        p0 = proj(tp["src"][0], tp["src"][1], _floor_at_png(*tp["src"]) + 40)
+        p1 = proj(tp["dst"][0], tp["dst"][1], _floor_at_png(*tp["dst"]) + 40)
+        curve = sample_quad_bezier((p0[0], p0[1]), (p1[0], p1[1]), steps=14, lift=0.24)
+        col = "#00f5d4" if tp.get("satellite_link") else "#00e5ff"
+        for i in range(0, len(curve) - 1, 2):
+            draw.line([curve[i], curve[i + 1]], fill=col, width=2)
+    for rsw in map_data.remote_switch_links:
+        p0 = proj(rsw["switch_pos"][0], rsw["switch_pos"][1], _floor_at_png(*rsw["switch_pos"]) + 36)
+        p1 = proj(rsw["vault_pos"][0], rsw["vault_pos"][1], _floor_at_png(*rsw["vault_pos"]) + 36)
+        curve = sample_quad_bezier((p0[0], p0[1]), (p1[0], p1[1]), steps=12, lift=0.18)
+        for i in range(0, len(curve) - 1, 2):
+            draw.line([curve[i], curve[i + 1]], fill="#ffd43b", width=2)
+    if map_data.secret_exit_pos:
+        sx_w, sy_w = map_data.secret_exit_pos
+        sz = _floor_at_png(sx_w, sy_w)
+        s0 = proj(sx_w, sy_w, sz)
+        s1 = proj(sx_w, sy_w, sz + 110)
+        draw.line([(s0[0], s0[1]), (s1[0], s1[1])], fill="#be4bdb", width=2)
+        draw.rectangle([s1[0] - 28, s1[1] - 16, s1[0] + 28, s1[1] - 2], fill="#2b1238", outline="#be4bdb")
+        draw.text((s1[0] - 24, s1[1] - 15), "SEC EXIT", fill="#f3d9fa")
+
     if show_flow and map_data.progression_flow:
-        elev = _room_elevation_lookup(map_data)
         for seg in map_data.progression_flow.get("segments", ()):
             p0 = proj(seg["from"][0], seg["from"][1], 72)
             p1 = proj(seg["to"][0], seg["to"][1], 72)
@@ -694,7 +806,25 @@ def render_iso_png(
     title = map_data.map_title or map_data.slot
     draw.text((20, 20), f"{title} - Isometric 3D ({int(round(angle_deg)) % 360} deg)", fill="#f2b84b")
     if map_data.stats:
-        draw.text((20, height - 28), map_data.stats.summary_text(), fill="#edf1f7")
+        s_txt = map_data.stats.summary_text()
+        max_chars = max(60, (width - 40) // 6)
+        if len(s_txt) > max_chars and " | " in s_txt:
+            parts = s_txt.split(" | ")
+            line1 = ""
+            split_i = 0
+            for idx_p, part in enumerate(parts):
+                cand = f"{line1} | {part}" if line1 else part
+                if len(cand) <= max_chars or not line1:
+                    line1 = cand
+                    split_i = idx_p + 1
+                else:
+                    break
+            line2 = " | ".join(parts[split_i:])
+            draw.text((20, height - 38), line1, fill="#edf1f7")
+            if line2:
+                draw.text((20, height - 22), line2, fill="#b0bacb")
+        else:
+            draw.text((20, height - 28), s_txt, fill="#edf1f7")
 
     dest = Path(path)
     dest.parent.mkdir(parents=True, exist_ok=True)

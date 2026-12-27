@@ -139,6 +139,22 @@ TOOLTIPS: dict[str, tuple[str, str]] = {
     "corr_lift": ("Elevation Mech", "Choose Auto, Force Lift (SR/WR elevator), or Force Stairs between connected rooms."),
     "corr_bar": ("Security Bar", "Force or suppress a switch-operated metal bar. Reverts automatically if no valid switch host exists."),
     "corr_reset": ("Reset Corridor", "Restore this passage back to automatic generator settings."),
+    # Phase 10-13 controls
+    "include_caverns": ("Organic Caverns", "Allow eroded, natural cave rooms with winding jagged walls and rock outcrops."),
+    "include_rotundas": ("Circular Rotundas", "Allow grand pillared octagonal/circular halls with curved arc staircases, crescent galleries, and sky oculus."),
+    "include_balconies": ("Balcony Courtyards", "Allow courtyards with wrap-around +48u sniper balconies and flanking twin access ramps."),
+    "include_secret_exits": ("Secret Exit Switch", "Place a hidden secret exit alcove (S1 51) leading to bonus campaign maps (MAP31/32 or E*M9)."),
+    "include_walkover_traps": ("Lowering Wall Traps", "Add W1 38 walkover ambush closets where a disguised wall drops flush into the floor."),
+    "include_remote_switches": ("Remote Switch Vaults", "Hide bonus gear behind secret flush doors opened from a remote S1 103 wall switch elsewhere in the zone."),
+    "game_mode": ("Game Mode", "Switch between Singleplayer, Co-op (guaranteed 4P starts + multiplayer gear & reinforcements), and Deathmatch Arena (8-12 spaced starts, fast loops, zero key gates)."),
+    "edit_select": ("Select / Pan Mode", "Click rooms or corridors to inspect, drag background to pan the viewport."),
+    "edit_move": ("Move Room Mode", "Drag any room to reposition it snapped to a 64u grid; preview shows a yellow dashed ghost outline."),
+    "edit_add_room": ("Add Custom Room", "Click empty blueprint space to place a new custom room linked into the layout."),
+    "edit_link": ("Toggle Corridor Link", "Click Room A then Room B to create or toggle a direct link, or click an existing corridor to remove it."),
+    "edit_reset": ("Reset Blueprint Edits", "Remove all manual room moves, custom rooms, deletions, and custom corridor links for this map."),
+    "insp_delete_room": ("Delete Room", "Remove this room from the blueprint (disabled on Start/Exit rooms or when 3 or fewer non-secret rooms remain)."),
+    "theme_import_pack": ("Import Texture Pack (WAD)", "Read TEXTURE1/TEXTURE2, PNAMES, and 4096-byte flats from any external PWAD or IWAD without leaving DoomForge."),
+    "theme_autofill_pack": ("Auto-Fill from Pack", "Populate primary walls, floors, ceilings, and trims using textures imported from the loaded texture pack."),
 }
 
 

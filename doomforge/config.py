@@ -14,6 +14,12 @@ GAME_LABELS: dict[str, str] = {
     "doom2": "Doom II (MAP01–MAP32)",
     "doom1": "Doom I (E1M1–E4M9)",
 }
+GAME_MODES: tuple[str, ...] = ("singleplayer", "coop", "deathmatch")
+GAME_MODE_LABELS: dict[str, str] = {
+    "singleplayer": "Single Player",
+    "coop": "Co-op (4P)",
+    "deathmatch": "Deathmatch Arena",
+}
 
 MAP_SIZES: tuple[str, ...] = ("tiny", "small", "medium", "large", "huge")
 SIZE_LABELS: dict[str, str] = {
@@ -147,6 +153,9 @@ EDITABLE_ROOM_ROLES: tuple[str, ...] = (
     "watchtower_court",
     "flared_bastion",
     "causeway_nave",
+    "cavern",
+    "rotunda",
+    "balcony_court",
 )
 
 
@@ -156,13 +165,13 @@ def compatible_roles_for_room(width_cells: int, height_cells: int) -> list[str]:
     if width_cells >= 12 and height_cells >= 12:
         roles.extend(["pillar_hall", "octagon", "computer_lab"])
     if width_cells >= 14 and height_cells >= 14:
-        roles.extend(["courtyard", "hazard_chamber", "spiral_tower", "nukage_bridge", "overlook_hall"])
+        roles.extend(["courtyard", "hazard_chamber", "spiral_tower", "nukage_bridge", "overlook_hall", "cavern"])
     if width_cells >= 16 and height_cells >= 16:
-        roles.extend(["arena", "tiered_arena", "boss_arena"])
+        roles.extend(["arena", "tiered_arena", "boss_arena", "rotunda"])
     if (width_cells >= 18 and height_cells >= 16) or (width_cells >= 16 and height_cells >= 18):
         roles.append("causeway_nave")
     if width_cells >= 18 and height_cells >= 18:
-        roles.append("flared_bastion")
+        roles.extend(["flared_bastion", "balcony_court"])
     if width_cells >= 20 and height_cells >= 20:
         roles.append("watchtower_court")
     if width_cells >= 22 and height_cells >= 22:
@@ -261,6 +270,10 @@ class RoomOverride:
     is_octagon: bool | None = None
     custom_name: str | None = None
     prefab_name: str | None = None
+    gx0: int | None = None
+    gy0: int | None = None
+    width_cells: int | None = None
+    height_cells: int | None = None
 
     def normalize(self) -> "RoomOverride":
         self.room_id = int(self.room_id)
@@ -284,6 +297,16 @@ class RoomOverride:
         if self.prefab_name is not None:
             pf = str(self.prefab_name).strip().lower()
             self.prefab_name = pf if pf else None
+        if self.gx0 is not None:
+            self.gx0 = (int(self.gx0) // 2) * 2
+        if self.gy0 is not None:
+            self.gy0 = (int(self.gy0) // 2) * 2
+        if self.width_cells is not None:
+            w = max(8, min(30, int(self.width_cells)))
+            self.width_cells = (w // 2) * 2
+        if self.height_cells is not None:
+            h = max(8, min(30, int(self.height_cells)))
+            self.height_cells = (h // 2) * 2
         return self
 
     def copy(self) -> "RoomOverride":
@@ -345,9 +368,16 @@ class MapConfig:
     include_sound_blocking: bool = True
     include_shaped_rooms: bool = True
     include_boss_arena: bool = True
+    include_secret_exits: bool = True
+    include_walkover_traps: bool = True
+    include_remote_switches: bool = True
+    include_caverns: bool = True
+    include_rotundas: bool = True
+    include_balconies: bool = True
     decoration_density: str = "medium"
 
     # Progression & Combat
+    game_mode: str = "singleplayer"
     key_count: int = 2
     secret_count: int = 2
     monster_density: str = "medium"
@@ -360,14 +390,31 @@ class MapConfig:
     progressive_difficulty: bool = True
     allow_cyber_spider: bool = False
 
-    # Interactive Designer, Custom Themes, Prefabs & Campaign
+    # Interactive Designer, Blueprint Edits, Custom Themes, Prefabs & Campaign
     room_overrides: dict[int, RoomOverride] = field(default_factory=dict)
     edge_overrides: dict[str, EdgeOverride] = field(default_factory=dict)
+    custom_rooms: list[dict[str, Any]] = field(default_factory=list)
+    deleted_room_ids: list[int] = field(default_factory=list)
+    custom_edges: list[str] = field(default_factory=list)
+    deleted_edges: list[str] = field(default_factory=list)
     extra_map_overrides: dict[int, dict[str, Any]] = field(default_factory=dict)
     custom_themes: dict[str, dict[str, Any]] = field(default_factory=dict)
     enabled_prefabs: list[str] = field(default_factory=list)
     custom_prefabs: dict[str, dict[str, Any]] = field(default_factory=dict)
     campaign: Any = field(default_factory=_default_campaign_settings)
+
+    def _ensure_extra_bucket(self, map_index: int) -> dict[str, Any]:
+        bucket = self.extra_map_overrides.setdefault(
+            map_index,
+            {"rooms": {}, "edges": {}, "custom_rooms": [], "deleted_room_ids": [], "custom_edges": [], "deleted_edges": []},
+        )
+        bucket.setdefault("rooms", {})
+        bucket.setdefault("edges", {})
+        bucket.setdefault("custom_rooms", [])
+        bucket.setdefault("deleted_room_ids", [])
+        bucket.setdefault("custom_edges", [])
+        bucket.setdefault("deleted_edges", [])
+        return bucket
 
     def get_room_overrides(self, map_index: int = 0) -> dict[int, RoomOverride]:
         if map_index == 0:
@@ -385,12 +432,137 @@ class MapConfig:
             return {}
         return bucket.get("edges", {})
 
+    def get_blueprint_edits(self, map_index: int = 0) -> dict[str, Any]:
+        if map_index == 0:
+            return {
+                "custom_rooms": copy.deepcopy(self.custom_rooms),
+                "deleted_room_ids": list(self.deleted_room_ids),
+                "custom_edges": list(self.custom_edges),
+                "deleted_edges": list(self.deleted_edges),
+            }
+        bucket = self.extra_map_overrides.get(map_index)
+        if not isinstance(bucket, dict):
+            return {"custom_rooms": [], "deleted_room_ids": [], "custom_edges": [], "deleted_edges": []}
+        return {
+            "custom_rooms": copy.deepcopy(bucket.get("custom_rooms", [])),
+            "deleted_room_ids": list(bucket.get("deleted_room_ids", [])),
+            "custom_edges": list(bucket.get("custom_edges", [])),
+            "deleted_edges": list(bucket.get("deleted_edges", [])),
+        }
+
+    def add_custom_room(
+        self,
+        map_index: int,
+        gx0: int,
+        gy0: int,
+        width_cells: int = 12,
+        height_cells: int = 12,
+        name: str | None = None,
+        role: str = "standard",
+        room_id: int | None = None,
+    ) -> dict[str, Any]:
+        w = (max(8, min(30, int(width_cells))) // 2) * 2
+        h = (max(8, min(30, int(height_cells))) // 2) * 2
+        x0 = (int(gx0) // 2) * 2
+        y0 = (int(gy0) // 2) * 2
+        clean_role = role if role in EDITABLE_ROOM_ROLES else "standard"
+        if map_index == 0:
+            c_list = self.custom_rooms
+        else:
+            c_list = self._ensure_extra_bucket(map_index)["custom_rooms"]
+        used_custom = {int(cr.get("room_id", -1)) for cr in c_list}
+        rid = int(room_id) if (room_id is not None and int(room_id) not in used_custom) else max([100, *used_custom]) + 1
+        entry = {
+            "room_id": rid,
+            "gx0": x0,
+            "gy0": y0,
+            "width_cells": w,
+            "height_cells": h,
+            "name": (str(name).strip() if name else f"Custom Room {len(c_list) + 1}"),
+            "role": clean_role,
+        }
+        c_list.append(entry)
+        return copy.deepcopy(entry)
+
+    def delete_room(self, map_index: int, room_id: int) -> None:
+        rid = int(room_id)
+        if map_index == 0:
+            c_list = self.custom_rooms
+            del_list = self.deleted_room_ids
+            r_map = self.room_overrides
+        else:
+            bucket = self._ensure_extra_bucket(map_index)
+            c_list = bucket["custom_rooms"]
+            del_list = bucket["deleted_room_ids"]
+            r_map = bucket["rooms"]
+        rem = [cr for cr in c_list if int(cr.get("room_id", -1)) != rid]
+        if len(rem) != len(c_list):
+            c_list[:] = rem
+        elif rid not in del_list:
+            del_list.append(rid)
+        r_map.pop(rid, None)
+
+    def toggle_custom_edge(
+        self,
+        map_index: int,
+        room_a: int,
+        room_b: int,
+        *,
+        currently_connected: bool = False,
+    ) -> str:
+        ek = canonical_edge_key(room_a, room_b)
+        if map_index == 0:
+            c_edges = self.custom_edges
+            d_edges = self.deleted_edges
+        else:
+            bucket = self._ensure_extra_bucket(map_index)
+            c_edges = bucket["custom_edges"]
+            d_edges = bucket["deleted_edges"]
+        if currently_connected:
+            if ek in c_edges:
+                c_edges.remove(ek)
+                return "removed_custom"
+            if ek not in d_edges:
+                d_edges.append(ek)
+            return "deleted"
+        if ek in d_edges:
+            d_edges.remove(ek)
+            return "restored"
+        if ek not in c_edges:
+            c_edges.append(ek)
+            return "added"
+        c_edges.remove(ek)
+        return "removed_custom"
+
+    def clear_blueprint_edits(self, map_index: int = 0) -> None:
+        if map_index == 0:
+            self.custom_rooms.clear()
+            self.deleted_room_ids.clear()
+            self.custom_edges.clear()
+            self.deleted_edges.clear()
+            for ov in self.room_overrides.values():
+                ov.gx0 = None
+                ov.gy0 = None
+                ov.width_cells = None
+                ov.height_cells = None
+        else:
+            bucket = self.extra_map_overrides.get(map_index)
+            if isinstance(bucket, dict):
+                bucket["custom_rooms"] = []
+                bucket["deleted_room_ids"] = []
+                bucket["custom_edges"] = []
+                bucket["deleted_edges"] = []
+                for ov in bucket.get("rooms", {}).values():
+                    ov.gx0 = None
+                    ov.gy0 = None
+                    ov.width_cells = None
+                    ov.height_cells = None
+
     def set_room_override(self, map_index: int, ov: RoomOverride) -> None:
         if map_index == 0:
             self.room_overrides[ov.room_id] = ov
         else:
-            bucket = self.extra_map_overrides.setdefault(map_index, {"rooms": {}, "edges": {}})
-            bucket.setdefault("rooms", {})[ov.room_id] = ov
+            self._ensure_extra_bucket(map_index)["rooms"][ov.room_id] = ov
 
     def remove_room_override(self, map_index: int, room_id: int) -> None:
         if map_index == 0:
@@ -408,8 +580,7 @@ class MapConfig:
             else:
                 self.edge_overrides[ov.edge_key] = ov
         else:
-            bucket = self.extra_map_overrides.setdefault(map_index, {"rooms": {}, "edges": {}})
-            edges = bucket.setdefault("edges", {})
+            edges = self._ensure_extra_bucket(map_index)["edges"]
             if ov.is_default():
                 edges.pop(ov.edge_key, None)
             else:
@@ -427,10 +598,18 @@ class MapConfig:
         if map_index is None:
             self.room_overrides.clear()
             self.edge_overrides.clear()
+            self.custom_rooms.clear()
+            self.deleted_room_ids.clear()
+            self.custom_edges.clear()
+            self.deleted_edges.clear()
             self.extra_map_overrides.clear()
         elif map_index == 0:
             self.room_overrides.clear()
             self.edge_overrides.clear()
+            self.custom_rooms.clear()
+            self.deleted_room_ids.clear()
+            self.custom_edges.clear()
+            self.deleted_edges.clear()
         else:
             self.extra_map_overrides.pop(map_index, None)
 
@@ -441,6 +620,8 @@ class MapConfig:
 
         if self.game not in GAMES:
             raise ValueError(f"Unsupported game '{self.game}'. Expected one of {GAMES}.")
+        if self.game_mode not in GAME_MODES:
+            self.game_mode = "singleplayer"
         self.map_count = int(self.map_count)
         max_maps = 32 if self.game == "doom2" else 9
         if not 1 <= self.map_count <= max_maps:
@@ -488,6 +669,16 @@ class MapConfig:
         self.include_sound_blocking = bool(self.include_sound_blocking)
         self.include_shaped_rooms = bool(self.include_shaped_rooms)
         self.include_boss_arena = bool(self.include_boss_arena)
+        self.include_secret_exits = bool(self.include_secret_exits)
+        self.include_walkover_traps = bool(self.include_walkover_traps)
+        self.include_remote_switches = bool(self.include_remote_switches)
+        self.include_caverns = bool(self.include_caverns)
+        self.include_rotundas = bool(self.include_rotundas)
+        self.include_balconies = bool(self.include_balconies)
+        if self.game_mode == "deathmatch":
+            self.include_dm_starts = True
+        elif self.game_mode == "coop":
+            self.include_coop_starts = True
 
         # Normalize map-0 room overrides (accept string keys from JSON cleanly)
         norm_ov: dict[int, RoomOverride] = {}
@@ -513,6 +704,48 @@ class MapConfig:
                     norm_eov[cp.edge_key] = cp
         self.edge_overrides = norm_eov
 
+        def _norm_custom_rooms(raw_list: Any) -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            for idx_cr, cr in enumerate(raw_list or []):
+                if not isinstance(cr, dict):
+                    continue
+                rid = int(cr.get("room_id", 101 + idx_cr))
+                w = (max(8, min(30, int(cr.get("width_cells", 12)))) // 2) * 2
+                h = (max(8, min(30, int(cr.get("height_cells", 12)))) // 2) * 2
+                role = str(cr.get("role", "standard")).strip()
+                if role not in EDITABLE_ROOM_ROLES:
+                    role = "standard"
+                out.append({
+                    "room_id": rid,
+                    "gx0": (int(cr.get("gx0", 0)) // 2) * 2,
+                    "gy0": (int(cr.get("gy0", 0)) // 2) * 2,
+                    "width_cells": w,
+                    "height_cells": h,
+                    "name": str(cr.get("name") or f"Custom Room {idx_cr + 1}").strip(),
+                    "role": role,
+                })
+            return out
+
+        def _norm_edge_list(raw_list: Any) -> list[str]:
+            seen: list[str] = []
+            for item in raw_list or []:
+                s = str(item).strip()
+                if "-" not in s:
+                    continue
+                pa, pb = s.split("-", 1)
+                try:
+                    ek = canonical_edge_key(int(pa), int(pb))
+                except ValueError:
+                    continue
+                if ek not in seen:
+                    seen.append(ek)
+            return seen
+
+        self.custom_rooms = _norm_custom_rooms(self.custom_rooms)
+        self.deleted_room_ids = list(dict.fromkeys(int(x) for x in (self.deleted_room_ids or [])))
+        self.custom_edges = _norm_edge_list(self.custom_edges)
+        self.deleted_edges = _norm_edge_list(self.deleted_edges)
+
         # Normalize extra_map_overrides (map_index > 0)
         norm_extra: dict[int, dict[str, Any]] = {}
         for mk, mv in (self.extra_map_overrides or {}).items():
@@ -537,8 +770,19 @@ class MapConfig:
                     cp = EdgeOverride.from_dict(ev, edge_key=str(ek))
                     if not cp.is_default():
                         e_map[cp.edge_key] = cp
-            if r_map or e_map:
-                norm_extra[midx] = {"rooms": r_map, "edges": e_map}
+            c_rooms = _norm_custom_rooms(mv.get("custom_rooms"))
+            d_rooms = list(dict.fromkeys(int(x) for x in (mv.get("deleted_room_ids") or [])))
+            c_edges = _norm_edge_list(mv.get("custom_edges"))
+            d_edges = _norm_edge_list(mv.get("deleted_edges"))
+            if r_map or e_map or c_rooms or d_rooms or c_edges or d_edges:
+                norm_extra[midx] = {
+                    "rooms": r_map,
+                    "edges": e_map,
+                    "custom_rooms": c_rooms,
+                    "deleted_room_ids": d_rooms,
+                    "custom_edges": c_edges,
+                    "deleted_edges": d_edges,
+                }
         self.extra_map_overrides = norm_extra
 
         # Normalize embedded custom themes dict keys
@@ -580,10 +824,18 @@ class MapConfig:
         raw = {f.name: getattr(self, f.name) for f in fields(self)}
         raw["room_overrides"] = {k: v.copy() for k, v in self.room_overrides.items()}
         raw["edge_overrides"] = {k: v.copy() for k, v in self.edge_overrides.items()}
+        raw["custom_rooms"] = copy.deepcopy(self.custom_rooms)
+        raw["deleted_room_ids"] = list(self.deleted_room_ids)
+        raw["custom_edges"] = list(self.custom_edges)
+        raw["deleted_edges"] = list(self.deleted_edges)
         raw["extra_map_overrides"] = {
             mk: {
                 "rooms": {rk: rv.copy() for rk, rv in mv.get("rooms", {}).items()},
                 "edges": {ek: ev.copy() for ek, ev in mv.get("edges", {}).items()},
+                "custom_rooms": copy.deepcopy(mv.get("custom_rooms", [])),
+                "deleted_room_ids": list(mv.get("deleted_room_ids", [])),
+                "custom_edges": list(mv.get("custom_edges", [])),
+                "deleted_edges": list(mv.get("deleted_edges", [])),
             }
             for mk, mv in self.extra_map_overrides.items()
         }
@@ -605,11 +857,19 @@ class MapConfig:
                 raw[f.name] = {str(k): v.to_dict() for k, v in sorted(self.room_overrides.items())}
             elif f.name == "edge_overrides":
                 raw[f.name] = {k: v.to_dict() for k, v in sorted(self.edge_overrides.items())}
+            elif f.name in ("custom_rooms",):
+                raw[f.name] = copy.deepcopy(self.custom_rooms)
+            elif f.name in ("deleted_room_ids", "custom_edges", "deleted_edges"):
+                raw[f.name] = list(val)
             elif f.name == "extra_map_overrides":
                 raw[f.name] = {
                     str(mk): {
                         "rooms": {str(rk): rv.to_dict() for rk, rv in sorted(mv.get("rooms", {}).items())},
                         "edges": {ek: ev.to_dict() for ek, ev in sorted(mv.get("edges", {}).items())},
+                        "custom_rooms": copy.deepcopy(mv.get("custom_rooms", [])),
+                        "deleted_room_ids": list(mv.get("deleted_room_ids", [])),
+                        "custom_edges": list(mv.get("custom_edges", [])),
+                        "deleted_edges": list(mv.get("deleted_edges", [])),
                     }
                     for mk, mv in sorted(self.extra_map_overrides.items())
                 }
@@ -897,5 +1157,69 @@ PRESETS: dict[str, MapConfig] = {
         include_barrels=True,
         allow_cyber_spider=False,
         wad_title="Cross-Bridge Keep",
+    ),
+    "Deathmatch Arena": MapConfig(
+        game="doom2",
+        game_mode="deathmatch",
+        map_count=1,
+        size="medium",
+        theme="industrial",
+        layout="cross_bridge_fortress",
+        loop_factor=0.80,
+        corridor_width=128,
+        room_detail="rich",
+        verticality="medium",
+        door_frequency="low",
+        lighting="bright",
+        include_outdoor=True,
+        include_hazards=True,
+        include_windows=True,
+        include_pillars=True,
+        include_octagons=True,
+        include_traps=False,
+        include_switch_bars=False,
+        include_secret_exits=False,
+        include_remote_switches=False,
+        decoration_density="low",
+        key_count=0,
+        secret_count=1,
+        monster_density="none",
+        monster_tier="balanced",
+        ammo_balance="generous",
+        health_balance="generous",
+        include_barrels=True,
+        include_dm_starts=True,
+        allow_cyber_spider=False,
+        wad_title="Deathmatch Arena",
+    ),
+    "Co-op Assault": MapConfig(
+        game="doom2",
+        game_mode="coop",
+        map_count=1,
+        size="large",
+        theme="fortress",
+        layout="grand_courtyard",
+        loop_factor=0.40,
+        corridor_width=128,
+        room_detail="rich",
+        verticality="high",
+        door_frequency="medium",
+        lighting="balanced",
+        include_outdoor=True,
+        include_hazards=True,
+        include_windows=True,
+        include_pillars=True,
+        include_octagons=True,
+        decoration_density="medium",
+        key_count=3,
+        secret_count=3,
+        monster_density="high",
+        monster_tier="heavy",
+        ammo_balance="generous",
+        health_balance="generous",
+        include_barrels=True,
+        include_coop_starts=True,
+        allow_cyber_spider=True,
+        wad_title="Co-op Assault Citadel",
     ),
 }

@@ -54,6 +54,9 @@ class ThemeDef:
     preview_wall: str
     preview_outdoor: str
     preview_hazard: str
+    external_textures: tuple[str, ...] = ()
+    external_flats: tuple[str, ...] = ()
+    texture_pack_name: str = ""
 
 
 THEME_DEFS: dict[str, ThemeDef] = {
@@ -294,16 +297,35 @@ def theme_to_dict(t: ThemeDef) -> dict[str, Any]:
 
 
 def theme_from_dict(data: dict[str, Any]) -> ThemeDef:
+    import re
+
+    name_re = re.compile(r"^[A-Z0-9_\-]{1,8}$")
     name = str(data.get("name", "custom")).strip().lower().replace(" ", "_")
     if not name:
         name = "custom"
-    all_walls = UNIVERSAL_WALL_TEXTURES
-    all_doors = UNIVERSAL_DOOR_TEXTURES
-    all_sw = UNIVERSAL_SWITCH_TEXTURES
-    all_steps = UNIVERSAL_STEP_TEXTURES
-    all_floors = UNIVERSAL_FLOOR_FLATS
-    all_ceils = UNIVERSAL_CEIL_FLATS
-    all_haz = UNIVERSAL_HAZARD_FLATS
+    ext_tex = tuple(
+        sorted({
+            s.strip().upper()
+            for s in (data.get("external_textures") or ())
+            if name_re.match(str(s).strip().upper())
+        })
+    )
+    ext_flats = tuple(
+        sorted({
+            s.strip().upper()
+            for s in (data.get("external_flats") or ())
+            if name_re.match(str(s).strip().upper())
+        })
+    )
+    pack_name = str(data.get("texture_pack_name", "") or "").strip()
+
+    all_walls = tuple(dict.fromkeys((*UNIVERSAL_WALL_TEXTURES, *ext_tex)))
+    all_doors = tuple(dict.fromkeys((*UNIVERSAL_DOOR_TEXTURES, *ext_tex)))
+    all_sw = tuple(dict.fromkeys((*UNIVERSAL_SWITCH_TEXTURES, *ext_tex)))
+    all_steps = tuple(dict.fromkeys((*UNIVERSAL_STEP_TEXTURES, *ext_tex)))
+    all_floors = tuple(dict.fromkeys((*UNIVERSAL_FLOOR_FLATS, *ext_flats)))
+    all_ceils = tuple(dict.fromkeys((*UNIVERSAL_CEIL_FLATS, *ext_flats)))
+    all_haz = tuple(dict.fromkeys((*UNIVERSAL_HAZARD_FLATS, *ext_flats)))
 
     def _tuple(key: str, allowed: tuple[str, ...], default: tuple[str, ...]) -> tuple[str, ...]:
         raw = data.get(key)
@@ -358,6 +380,9 @@ def theme_from_dict(data: dict[str, Any]) -> ThemeDef:
         preview_wall=_sanitize_color(data.get("preview_wall", "#9fb3c8"), "#9fb3c8"),
         preview_outdoor=_sanitize_color(data.get("preview_outdoor", "#2f4837"), "#2f4837"),
         preview_hazard=_sanitize_color(data.get("preview_hazard", "#4a9e33"), "#4a9e33"),
+        external_textures=ext_tex,
+        external_flats=ext_flats,
+        texture_pack_name=pack_name,
     )
 
 
@@ -415,7 +440,7 @@ def save_custom_themes(path: Path | None = None) -> None:
 
 
 # Collect all textures and flats referenced by themes & universal catalogs for verification
-def get_all_theme_textures() -> set[str]:
+def get_all_theme_textures(include_external: bool = False) -> set[str]:
     names: set[str] = {
         EXIT_SIGN_TEX,
         *KEY_DOOR_TRIM.values(),
@@ -428,27 +453,33 @@ def get_all_theme_textures() -> set[str]:
         *UNIVERSAL_STEP_TEXTURES,
     }
     for t in _all_theme_defs():
-        names.update(t.wall_primary)
-        names.update(t.wall_secondary)
-        names.update(t.corridor_wall)
-        names.add(t.pillar_tex)
-        names.add(t.support_tex)
-        names.add(t.trim_upper)
-        names.add(t.trim_lower)
-        names.add(t.step_tex)
-        names.update(t.door_tex)
-        names.add(t.exit_door_tex)
-        names.add(t.door_track_tex)
-        names.add(t.switch_exit)
-        names.add(t.switch_decor)
-        names.add(t.outdoor_wall)
-        names.add(t.lift_tex)
-        names.add(t.bar_tex)
-        names.add(t.console_tex)
+        ext = set(t.external_textures) if not include_external else set()
+        t_names = {
+            *t.wall_primary,
+            *t.wall_secondary,
+            *t.corridor_wall,
+            t.pillar_tex,
+            t.support_tex,
+            t.trim_upper,
+            t.trim_lower,
+            t.step_tex,
+            *t.door_tex,
+            t.exit_door_tex,
+            t.door_track_tex,
+            t.switch_exit,
+            t.switch_decor,
+            t.outdoor_wall,
+            t.lift_tex,
+            t.bar_tex,
+            t.console_tex,
+        }
+        if include_external:
+            t_names.update(t.external_textures)
+        names.update(t_names - ext)
     return names
 
 
-def get_all_theme_flats() -> set[str]:
+def get_all_theme_flats(include_external: bool = False) -> set[str]:
     names: set[str] = {
         SKY_FLAT,
         "STEP1",
@@ -458,18 +489,24 @@ def get_all_theme_flats() -> set[str]:
         *UNIVERSAL_HAZARD_FLATS,
     }
     for t in _all_theme_defs():
-        names.update(t.floor_primary)
-        names.update(t.floor_secondary)
-        names.update(t.corridor_floor)
-        names.update(t.ceil_primary)
-        names.update(t.ceil_secondary)
-        names.update(t.corridor_ceil)
-        names.add(t.light_flat)
-        names.add(t.pedestal_floor)
-        names.add(t.outdoor_floor)
-        names.add(t.hazard_flat)
-        names.add(t.lift_floor)
-        names.add(t.teleporter_flat)
+        ext = set(t.external_flats) if not include_external else set()
+        t_names = {
+            *t.floor_primary,
+            *t.floor_secondary,
+            *t.corridor_floor,
+            *t.ceil_primary,
+            *t.ceil_secondary,
+            *t.corridor_ceil,
+            t.light_flat,
+            t.pedestal_floor,
+            t.outdoor_floor,
+            t.hazard_flat,
+            t.lift_floor,
+            t.teleporter_flat,
+        }
+        if include_external:
+            t_names.update(t.external_flats)
+        names.update(t_names - ext)
     return names
 
 

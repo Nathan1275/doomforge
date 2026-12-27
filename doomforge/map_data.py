@@ -33,11 +33,14 @@ SPECIAL_S1_FLOOR_LOWER_LOWEST = 23  # S1 Floor Lower to Lowest Floor (switch bar
 SPECIAL_DR_BLUE_DOOR = 26           # DR Door (Blue) Open Wait Close
 SPECIAL_DR_YELLOW_DOOR = 27         # DR Door (Yellow) Open Wait Close
 SPECIAL_DR_RED_DOOR = 28            # DR Door (Red) Open Wait Close
+SPECIAL_W1_FLOOR_LOWER_LOWEST = 38  # W1 Floor Lower to Lowest Floor (lowering monster closets)
+SPECIAL_S1_SECRET_EXIT = 51         # S1 Exit Level (Secret Exit)
 SPECIAL_W1_EXIT = 52                # W1 Exit Level
 SPECIAL_SR_LIFT = 62                # SR Lift Lower Wait Raise
 SPECIAL_WR_CRUSHER_SLOW = 73        # WR Crusher Start with Slow Damage
 SPECIAL_WR_LIFT = 88                # WR Lift Lower Wait Raise
 SPECIAL_WR_TELEPORT = 97            # WR Teleport
+SPECIAL_S1_DOOR_OPEN_STAY = 103     # S1 Door Open Stay (remote switch-unlocked bonus rooms)
 
 KEY_DOOR_SPECIALS: dict[str, int] = {
     "blue": SPECIAL_DR_BLUE_DOOR,
@@ -233,6 +236,10 @@ class GenerationStats:
     corridor_connections: int = 0
     diagonal_corridors: int = 0
     teleport_wings: int = 0
+    secret_exits: int = 0
+    walkover_traps: int = 0
+    remote_switches: int = 0
+    mp_extra_monsters: int = 0
     estimated_minutes: float = 0.0
     warnings: list[str] = field(default_factory=list)
 
@@ -243,6 +250,8 @@ class GenerationStats:
             mech_parts.append(f"Lifts:{self.lifts}")
         if self.teleporters:
             mech_parts.append(f"TP:{self.teleporters}")
+        if self.teleport_wings:
+            mech_parts.append(f"SatTP:{self.teleport_wings}")
         if self.traps:
             mech_parts.append(f"Traps:{self.traps}")
         if self.switch_bars:
@@ -253,6 +262,14 @@ class GenerationStats:
             mech_parts.append(f"Cru:{self.crushers}")
         if self.setpieces:
             mech_parts.append(f"Set:{self.setpieces}")
+        if self.secret_exits:
+            mech_parts.append(f"SecEx:{self.secret_exits}")
+        if self.remote_switches:
+            mech_parts.append(f"RemSw:{self.remote_switches}")
+        if self.diagonal_corridors:
+            mech_parts.append(f"Diag:{self.diagonal_corridors}")
+        if self.mp_extra_monsters:
+            mech_parts.append(f"MP+:{self.mp_extra_monsters}")
         mech_str = f" | {' '.join(mech_parts)}" if mech_parts else ""
         conn_str = f" | Arch:{self.direct_connections} Hall:{self.corridor_connections}" if (self.direct_connections or self.corridor_connections) else ""
         return (
@@ -284,6 +301,9 @@ class MapData:
     trap_markers: list[dict[str, Any]] = field(default_factory=list)
     bridge_links: list[dict[str, Any]] = field(default_factory=list)
     crusher_markers: list[dict[str, Any]] = field(default_factory=list)
+    remote_switch_links: list[dict[str, Any]] = field(default_factory=list)
+    satellite_room_ids: list[int] = field(default_factory=list)
+    game_mode: str = "singleplayer"
     diagnostics: dict[str, Any] = field(default_factory=dict)
     progression_flow: dict[str, Any] = field(default_factory=dict)
     corridor_meta: list[dict[str, Any]] = field(default_factory=list)
@@ -294,6 +314,7 @@ class MapData:
     # Internal layout metadata for preview / testing
     edges: list[tuple[int, int, str | None]] = field(default_factory=list)  # (room_a, room_b, key_color)
     exit_pos: tuple[int, int] | None = None
+    secret_exit_pos: tuple[int, int] | None = None
     start_pos: tuple[int, int] | None = None
     bounds: tuple[int, int, int, int] = (0, 0, 0, 0)  # (min_x, min_y, max_x, max_y)
 

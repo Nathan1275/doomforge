@@ -5,10 +5,11 @@ from __future__ import annotations
 import re
 import tkinter as tk
 from pathlib import Path
-from tkinter import colorchooser, messagebox, ttk
+from tkinter import colorchooser, filedialog, messagebox, ttk
 from typing import Any, Callable
 
 from .map_data import SECTOR_DAMAGE_HIGH, SECTOR_DAMAGE_LOW, SECTOR_DAMAGE_MED
+from .wad import parse_wad_texture_pack
 from .themes import (
     BUILTIN_THEME_NAMES,
     CUSTOM_THEMES,
@@ -84,6 +85,11 @@ class ThemeEditorDialog(tk.Toplevel):
         self._modified_tuple_fields: set[str] = set()
         self._selected_key: str = initial_theme if (initial_theme in THEME_DEFS or initial_theme in CUSTOM_THEMES) else "techbase"
         self._vars: dict[str, tk.StringVar] = {}
+        self._asset_combos: dict[str, tuple[ttk.Combobox, tuple[str, ...], str]] = {}
+        self._ext_textures: list[str] = []
+        self._ext_flats: list[str] = []
+        self._pack_name: str = ""
+        self._pack_status_var = tk.StringVar(value="No external texture pack loaded.")
         self._swatch_canvases: dict[str, tk.Canvas] = {}
         self._status_var = tk.StringVar(value="Select a theme to inspect or clone into a custom theme.")
         self._readonly_hint_var = tk.StringVar(value="")
@@ -100,7 +106,7 @@ class ThemeEditorDialog(tk.Toplevel):
         ttk.Label(header, text="THEME STUDIO", style="Title.TLabel", font=(self._ui_font, 13, "bold")).pack(side="left")
         ttk.Label(
             header,
-            text="All assets restricted to verified universal Doom I & II textures and flats.",
+            text="Universal Doom I & II assets plus optional imported PWAD texture packs.",
             style="SubTitle.TLabel",
         ).pack(side="left", padx=(14, 0))
 
@@ -162,6 +168,19 @@ class ThemeEditorDialog(tk.Toplevel):
         self._delete_btn = ttk.Button(sidebar, text="Delete Custom Theme", style="Dark.TButton", command=self._on_delete_theme)
         self._delete_btn.pack(fill="x", pady=2)
         attach_tooltip(self._delete_btn, "Remove the selected custom theme from your saved library.", title="Delete Custom Theme")
+
+        tk.Frame(sidebar, height=1, bg=BORDER).pack(fill="x", pady=(8, 6))
+        ttk.Label(sidebar, text="PWAD TEXTURE PACK", style="Section.TLabel").pack(anchor="w", pady=(0, 3))
+        imp_btn = ttk.Button(sidebar, text="Import Texture Pack (WAD)…", style="Dark.TButton", command=self._on_import_pack_dialog)
+        imp_btn.pack(fill="x", pady=2)
+        attach_tooltip(imp_btn, "theme_import_pack")
+        af_btn = ttk.Button(sidebar, text="Auto-Fill from Pack", style="Dark.TButton", command=self._on_autofill_pack)
+        af_btn.pack(fill="x", pady=2)
+        attach_tooltip(af_btn, "theme_autofill_pack")
+        ttk.Label(sidebar, textvariable=self._pack_status_var, style="Muted.TLabel", wraplength=196, justify="left").pack(
+            anchor="w", pady=(2, 4)
+        )
+
         ap_btn = ttk.Button(sidebar, text="Apply to Map", style="Accent.TButton", command=self._on_apply_to_map)
         ap_btn.pack(fill="x", pady=(8, 2))
         attach_tooltip(ap_btn, "Apply this theme directly to the current map (or selected room) and regenerate.", title="Apply to Map")
@@ -246,7 +265,7 @@ class ThemeEditorDialog(tk.Toplevel):
         for idx, (label, field_key, choices, is_tuple) in enumerate(tex_specs):
             col_base = (idx % 2) * 2
             row_idx = r + (idx // 2)
-            self._add_asset_combo(f, label, field_key, choices, row_idx, col_base, is_tuple)
+            self._add_asset_combo(f, label, field_key, choices, row_idx, col_base, is_tuple, category="tex")
         r += (len(tex_specs) + 1) // 2
 
         # Flats & Hazards
@@ -267,7 +286,7 @@ class ThemeEditorDialog(tk.Toplevel):
         for idx, (label, field_key, choices, is_tuple) in enumerate(flat_specs):
             col_base = (idx % 2) * 2
             row_idx = r + (idx // 2)
-            self._add_asset_combo(f, label, field_key, choices, row_idx, col_base, is_tuple)
+            self._add_asset_combo(f, label, field_key, choices, row_idx, col_base, is_tuple, category="flat")
         r += (len(flat_specs) + 1) // 2
 
         self._vars["hazard_damage"] = tk.StringVar(value="Low (5%)")
@@ -316,12 +335,14 @@ class ThemeEditorDialog(tk.Toplevel):
         row: int,
         col: int,
         is_tuple: bool,
+        category: str = "tex",
     ) -> None:
         self._vars[field_key] = tk.StringVar()
         ttk.Label(parent, text=label, style="Field.TLabel").grid(row=row, column=col, sticky="w", pady=3, padx=(0, 6))
         cb = ttk.Combobox(parent, textvariable=self._vars[field_key], values=list(choices), state="readonly", width=16)
         pad_r = 14 if col == 0 else 0
         cb.grid(row=row, column=col + 1, sticky="ew", padx=(0, pad_r), pady=3)
+        self._asset_combos[field_key] = (cb, choices, category)
 
         def _on_sel(_e: Any, fk: str = field_key, tup: bool = is_tuple) -> None:
             if tup:
@@ -329,6 +350,17 @@ class ThemeEditorDialog(tk.Toplevel):
             self._draw_preview()
 
         cb.bind("<<ComboboxSelected>>", _on_sel)
+
+    def _refresh_asset_combo_values(self) -> None:
+        for _fk, (cb, base_choices, cat) in self._asset_combos.items():
+            extra = self._ext_textures if cat == "tex" else self._ext_flats
+            merged = list(dict.fromkeys((*base_choices, *extra)))
+            cb.configure(values=merged)
+        if self._ext_textures or self._ext_flats:
+            label = self._pack_name or "PWAD pack"
+            self._pack_status_var.set(f"{label}: {len(self._ext_textures)} tex • {len(self._ext_flats)} flats")
+        else:
+            self._pack_status_var.set("No external texture pack loaded.")
 
     # ------------------------------------------------------------------ Data Binding
     def _refresh_theme_lists(self, select_key: str | None = None) -> None:
@@ -375,6 +407,11 @@ class ThemeEditorDialog(tk.Toplevel):
         td = theme_to_dict(tdef)
         self._working_dict = td
         self._modified_tuple_fields.clear()
+
+        self._ext_textures = [str(x).upper() for x in (td.get("external_textures") or ())]
+        self._ext_flats = [str(x).upper() for x in (td.get("external_flats") or ())]
+        self._pack_name = str(td.get("texture_pack_name") or "")
+        self._refresh_asset_combo_values()
 
         self._vars["name"].set(td["name"])
         self._vars["display_name"].set(td["display_name"])
@@ -448,6 +485,10 @@ class ThemeEditorDialog(tk.Toplevel):
 
         for ck in ("preview_floor", "preview_corridor", "preview_wall", "preview_outdoor", "preview_hazard"):
             raw[ck] = self._vars[ck].get().strip().lower()
+
+        raw["external_textures"] = tuple(self._ext_textures)
+        raw["external_flats"] = tuple(self._ext_flats)
+        raw["texture_pack_name"] = self._pack_name
 
         return theme_from_dict(raw)
 
@@ -567,3 +608,84 @@ class ThemeEditorDialog(tk.Toplevel):
         if self._on_themes_changed:
             self._on_themes_changed(target)
         self._status_var.set(f"Applied theme '{target}' to map.")
+
+    # ------------------------------------------------------------------ PWAD Texture Pack Import
+    def import_texture_pack(self, wad_path_or_bytes: str | Path | bytes, source_name: str = "") -> dict[str, Any]:
+        """Parse TEXTURE1/TEXTURE2, PNAMES, and 4096-byte flats from an external WAD into dropdowns."""
+        res = parse_wad_texture_pack(wad_path_or_bytes, source_name=source_name)
+        new_tex = [str(t).upper() for t in res.get("all_textures", ())]
+        new_flats = [str(fl).upper() for fl in res.get("all_flats", ())]
+        self._ext_textures = sorted(set(self._ext_textures) | set(new_tex))
+        self._ext_flats = sorted(set(self._ext_flats) | set(new_flats))
+        self._pack_name = str(res.get("source_name") or source_name or "custom_pack.wad")
+        self._refresh_asset_combo_values()
+        self._status_var.set(
+            f"Imported '{self._pack_name}': {len(new_tex)} texture(s), {len(new_flats)} flat(s)."
+        )
+        return res
+
+    def _on_import_pack_dialog(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Import PWAD / IWAD Texture Pack",
+            filetypes=[("WAD files", "*.wad *.WAD"), ("All files", "*.*")],
+            parent=self,
+        )
+        if not path:
+            return
+        try:
+            self.import_texture_pack(path)
+        except Exception as exc:
+            messagebox.showerror("Import Texture Pack Failed", str(exc), parent=self)
+            self._status_var.set(f"Import failed: {exc}")
+
+    def _on_autofill_pack(self) -> bool:
+        if not self._ext_textures and not self._ext_flats:
+            self._status_var.set("Import a PWAD texture pack first before auto-filling.")
+            messagebox.showinfo(
+                "No Texture Pack",
+                "Click 'Import Texture Pack (WAD)…' first to load custom textures and flats.",
+                parent=self,
+            )
+            return False
+
+        if self._selected_key in BUILTIN_THEME_NAMES:
+            self._on_clone_theme()
+
+        if self._ext_textures:
+            preferred = [
+                t for t in self._ext_textures
+                if not t.startswith("SW1") and not t.startswith("SW2") and not t.startswith("SKY")
+            ]
+            pool = preferred or list(self._ext_textures)
+            tex_fields = (
+                ("wall_primary", True),
+                ("wall_secondary", True),
+                ("corridor_wall", True),
+                ("pillar_tex", False),
+                ("support_tex", False),
+                ("trim_upper", False),
+                ("trim_lower", False),
+                ("outdoor_wall", False),
+            )
+            for idx, (fk, is_tup) in enumerate(tex_fields):
+                self._vars[fk].set(pool[idx % len(pool)])
+                if is_tup:
+                    self._modified_tuple_fields.add(fk)
+
+        if self._ext_flats:
+            flat_fields = (
+                ("floor_primary", True),
+                ("floor_secondary", True),
+                ("corridor_floor", True),
+                ("ceil_primary", True),
+                ("outdoor_floor", False),
+            )
+            for idx, (fk, is_tup) in enumerate(flat_fields):
+                self._vars[fk].set(self._ext_flats[idx % len(self._ext_flats)])
+                if is_tup:
+                    self._modified_tuple_fields.add(fk)
+
+        self._draw_preview()
+        self._status_var.set(f"Auto-filled theme fields from '{self._pack_name or 'texture pack'}'. Click Save Theme to persist.")
+        return True
+

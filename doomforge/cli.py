@@ -12,6 +12,7 @@ from .config import (
     DECORATION_DENSITIES,
     DOOR_FREQUENCIES,
     GAMES,
+    GAME_MODES,
     HEALTH_BALANCES,
     LAYOUT_STYLES,
     LIGHTING_MOODS,
@@ -38,6 +39,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--preset", choices=sorted(PRESETS.keys()), help="Start from a built-in preset.")
     p.add_argument("--load-preset", metavar="JSON", help="Load configuration from a JSON preset file.")
     p.add_argument("--game", choices=GAMES, help="Target game (doom2 or doom1).")
+    p.add_argument("--mode", dest="game_mode", choices=GAME_MODES, help="Gameplay mode (singleplayer, coop, or deathmatch).")
     p.add_argument("--maps", type=int, dest="map_count", help="Number of maps (1-32 Doom II, 1-9 Doom I).")
     p.add_argument("--episode", type=int, choices=(1, 2, 3, 4), help="Episode number for Doom I.")
     p.add_argument("--seed", help="Integer or string seed for deterministic generation.")
@@ -75,6 +77,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-sound-blocking", action="store_true", help="Disable smart ML_SOUNDBLOCK and ambush staging.")
     p.add_argument("--no-shaped-rooms", action="store_true", help="Disable L-shaped and T-shaped room cutouts.")
     p.add_argument("--no-boss-arena", action="store_true", help="Disable dedicated boss arena finale setpieces.")
+    p.add_argument("--no-secret-exits", action="store_true", help="Disable secret exit alcoves and bonus secret campaign maps.")
+    p.add_argument("--no-walkover-traps", action="store_true", help="Disable lowering-wall walkover monster closets.")
+    p.add_argument("--no-remote-switches", action="store_true", help="Disable remote switch-unlocked bonus rooms.")
+    p.add_argument("--no-caverns", action="store_true", help="Disable natural cavern room archetypes.")
+    p.add_argument("--no-rotundas", action="store_true", help="Disable circular rotunda room archetypes.")
+    p.add_argument("--no-balconies", action="store_true", help="Disable wrap-around balcony court archetypes.")
     p.add_argument("--no-barrels", action="store_true", help="Disable explosive barrels.")
     p.add_argument("--allow-boss", action="store_true", help="Allow Cyberdemons & Spider Masterminds.")
     p.add_argument("--campaign", action="store_true", help="Enable campaign progression with UMAPINFO & MAPINFO lumps.")
@@ -100,7 +108,7 @@ def main(argv: list[str] | None = None) -> int:
         cfg = MapConfig()
 
     overrides = (
-        "game", "map_count", "episode", "wad_title", "size", "theme", "layout",
+        "game", "game_mode", "map_count", "episode", "wad_title", "size", "theme", "layout",
         "loop_factor", "corridor_width", "room_detail", "verticality", "door_frequency",
         "lighting", "decoration_density", "key_count", "secret_count", "monster_density",
         "monster_tier", "ammo_balance", "health_balance",
@@ -146,6 +154,18 @@ def main(argv: list[str] | None = None) -> int:
         cfg.include_shaped_rooms = False
     if args.no_boss_arena:
         cfg.include_boss_arena = False
+    if args.no_secret_exits:
+        cfg.include_secret_exits = False
+    if args.no_walkover_traps:
+        cfg.include_walkover_traps = False
+    if args.no_remote_switches:
+        cfg.include_remote_switches = False
+    if args.no_caverns:
+        cfg.include_caverns = False
+    if args.no_rotundas:
+        cfg.include_rotundas = False
+    if args.no_balconies:
+        cfg.include_balconies = False
     if args.no_barrels:
         cfg.include_barrels = False
     if args.allow_boss:
