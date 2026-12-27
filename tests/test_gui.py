@@ -478,6 +478,92 @@ class TestGuiSmoke(unittest.TestCase):
                 finally:
                     dlg.destroy()
 
+            # Phase 14-18 GUI checks: Boom/MBF21 presets, packaging toggles, Verify Walkability,
+            # Blueprint resize/copy/paste/thing place & delete, FPS mode + PNG export, and 1200x720 toolbar fit
+            app.preset_var.set("Boom Sci-Fi Complex")
+            app._on_preset_selected()
+            self._pump_until_ready(root, app)
+            self.assertEqual(app.current_wad.maps[0].map_data.map_format, "boom")
+            self.assertTrue(app.current_report.ok, app.current_report.errors)
+
+            wrep = app._on_verify_walkability()
+            self.assertIsNotNone(wrep)
+            self.assertTrue(wrep.ok, wrep.summary())
+            self.assertIn("WALKABLE", app._walkability_var.get())
+
+            app.preset_var.set("MBF21 Citadel")
+            app._on_preset_selected()
+            self._pump_until_ready(root, app)
+            self.assertEqual(app.current_wad.maps[0].map_data.map_format, "mbf21")
+            self.assertTrue(app.current_report.ok, app.current_report.errors)
+
+            # Packaging toggles
+            app._vars["bundle_title_graphics"].set(True)
+            app._vars["bundle_music"].set(True)
+            app.trigger_generate(immediate=True)
+            self._pump_until_ready(root, app)
+            from doomforge.wad import read_wad_directory
+            _id, p_lumps = read_wad_directory(app.current_wad.wad_bytes)
+            p_names = {nm for nm, _d in p_lumps}
+            self.assertIn("TITLEPIC", p_names)
+            self.assertIn("INTERPIC", p_names)
+            self.assertIn("CWILV00", p_names)
+            self.assertIn("D_RUNNIN", p_names)
+
+            # Phase 14: Resize, Copy/Paste, Thing Brush place/move/delete
+            app.set_edit_mode("resize")
+            ed_rm = next(r for r in app.current_wad.maps[0].map_data.rooms if r.role not in ("start", "exit", "secret"))
+            rw_new = 18 if ed_rm.width_cells != 18 else 14
+            self.assertTrue(app.resize_room_to(ed_rm.room_id, rw_new, ed_rm.height_cells))
+            self._pump_until_ready(root, app)
+            self.assertEqual(app._room_by_id(ed_rm.room_id).width_cells, rw_new)
+
+            self.assertTrue(app.copy_room_by_id(ed_rm.room_id))
+            pasted_id = app.paste_room_at()
+            self._pump_until_ready(root, app)
+            self.assertIsNotNone(pasted_id)
+            self.assertIsNotNone(app._room_by_id(pasted_id))
+
+            app.set_edit_mode("thing")
+            ct_ent = app.place_custom_thing_at(ed_rm.cx, ed_rm.cy, type_id=82)
+            self._pump_until_ready(root, app)
+            self.assertIsNotNone(ct_ent)
+            self.assertTrue(app.move_custom_thing_to(ct_ent["id"], ed_rm.cx + 16, ed_rm.cy))
+            self._pump_until_ready(root, app)
+            self.assertTrue(any(t.type_id == 82 for t in app.current_wad.maps[0].map_data.things))
+            non_prot = next((t for t in app.current_wad.maps[0].map_data.things if t.type_id in (3004, 9, 3001)), None)
+            if non_prot is not None:
+                self.assertTrue(app.delete_thing_at(non_prot.x, non_prot.y, non_prot.type_id))
+                self._pump_until_ready(root, app)
+
+            # Phase 16: FPS view mode + keyboard step + PNG export
+            app.set_view_mode("fps")
+            root.update_idletasks()
+            root.update()
+            self.assertEqual(app._view_mode, "fps")
+            self.assertIsNotNone(app._fps_cam)
+            app._on_viewport_key("w")
+            app._on_viewport_key("e")
+            with tempfile.TemporaryDirectory() as tmp_fps:
+                fps_out = Path(tmp_fps) / "fps_test.png"
+                app.render_map_png(fps_out, width=640, height=400)
+                self.assertTrue(fps_out.is_file())
+                self.assertGreater(fps_out.stat().st_size, 1500)
+            app.set_view_mode("2d")
+
+            # Verify all 3 viewport toolbar rows fit without clipping at minsize 1200x720
+            root.geometry("1200x720")
+            root.update_idletasks()
+            root.update()
+            for bar_name in ("_vbar_top", "_vbar_edit"):
+                bar = getattr(app, bar_name)
+                bw = bar.winfo_width()
+                req_sum = sum(ch.winfo_reqwidth() for ch in bar.winfo_children() if ch.winfo_ismapped())
+                self.assertLessEqual(
+                    req_sum, bw + 4,
+                    f"{bar_name} overflows at 1200x720: req_sum={req_sum} > width={bw}",
+                )
+
             # Phase 8 screenshot hooks (World tab w/ Overview Card, Architecture tab, Live Hover Tooltip)
             shot_world = os.environ.get("DOOMFORGE_GUI_SHOT_WORLD")
             if shot_world:

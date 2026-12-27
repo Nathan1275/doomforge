@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import re
 import struct
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from .bsp import SUBSECTOR_FLAG
 from .map_data import (
@@ -13,7 +15,12 @@ from .map_data import (
     MAX_SECTORS,
     MAX_SIDEDEFS,
     MAX_VERTICES,
+    ML_IMPASSABLE,
     ML_TWO_SIDED,
+    SPECIAL_BOOM_DEEP_WATER,
+    SPECIAL_BOOM_SCROLL_CARRY,
+    SPECIAL_BOOM_SILENT_TELEPORT,
+    SPECIAL_BOOM_TRANSLUCENT,
     SPECIAL_S1_BRIDGE_RAISE,
     SPECIAL_S1_DOOR_OPEN_STAY,
     SPECIAL_S1_EXIT,
@@ -29,7 +36,14 @@ from .map_data import (
 )
 from .themes import SKY_FLAT, get_all_theme_flats, get_all_theme_textures
 from .things_catalog import DOOM2_ONLY_IDS
-from .wad import MAP_LUMP_ORDER, read_wad_directory
+from .wad import MAP_LUMP_ORDER, parse_wad_texture_pack, read_wad_directory
+
+BOOM_ONLY_SPECIALS: frozenset[int] = frozenset({
+    SPECIAL_BOOM_SILENT_TELEPORT,
+    SPECIAL_BOOM_DEEP_WATER,
+    SPECIAL_BOOM_SCROLL_CARRY,
+    SPECIAL_BOOM_TRANSLUCENT,
+})
 
 MAP_HEADER_RE = re.compile(r"^(MAP\d\d|E[1-4]M[1-9])$")
 UNIVERSAL_SECTOR_SPECIALS: frozenset[int] = frozenset({0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17})
@@ -67,6 +81,7 @@ def _validate_map(
     report: ValidationReport,
     known_tex: set[str],
     known_flats: set[str],
+    map_format: str = "auto",
 ) -> None:
     report.maps_checked += 1
     p = f"[{slot}] "
@@ -153,10 +168,15 @@ def _validate_map(
         SPECIAL_WR_CRUSHER_SLOW,
         SPECIAL_WR_LIFT,
         SPECIAL_WR_TELEPORT,
+        SPECIAL_BOOM_SILENT_TELEPORT,
+        SPECIAL_BOOM_DEEP_WATER,
+        SPECIAL_BOOM_SCROLL_CARRY,
     )
     tp_dests = [(x, y) for (x, y, _ang, tid, _fl) in things if tid == 14]
 
     for li, (v1, v2, flags, special, tag, fside, bside) in enumerate(linedefs):
+        if map_format == "vanilla" and special in BOOM_ONLY_SPECIALS:
+            report.error(p + f"Linedef {li} uses Boom/MBF21 special {special} in vanilla mode.")
         if v1 >= len(verts) or v2 >= len(verts):
             report.error(p + f"Linedef {li} has invalid vertex index ({v1}, {v2}).")
             continue
@@ -168,6 +188,11 @@ def _validate_map(
         fs = sidedefs[fside]
         f_mid = _clean_name(fs[4])
         f_sid = fs[5]
+        if special == SPECIAL_BOOM_TRANSLUCENT:
+            if bside == 0xFFFF:
+                report.error(p + f"Boom translucent linedef {li} (260) must be 2-sided.")
+            elif not f_mid or f_mid == "-":
+                report.error(p + f"Boom translucent linedef {li} (260) missing middle texture.")
         # Update sector bbox from linedef vertices
         for vid in (v1, v2):
             vx, vy = verts[vid]
@@ -217,7 +242,7 @@ def _validate_map(
     if not has_exit:
         report.error(p + "Map has no Exit switch/line special (11 or 52).")
 
-    # Validate tagged mechanics (lifts, teleporters, switch bars, bridges, crushers, trap closets)
+    # Validate tagged mechanics (lifts, teleporters, switch bars, bridges, crushers, trap closets, Boom specials)
     for li, (_v1, _v2, _flags, special, tag, _fside, _bside) in enumerate(linedefs):
         if special not in tagged_specials:
             continue
@@ -225,7 +250,7 @@ def _validate_map(
             report.error(p + f"Linedef {li} special {special} has unmatched tag {tag}.")
             continue
         targets = tag_to_sectors[tag]
-        if special == SPECIAL_WR_TELEPORT:
+        if special in (SPECIAL_WR_TELEPORT, SPECIAL_BOOM_SILENT_TELEPORT):
             if not tp_dests:
                 report.error(p + f"Teleporter linedef {li} (tag {tag}) has no Thing 14 destination in map.")
             else:
@@ -472,6 +497,8 @@ def validate_wad(
     game: str = "doom2",
     allowed_textures: set[str] | None = None,
     allowed_flats: set[str] | None = None,
+    map_format: str = "auto",
+    check_walkability: bool = False,
 ) -> ValidationReport:
     """Parse and strictly validate a PWAD file or bytes."""
     report = ValidationReport()
@@ -489,8 +516,19 @@ def validate_wad(
     if ident != "PWAD":
         report.warn(f"Expected PWAD header, got {ident}.")
 
-    known_tex = allowed_textures if allowed_textures is not None else get_all_theme_textures(include_external=True)
-    known_flats = allowed_flats if allowed_flats is not None else get_all_theme_flats(include_external=True)
+    known_tex = set(allowed_textures) if allowed_textures is not None else set(get_all_theme_textures(include_external=True))
+    known_flats = set(allowed_flats) if allowed_flats is not None else set(get_all_theme_flats(include_external=True))
+
+    # Auto-merge embedded textures/flats carried inside this PWAD
+    lump_names = {nm for nm, _p in lumps}
+    if lump_names & {"TEXTURE1", "TEXTURE2", "F_START", "FF_START"}:
+        try:
+            pack = parse_wad_texture_pack(raw, source_name="embedded.wad")
+            known_tex.update(pack.get("all_textures", ()))
+            known_flats.update(pack.get("all_flats", ()))
+        except Exception:
+            pass
+
     map_slots: set[str] = set()
     info_lumps: list[tuple[str, bytes]] = []
 
@@ -512,7 +550,7 @@ def validate_wad(
                     order_ok = False
                 lump_map[got_name] = got_data
             if order_ok:
-                _validate_map(name, lump_map, game, report, known_tex, known_flats)
+                _validate_map(name, lump_map, game, report, known_tex, known_flats, map_format=map_format)
             i += len(MAP_LUMP_ORDER) + 1
         else:
             if name in ("UMAPINFO", "MAPINFO"):
@@ -524,4 +562,478 @@ def validate_wad(
 
     if report.maps_checked == 0 and report.ok:
         report.error("No valid maps found in PWAD.")
+    elif check_walkability and report.ok:
+        wrep = verify_walkability(raw, game=game)
+        if not wrep.ok:
+            for msg in wrep.details:
+                report.error(msg)
     return report
+
+
+@dataclass
+class WalkabilityReport:
+    ok: bool = True
+    maps_checked: int = 0
+    reachable_pct: float = 100.0
+    exit_reachable: bool = True
+    keys_total: int = 0
+    keys_reachable: int = 0
+    details: list[str] = field(default_factory=list)
+    per_map: list[dict[str, Any]] = field(default_factory=list)
+
+    def summary(self) -> str:
+        if self.ok:
+            return (
+                f"WALKABLE ({self.maps_checked} map(s), "
+                f"{self.reachable_pct:.1f}% sectors, "
+                f"keys {self.keys_reachable}/{self.keys_total}, exit OK)"
+            )
+        return (
+            f"UNREACHABLE ({self.maps_checked} map(s), "
+            f"{self.reachable_pct:.1f}% sectors, "
+            f"keys {self.keys_reachable}/{self.keys_total}, "
+            f"exit {'OK' if self.exit_reachable else 'NO'}): "
+            f"{'; '.join(self.details[:3])}"
+        )
+
+
+def _dist2_point_seg(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
+    dx = x2 - x1
+    dy = y2 - y1
+    denom = dx * dx + dy * dy
+    if denom <= 1e-9:
+        ex, ey = px - x1, py - y1
+        return ex * ex + ey * ey
+    t = ((px - x1) * dx + (py - y1) * dy) / denom
+    if t < 0.0:
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
+    ex = px - (x1 + t * dx)
+    ey = py - (y1 + t * dy)
+    return ex * ex + ey * ey
+
+
+def _verify_map_walkability(slot: str, lump_map: dict[str, bytes]) -> dict[str, Any]:
+    verts = [struct.unpack_from("<hh", lump_map["VERTEXES"], i) for i in range(0, len(lump_map["VERTEXES"]), 4)]
+    sectors = [struct.unpack_from("<hh8s8shhH", lump_map["SECTORS"], i) for i in range(0, len(lump_map["SECTORS"]), 26)]
+    sidedefs = [struct.unpack_from("<hh8s8s8sh", lump_map["SIDEDEFS"], i) for i in range(0, len(lump_map["SIDEDEFS"]), 30)]
+    linedefs = [struct.unpack_from("<HHHHHHH", lump_map["LINEDEFS"], i) for i in range(0, len(lump_map["LINEDEFS"]), 14)]
+    things = [struct.unpack_from("<hhhHH", lump_map["THINGS"], i) for i in range(0, len(lump_map["THINGS"]), 10)]
+    segs = [struct.unpack_from("<hhhhhh", lump_map["SEGS"], i) for i in range(0, len(lump_map["SEGS"]), 12)]
+    ssectors = [struct.unpack_from("<HH", lump_map["SSECTORS"], i) for i in range(0, len(lump_map["SSECTORS"]), 4)]
+    nodes = [struct.unpack_from("<hhhhhhhhhhhhHH", lump_map["NODES"], i) for i in range(0, len(lump_map["NODES"]), 28)]
+
+    p1_list = [(x, y) for (x, y, _ang, tid, _fl) in things if tid == 1]
+    if not p1_list or not ssectors or not segs:
+        return {
+            "slot": slot, "ok": False, "exit_reachable": False,
+            "keys_total": 0, "keys_reachable": 0, "reachable_pct": 0.0,
+            "details": [f"[{slot}] Missing Player 1 Start or BSP tree."],
+        }
+    # Doom gives control to the LAST Thing 1 (skipping earlier Boom voodoo dolls)
+    start_x, start_y = p1_list[-1]
+
+    # Precompute subsector -> sector id
+    ssec_sector: list[int] = []
+    for count, first in ssectors:
+        if count > 0 and first < len(segs):
+            _v1, _v2, _ang, ld_i, side, _off = segs[first]
+            ld = linedefs[ld_i]
+            sd_idx = ld[5] if side == 0 else ld[6]
+            ssec_sector.append(sidedefs[sd_idx][5])
+        else:
+            ssec_sector.append(-1)
+
+    root_node = len(nodes) - 1
+    bsp_cache: dict[tuple[int, int], int] = {}
+
+    def point_sector(px: int, py: int) -> int:
+        hit = bsp_cache.get((px, py))
+        if hit is not None:
+            return hit
+        if root_node < 0:
+            sec = ssec_sector[0] if ssec_sector else -1
+            bsp_cache[(px, py)] = sec
+            return sec
+        ref = root_node
+        steps = 0
+        while not (ref & SUBSECTOR_FLAG):
+            if ref < 0 or ref >= len(nodes) or steps > len(nodes):
+                bsp_cache[(px, py)] = -1
+                return -1
+            nx, ny, ndx, ndy = nodes[ref][0], nodes[ref][1], nodes[ref][2], nodes[ref][3]
+            cross = ndx * (py - ny) - ndy * (px - nx)
+            ref = nodes[ref][12] if cross <= 0 else nodes[ref][13]
+            steps += 1
+        ss_idx = ref & (~SUBSECTOR_FLAG)
+        sec = ssec_sector[ss_idx] if 0 <= ss_idx < len(ssec_sector) else -1
+        bsp_cache[(px, py)] = sec
+        return sec
+
+    # Build sector adjacency, tag lookup, manual doors, blocking segments, and triggers
+    n_sec = len(sectors)
+    sector_adj: list[set[int]] = [set() for _ in range(n_sec)]
+    tag_to_sectors: dict[int, list[int]] = {}
+    for si, sec in enumerate(sectors):
+        if sec[6]:
+            tag_to_sectors.setdefault(sec[6], []).append(si)
+
+    bucket_shift = 7  # 128u spatial buckets
+    block_buckets: dict[tuple[int, int], list[tuple[int, int, int, int]]] = {}
+    trig_buckets: dict[tuple[int, int], list[tuple[int, int, int, int, int, int]]] = {}
+    door_req: dict[int, str | None] = {}
+    key_door_map = {26: "blue", 27: "yellow", 28: "red", 32: "blue", 33: "red", 34: "yellow"}
+    manual_door_specials = (1, 26, 27, 28, 31, 32, 33, 34)
+    trig_specials = {
+        SPECIAL_S1_EXIT, SPECIAL_S1_SECRET_EXIT, SPECIAL_W1_EXIT,
+        SPECIAL_S1_FLOOR_LOWER_LOWEST, SPECIAL_S1_BRIDGE_RAISE, SPECIAL_S1_DOOR_OPEN_STAY,
+        SPECIAL_SR_LIFT, SPECIAL_WR_LIFT, SPECIAL_W1_DOOR_OPEN_STAY, SPECIAL_W1_FLOOR_LOWER_LOWEST,
+        SPECIAL_WR_TELEPORT, SPECIAL_BOOM_SILENT_TELEPORT,
+    }
+    sector_bboxes: list[list[int]] = [[10**9, 10**9, -10**9, -10**9] for _ in range(n_sec)]
+
+    def _add_to_buckets(
+        buckets: dict[tuple[int, int], list], x1: int, y1: int, x2: int, y2: int, item: Any, pad: int = 0
+    ) -> None:
+        bx0 = (min(x1, x2) - pad) >> bucket_shift
+        bx1 = (max(x1, x2) + pad) >> bucket_shift
+        by0 = (min(y1, y2) - pad) >> bucket_shift
+        by1 = (max(y1, y2) + pad) >> bucket_shift
+        for bx in range(bx0, bx1 + 1):
+            for by in range(by0, by1 + 1):
+                buckets.setdefault((bx, by), []).append(item)
+
+    for v1, v2, flags, special, tag, fside, bside in linedefs:
+        x1, y1 = verts[v1]
+        x2, y2 = verts[v2]
+        f_sid = sidedefs[fside][5]
+        for vx, vy in ((x1, y1), (x2, y2)):
+            bb = sector_bboxes[f_sid]
+            if vx < bb[0]: bb[0] = vx
+            if vy < bb[1]: bb[1] = vy
+            if vx > bb[2]: bb[2] = vx
+            if vy > bb[3]: bb[3] = vy
+        if bside == 0xFFFF or (flags & ML_IMPASSABLE):
+            _add_to_buckets(block_buckets, x1, y1, x2, y2, (x1, y1, x2, y2), pad=16)
+        if bside != 0xFFFF:
+            b_sid = sidedefs[bside][5]
+            sector_adj[f_sid].add(b_sid)
+            sector_adj[b_sid].add(f_sid)
+            for vx, vy in ((x1, y1), (x2, y2)):
+                bb = sector_bboxes[b_sid]
+                if vx < bb[0]: bb[0] = vx
+                if vy < bb[1]: bb[1] = vy
+                if vx > bb[2]: bb[2] = vx
+                if vy > bb[3]: bb[3] = vy
+            if special in manual_door_specials:
+                req = key_door_map.get(special)
+                if sectors[b_sid][0] == sectors[b_sid][1]:
+                    door_req[b_sid] = req
+                elif sectors[f_sid][0] == sectors[f_sid][1]:
+                    door_req[f_sid] = req
+        if special in trig_specials:
+            _add_to_buckets(trig_buckets, x1, y1, x2, y2, (x1, y1, x2, y2, special, tag), pad=64)
+
+    # Keys & teleport landings
+    key_id_map = {5: "blue", 40: "blue", 6: "yellow", 39: "yellow", 13: "red", 38: "red"}
+    keys_info: list[tuple[int, int, str]] = []
+    key_buckets: dict[tuple[int, int], list[int]] = {}
+    tp_dests: list[tuple[int, int, int]] = []  # (x, y, sector_id)
+    for x, y, _ang, tid, _fl in things:
+        if tid in key_id_map:
+            ki = len(keys_info)
+            keys_info.append((x, y, key_id_map[tid]))
+            key_buckets.setdefault((x >> bucket_shift, y >> bucket_shift), []).append(ki)
+        elif tid == 14:
+            tp_dests.append((x, y, point_sector(x, y)))
+
+    STEP = 16
+    CLR2 = 12 * 12  # >=12u clearance from impassable / 1-sided walls
+    clear_cache: dict[tuple[int, int], bool] = {}
+
+    def is_clear(gx: int, gy: int) -> bool:
+        hit = clear_cache.get((gx, gy))
+        if hit is not None:
+            return hit
+        px = gx * STEP + 8
+        py = gy * STEP + 8
+        sec = point_sector(px, py)
+        if sec < 0:
+            clear_cache[(gx, gy)] = False
+            return False
+        for x1, y1, x2, y2 in block_buckets.get((px >> bucket_shift, py >> bucket_shift), ()):
+            if _dist2_point_seg(px, py, x1, y1, x2, y2) < CLR2:
+                clear_cache[(gx, gy)] = False
+                return False
+        clear_cache[(gx, gy)] = True
+        return True
+
+    have_keys: set[str] = set()
+    reached_key_indices: set[int] = set()
+    opened_tags: set[int] = set()
+    lowered_tags: set[int] = set()
+    active_lift_tags: set[int] = set()
+    raised_tags: set[int] = set()
+    exit_reachable = False
+
+    def eff_state(sid: int) -> tuple[int, int, int]:
+        """Return (min_floor, max_floor, ceil) accounting for unlocked doors, bars, bridges, and active lifts."""
+        raw_fl, cl = sectors[sid][0], sectors[sid][1]
+        min_fl = raw_fl
+        max_fl = raw_fl
+        tag = sectors[sid][6]
+        nbs = sector_adj[sid]
+        if tag in lowered_tags and nbs:
+            min_fl = min(raw_fl, min(sectors[nb][0] for nb in nbs))
+            max_fl = min_fl
+        elif tag in active_lift_tags and nbs:
+            min_fl = min(raw_fl, min(sectors[nb][0] for nb in nbs))
+            max_fl = raw_fl
+        if tag in raised_tags and nbs:
+            higher = [sectors[nb][0] for nb in nbs if sectors[nb][0] > max_fl]
+            if higher:
+                min_fl = max_fl = max(max_fl, min(higher))
+        if sid in door_req:
+            req = door_req[sid]
+            if req is None or req in have_keys:
+                if nbs:
+                    cl = max(cl, min(sectors[nb][1] for nb in nbs) - 4)
+        if tag in opened_tags and nbs:
+            cl = max(cl, min(sectors[nb][1] for nb in nbs) - 4)
+        return min_fl, max_fl, cl
+
+    def eff_heights(sid: int) -> tuple[int, int]:
+        min_fl, _max_fl, cl = eff_state(sid)
+        return min_fl, cl
+
+    def can_step(src_sid: int, dst_sid: int) -> bool:
+        if src_sid == dst_sid:
+            s0, _s1, sc = eff_state(src_sid)
+            return sc - s0 >= 56
+        s0, s1, sc = eff_state(src_sid)
+        d0, _d1, dc = eff_state(dst_sid)
+        if d0 - s1 > 24:
+            return False
+        if min(sc, dc) - max(s0, d0) < 56:
+            return False
+        return True
+
+    start_gx = start_x // STEP
+    start_gy = start_y // STEP
+    seed_cells: list[tuple[int, int]] = []
+    for ox, oy in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)):
+        if is_clear(start_gx + ox, start_gy + oy):
+            seed_cells.append((start_gx + ox, start_gy + oy))
+            break
+    if not seed_cells:
+        seed_cells.append((start_gx, start_gy))
+
+    visited: set[tuple[int, int]] = set(seed_cells)
+    visited_sectors: set[int] = set()
+    blocked_frontier: list[tuple[int, int, int, int]] = []  # (src_sid, ngx, ngy, dst_sid)
+    queue: deque[tuple[int, int]] = deque(seed_cells)
+    used_tp_tags: set[int] = set()
+    state_changed = False
+
+    def activate_at(gx: int, gy: int) -> None:
+        nonlocal exit_reachable, state_changed
+        px = gx * STEP + 8
+        py = gy * STEP + 8
+        bkey = (px >> bucket_shift, py >> bucket_shift)
+        # Pick up nearby keys
+        for bx in (bkey[0] - 1, bkey[0], bkey[0] + 1):
+            for by in (bkey[1] - 1, bkey[1], bkey[1] + 1):
+                for ki in key_buckets.get((bx, by), ()):
+                    if ki in reached_key_indices:
+                        continue
+                    kx, ky, kcol = keys_info[ki]
+                    if abs(px - kx) <= 36 and abs(py - ky) <= 36:
+                        reached_key_indices.add(ki)
+                        if kcol not in have_keys:
+                            have_keys.add(kcol)
+                            state_changed = True
+        # Activate nearby switches / walkovers / teleporters
+        for x1, y1, x2, y2, spec, tag in trig_buckets.get(bkey, ()):
+            d2 = _dist2_point_seg(px, py, x1, y1, x2, y2)
+            if spec in (SPECIAL_S1_EXIT, SPECIAL_S1_SECRET_EXIT) and d2 <= 64 * 64:
+                exit_reachable = True
+            elif spec == SPECIAL_W1_EXIT and d2 <= 24 * 24:
+                exit_reachable = True
+            elif spec == SPECIAL_S1_DOOR_OPEN_STAY and d2 <= 64 * 64 and tag and tag not in opened_tags:
+                opened_tags.add(tag)
+                state_changed = True
+            elif spec == SPECIAL_W1_DOOR_OPEN_STAY and d2 <= 24 * 24 and tag and tag not in opened_tags:
+                opened_tags.add(tag)
+                state_changed = True
+            elif spec == SPECIAL_S1_FLOOR_LOWER_LOWEST and d2 <= 64 * 64 and tag and tag not in lowered_tags:
+                lowered_tags.add(tag)
+                state_changed = True
+            elif spec == SPECIAL_SR_LIFT and d2 <= 64 * 64 and tag and tag not in active_lift_tags:
+                active_lift_tags.add(tag)
+                state_changed = True
+            elif spec == SPECIAL_W1_FLOOR_LOWER_LOWEST and d2 <= 24 * 24 and tag and tag not in lowered_tags:
+                lowered_tags.add(tag)
+                state_changed = True
+            elif spec == SPECIAL_WR_LIFT and d2 <= 24 * 24 and tag and tag not in active_lift_tags:
+                active_lift_tags.add(tag)
+                state_changed = True
+            elif spec == SPECIAL_S1_BRIDGE_RAISE and d2 <= 64 * 64 and tag and tag not in raised_tags:
+                raised_tags.add(tag)
+                state_changed = True
+            elif spec in (SPECIAL_WR_TELEPORT, SPECIAL_BOOM_SILENT_TELEPORT) and d2 <= 24 * 24 and tag and tag not in used_tp_tags:
+                used_tp_tags.add(tag)
+                target_sids = set(tag_to_sectors.get(tag, ()))
+                for tx, ty, tsid in tp_dests:
+                    if tsid in target_sids:
+                        tgx, tgy = tx // STEP, ty // STEP
+                        for ox, oy in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)):
+                            nc = (tgx + ox, tgy + oy)
+                            if nc not in visited and is_clear(nc[0], nc[1]):
+                                visited.add(nc)
+                                queue.append(nc)
+                                state_changed = True
+                                break
+
+    # Fixpoint BFS expansion
+    while True:
+        state_changed = False
+        while queue:
+            gx, gy = queue.popleft()
+            px = gx * STEP + 8
+            py = gy * STEP + 8
+            src_sid = point_sector(px, py)
+            if src_sid < 0:
+                continue
+            visited_sectors.add(src_sid)
+            activate_at(gx, gy)
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                ngx, ngy = gx + dx, gy + dy
+                if (ngx, ngy) in visited:
+                    continue
+                if not is_clear(ngx, ngy):
+                    continue
+                dst_sid = point_sector(ngx * STEP + 8, ngy * STEP + 8)
+                if dst_sid < 0:
+                    continue
+                if can_step(src_sid, dst_sid):
+                    visited.add((ngx, ngy))
+                    queue.append((ngx, ngy))
+                else:
+                    blocked_frontier.append((src_sid, ngx, ngy, dst_sid))
+
+        if not state_changed:
+            break
+        still_blocked: list[tuple[int, int, int, int]] = []
+        reopened = 0
+        for src_sid, ngx, ngy, dst_sid in blocked_frontier:
+            if (ngx, ngy) in visited:
+                continue
+            if can_step(src_sid, dst_sid):
+                visited.add((ngx, ngy))
+                queue.append((ngx, ngy))
+                reopened += 1
+            else:
+                still_blocked.append((src_sid, ngx, ngy, dst_sid))
+        blocked_frontier = still_blocked
+        if not queue and not reopened:
+            break
+
+    # Compute non-isolated player-component sectors for reachable_pct
+    start_sid = point_sector(start_x, start_y)
+    comp: set[int] = set()
+    if start_sid >= 0:
+        cq: deque[int] = deque([start_sid])
+        comp.add(start_sid)
+        for t in used_tp_tags:
+            for si in tag_to_sectors.get(t, ()):
+                if si not in comp:
+                    comp.add(si)
+                    cq.append(si)
+        while cq:
+            cur = cq.popleft()
+            for nb in sector_adj[cur]:
+                if nb not in comp:
+                    comp.add(nb)
+                    cq.append(nb)
+
+    eligible_secs = [si for si in comp if eff_heights(si)[1] - eff_heights(si)[0] >= 56]
+    if eligible_secs:
+        reach_pct = 100.0 * sum(1 for si in eligible_secs if si in visited_sectors) / len(eligible_secs)
+    else:
+        reach_pct = 100.0
+
+    keys_total = len(keys_info)
+    keys_reached = len(reached_key_indices)
+    details: list[str] = []
+    if not exit_reachable:
+        details.append(f"[{slot}] Exit switch/line is NOT reachable from Player 1 Start.")
+    if keys_reached < keys_total:
+        missed = [keys_info[i][2] for i in range(keys_total) if i not in reached_key_indices]
+        details.append(f"[{slot}] Unreachable key(s): {', '.join(missed)}.")
+
+    ok = exit_reachable and (keys_reached == keys_total)
+    return {
+        "slot": slot,
+        "ok": ok,
+        "exit_reachable": exit_reachable,
+        "keys_total": keys_total,
+        "keys_reachable": keys_reached,
+        "reachable_pct": round(reach_pct, 1),
+        "details": details,
+    }
+
+
+def verify_walkability(
+    wad_bytes_or_path: bytes | str | Path,
+    game: str = "doom2",
+) -> WalkabilityReport:
+    """Run strict 16u-radius BSP reachability verification across every map in a PWAD."""
+    del game  # Reserved for future game-specific checks
+    rep = WalkabilityReport()
+    if isinstance(wad_bytes_or_path, (str, Path)):
+        raw = Path(wad_bytes_or_path).read_bytes()
+    else:
+        raw = wad_bytes_or_path
+    try:
+        _ident, lumps = read_wad_directory(raw)
+    except Exception as exc:
+        rep.ok = False
+        rep.details.append(str(exc))
+        return rep
+
+    i = 0
+    pct_sum = 0.0
+    while i < len(lumps):
+        name, _payload = lumps[i]
+        if MAP_HEADER_RE.match(name) and i + len(MAP_LUMP_ORDER) < len(lumps):
+            lump_map: dict[str, bytes] = {}
+            ok_ord = True
+            for k, expected in enumerate(MAP_LUMP_ORDER, start=1):
+                gn, gd = lumps[i + k]
+                if gn != expected:
+                    ok_ord = False
+                lump_map[gn] = gd
+            if ok_ord:
+                mr = _verify_map_walkability(name, lump_map)
+                rep.per_map.append(mr)
+                rep.maps_checked += 1
+                rep.keys_total += mr["keys_total"]
+                rep.keys_reachable += mr["keys_reachable"]
+                pct_sum += mr["reachable_pct"]
+                if not mr["exit_reachable"]:
+                    rep.exit_reachable = False
+                if not mr["ok"]:
+                    rep.ok = False
+                rep.details.extend(mr["details"])
+            i += len(MAP_LUMP_ORDER) + 1
+        else:
+            i += 1
+
+    if rep.maps_checked == 0:
+        rep.ok = False
+        rep.details.append("No maps found in PWAD for walkability verification.")
+    else:
+        rep.reachable_pct = round(pct_sum / rep.maps_checked, 1)
+    return rep
+

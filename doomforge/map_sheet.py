@@ -190,6 +190,14 @@ def _draw_2d_panel(
                 draw.rectangle([cx0, cy1, cx1, cy0], fill="#0b0d12")
 
     for ld in md.linedefs:
+        f_role = md.sectors[md.sidedefs[ld.front_side].sector_id].role
+        if ld.back_side < 0:
+            if f_role == "boom_control":
+                continue
+        else:
+            b_role = md.sectors[md.sidedefs[ld.back_side].sector_id].role
+            if f_role == "boom_control" and b_role == "boom_control":
+                continue
         a, b = md.vertices[ld.v1], md.vertices[ld.v2]
         if ld.kind == "door":
             col = {"blue": "#339af0", "yellow": "#fcc419", "red": "#ff4d4d"}.get(ld.key_color, "#ff9f1c")
@@ -271,7 +279,10 @@ def _draw_2d_panel(
         cx_p, cy_p = pt(cr["x"], cr["y"])
         draw.rectangle([cx_p - 5, cy_p - 5, cx_p + 5, cy_p + 5], fill="#e63946", outline="#0b0d12")
 
+    bx0, by0, bx1, by1 = md.bounds
     for th in md.things:
+        if not (bx0 <= th.x <= bx1 and by0 <= th.y <= by1):
+            continue
         tdef = get_thing_def(th.type_id)
         px, py = pt(th.x, th.y)
         r = max(2.2, min(6.0, (tdef.radius if tdef else 16) * scale * 0.55))

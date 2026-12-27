@@ -142,6 +142,8 @@ def extract_iso_polys(geom: Any, corridors: list[Any] | None = None) -> list[dic
 
     for (sid, ek), coords in full_groups.items():
         s = sectors[sid]
+        if s.role == "boom_control":
+            continue
         rects = _merge_sector_rects(coords)
         for gx0, gy0, gx1, gy1 in rects:
             x0, y0 = gx0 * MICRO_CELL, gy0 * MICRO_CELL
@@ -164,6 +166,8 @@ def extract_iso_polys(geom: Any, corridors: list[Any] | None = None) -> list[dic
 
     for (gx, gy), tri_kind, sid, ek in tris:
         s = sectors[sid]
+        if s.role == "boom_control":
+            continue
         x0, y0 = gx * MICRO_CELL, gy * MICRO_CELL
         x1, y1 = x0 + MICRO_CELL, y0 + MICRO_CELL
         # CCW vertices in Doom Y-up coordinate space

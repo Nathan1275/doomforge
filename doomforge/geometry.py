@@ -18,6 +18,9 @@ from .map_data import (
     SECTOR_LIGHT_OSCILLATE,
     SECTOR_NORMAL,
     SECTOR_SECRET,
+    SPECIAL_BOOM_DEEP_WATER,
+    SPECIAL_BOOM_SCROLL_CARRY,
+    SPECIAL_W1_FLOOR_LOWER_LOWEST,
     Sector,
 )
 from .themes import SKY_FLAT, get_theme
@@ -196,6 +199,16 @@ class BuiltGeometry:
     room_wall_tex: dict[int, str] = field(default_factory=dict)
     room_wall_sec_tex: dict[int, str] = field(default_factory=dict)
     sector_wall_tex: dict[int, str] = field(default_factory=dict)
+    map_format: str = "vanilla"
+    boom_silent_tp: set[int] = field(default_factory=set)
+    boom_translucent: set[int] = field(default_factory=set)
+    boom_control_lines: dict[tuple[tuple[int, int], tuple[int, int]], tuple[int, int, str]] = field(default_factory=dict)
+    voodoo_trigger_lines: dict[tuple[tuple[int, int], tuple[int, int]], tuple[int, int, str]] = field(default_factory=dict)
+    voodoo_doll_positions: list[tuple[int, int]] = field(default_factory=list)
+    boom_conveyor_count: int = 0
+    boom_deep_water_count: int = 0
+    boom_translucent_count: int = 0
+    boom_voodoo_count: int = 0
 
 
 def _new_sector(
@@ -4127,6 +4140,7 @@ def build_geometry(
     pending_bars: list[tuple[int, int, int, tuple[int, int]]] = []  # (bar_id, tag, bar_sid, bar_pos)
     crusher_cap = 2 if config.size in ("large", "huge") else 1
     crushers_placed = 0
+    pending_turn_chamfers: list[tuple[list[tuple[int, int]], set[tuple[int, int]], int]] = []
     for st in corridors:
         ra = rooms_by_id[st.room_a_id]
         rb = rooms_by_id[st.room_b_id]
@@ -4403,22 +4417,7 @@ def build_geometry(
                         if is_turn_sq:
                             new_turn_cells.append(c)
                 if is_turn_sq and len(new_turn_cells) >= 4:
-                    # Chamfer outermost corner cell of the turn square if two orthogonal sides face empty space
-                    xs_t = {c[0] for c in sl}
-                    ys_t = {c[1] for c in sl}
-                    tx0, tx1 = min(xs_t), max(xs_t)
-                    ty0, ty1 = min(ys_t), max(ys_t)
-                    for (cx, cy, tk, empty_dirs) in (
-                        (tx0, ty0, "NE", ((-1, 0), (0, -1))),
-                        (tx1, ty0, "NW", ((1, 0), (0, -1))),
-                        (tx0, ty1, "SE", ((-1, 0), (0, 1))),
-                        (tx1, ty1, "SW", ((1, 0), (0, 1))),
-                    ):
-                        if (cx, cy) not in new_turn_cells:
-                            continue
-                        if all((cx + ox, cy + oy) not in cells for ox, oy in empty_dirs):
-                            cells[(cx, cy)] = ("tri", tk, sid)
-                            break
+                    pending_turn_chamfers.append((list(sl), set(new_turn_cells), sid))
 
         if st.is_diagonal and st.diag_triangles:
             tri_leg_offsets = {
@@ -4498,6 +4497,40 @@ def build_geometry(
         for c in w.cells:
             if c not in cells:
                 cells[c] = ("full", w_sid)
+
+    # 3b. Deferred corridor bend chamfers (after all corridor legs and windows are stamped)
+    _excluded_chamfer_adj = ("door", "trap_door", "bar", "lift", "window", "crusher")
+    for sl_t, new_t_set, c_sid in pending_turn_chamfers:
+        xs_t = {c[0] for c in sl_t}
+        ys_t = {c[1] for c in sl_t}
+        if len(xs_t) < 2 or len(ys_t) < 2:
+            continue
+        tx0, tx1 = min(xs_t), max(xs_t)
+        ty0, ty1 = min(ys_t), max(ys_t)
+        corner_specs = (
+            (tx0, ty0, "NE", ((-1, 0), (0, -1)), ((1, 0), (0, 1))),
+            (tx1, ty0, "NW", ((1, 0), (0, -1)), ((-1, 0), (0, 1))),
+            (tx0, ty1, "SE", ((-1, 0), (0, 1)), ((1, 0), (0, -1))),
+            (tx1, ty1, "SW", ((1, 0), (0, 1)), ((-1, 0), (0, -1))),
+        )
+        outer_matches = [
+            spec for spec in corner_specs
+            if all((spec[0] + ox, spec[1] + oy) not in cells for ox, oy in spec[3])
+        ]
+        if len(outer_matches) != 1:
+            continue
+        cx, cy, tk, _empty_dirs, inside_dirs = outer_matches[0]
+        if (cx, cy) not in new_t_set or cells.get((cx, cy)) != ("full", c_sid):
+            continue
+        if not all(cells.get((cx + ix, cy + iy)) == ("full", c_sid) for ix, iy in inside_dirs):
+            continue
+        if any(
+            (e_nb := cells.get((cx + dx, cy + dy))) is not None
+            and sectors[e_nb[-1]].role in _excluded_chamfer_adj
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1))
+        ):
+            continue
+        cells[(cx, cy)] = ("tri", tk, c_sid)
 
     # 4. Stamp Exit Alcove on exit room
     exit_room = rooms_by_id[plan.exit_room_id]
@@ -4745,6 +4778,254 @@ def build_geometry(
             )
         sectors[rs_info.vault_sid].ceil_h = max(sectors[rs_info.vault_sid].ceil_h, d_fl + 104)
 
+    # 9. Stamp Boom / MBF21 control sectors, conveyors, deep water, translucent windows, silent teleporters & voodoo scripts
+    boom_silent_tp: set[int] = set()
+    boom_translucent: set[int] = set()
+    boom_control_lines: dict[tuple[tuple[int, int], tuple[int, int]], tuple[int, int, str]] = {}
+    voodoo_trigger_lines: dict[tuple[tuple[int, int], tuple[int, int]], tuple[int, int, str]] = {}
+    voodoo_doll_positions: list[tuple[int, int]] = []
+    boom_conveyor_count = 0
+    boom_deep_water_count = 0
+    boom_voodoo_count = 0
+
+    if config.map_format in ("boom", "mbf21") and cells:
+        if config.include_boom_translucent:
+            boom_translucent.update(window_sectors)
+        if config.include_boom_silent_tp:
+            for sid, tp in teleporters.items():
+                if tp.is_source:
+                    boom_silent_tp.add(sid)
+
+        max_gx = max(c[0] for c in cells) + 16
+        by_cur = min(c[1] for c in cells)
+        base_theme_name = plan.rooms[0].theme_name if plan.rooms else "techbase"
+        base_theme = get_theme(base_theme_name)
+
+        def _stamp_dummy_2x2(
+            fl_h: int, cl_h: int, fl_tex: str, cl_tex: str, lt: int,
+            special: int, tag: int, kind: str,
+        ) -> None:
+            nonlocal by_cur
+            dsid = _new_sector(
+                sectors, cell_theme, sector_wall_tex,
+                floor_h=fl_h, ceil_h=cl_h, floor_tex=fl_tex, ceil_tex=cl_tex,
+                light=lt, special=SECTOR_NORMAL, tag=0,
+                role="boom_control", room_id=-1,
+                theme_name=base_theme_name, wall_tex=base_theme.wall_primary[0],
+            )
+            for ix in (0, 1):
+                for iy in (0, 1):
+                    cells[(max_gx + ix, by_cur + iy)] = ("full", dsid)
+            # West edge goes BL -> TL (+Y north, 2 cells = 64u -> 2 u/tic for special 253)
+            boom_control_lines[((max_gx, by_cur), (max_gx, by_cur + 1))] = (special, tag, kind)
+            boom_control_lines[((max_gx, by_cur + 1), (max_gx, by_cur + 2))] = (special, tag, kind)
+            by_cur += 6
+
+        haz_sids = [
+            sid for sid, sec in enumerate(sectors)
+            if sec.role == "hazard" and sec.tag == 0
+        ]
+        water_sid: int | None = None
+        conv_sids: list[int] = []
+        if haz_sids:
+            # Reserve 1 hazard pit for Boom 242 deep water and up to 2 others for 253 conveyors
+            water_sid = haz_sids[0]
+            if config.include_boom_conveyors:
+                conv_sids = haz_sids[1:3]
+
+        if config.include_boom_conveyors and not conv_sids:
+            # Fallback: pick 1 clean corridor strip with tag == 0
+            corr_cands = [
+                sid for sid, sec in enumerate(sectors)
+                if sec.role == "corridor" and sec.tag == 0
+            ]
+            if corr_cands:
+                conv_sids = [corr_cands[0]]
+
+        if water_sid is not None:
+            w_sec = sectors[water_sid]
+            w_tag = tags.next_tag()
+            w_sec.tag = w_tag
+            _stamp_dummy_2x2(
+                w_sec.floor_h + 16,
+                max(w_sec.ceil_h, w_sec.floor_h + 128),
+                w_sec.floor_tex,
+                w_sec.ceil_tex,
+                max(96, w_sec.light - 24),
+                SPECIAL_BOOM_DEEP_WATER,
+                w_tag,
+                "boom_deep_water",
+            )
+            boom_deep_water_count += 1
+
+        for c_sid in conv_sids:
+            c_sec = sectors[c_sid]
+            c_tag = tags.next_tag()
+            c_sec.tag = c_tag
+            _stamp_dummy_2x2(
+                c_sec.floor_h,
+                max(c_sec.ceil_h, c_sec.floor_h + 128),
+                c_sec.floor_tex,
+                c_sec.ceil_tex,
+                c_sec.light,
+                SPECIAL_BOOM_SCROLL_CARRY,
+                c_tag,
+                "boom_conveyor",
+            )
+            boom_conveyor_count += 1
+
+        if config.include_boom_voodoo and config.monster_density != "none":
+            v_cands = [
+                r for r in plan.rooms
+                if r.room_id in room_main_sector
+                and r.role in (
+                    "arena", "tiered_arena", "hub", "grand_plaza", "concentric_ring",
+                    "cross_bridge_hall", "watchtower_court", "flared_bastion",
+                    "causeway_nave", "rotunda", "balcony_court", "standard", "exit",
+                )
+                and r.width_cells >= 12 and r.height_cells >= 12
+            ]
+            # Prefer non-trap rooms first, then any arena
+            used_trap_rids = {t.room_id for t in traps}
+            v_cands.sort(key=lambda r: (r.room_id in used_trap_rids, r.role != "arena", r.room_id))
+            for vr in v_cands:
+                main_sid = room_main_sector[vr.room_id]
+                v_theme = get_theme(vr.theme_name)
+                portals = portal_cells_by_room[vr.room_id]
+                mx = (vr.gx0 + vr.gx1) // 2 - 1
+                my = (vr.gy0 + vr.gy1) // 2 - 1
+                patch = None
+                for ox, oy in ((0, 0), (-3, 0), (3, 0), (0, -3), (0, 3), (-3, -3), (3, 3)):
+                    cand = [(mx + ox + ix, my + oy + iy) for ix in (0, 1) for iy in (0, 1)]
+                    if all(cells.get(c) == ("full", main_sid) for c in cand) and not any(
+                        abs(cx - px) <= 2 and abs(cy - py) <= 2 for cx, cy in cand for px, py in portals
+                    ):
+                        patch = cand
+                        break
+                if patch is None:
+                    continue
+                trig_pos = (
+                    int(sum((c[0] + 0.5) * MICRO_CELL for c in patch) / len(patch)),
+                    int(sum((c[1] + 0.5) * MICRO_CELL for c in patch) / len(patch)),
+                )
+                closet_tag = tags.next_tag()
+                pad_sid = _new_sector(
+                    sectors, cell_theme, sector_wall_tex,
+                    floor_h=vr.floor_h,
+                    ceil_h=vr.ceil_h,
+                    floor_tex=v_theme.pedestal_floor,
+                    ceil_tex=sectors[main_sid].ceil_tex,
+                    light=min(224, vr.light + 24),
+                    role="tripwire",
+                    room_id=vr.room_id,
+                    theme_name=vr.theme_name,
+                    wall_tex=room_wall_tex[vr.room_id],
+                )
+                closet_t_info = _stamp_trap_closet(
+                    vr, pad_sid, trig_pos, closet_tag,
+                    cells, sectors, cell_theme, sector_wall_tex,
+                    portals, room_wall_tex[vr.room_id],
+                    trap_style="lower_wall",
+                )
+                if closet_t_info is None:
+                    sectors.pop()
+                    cell_theme.pop(pad_sid, None)
+                    sector_wall_tex.pop(pad_sid, None)
+                    continue
+                for c in patch:
+                    cells[c] = ("full", pad_sid)
+
+                belt_tag = tags.next_tag()
+                gate_tag = tags.next_tag()
+                by0 = by_cur
+                by_cur += 14
+                fl_t = base_theme.floor_primary[0]
+                cl_t = base_theme.ceil_primary[0]
+                wl_t = base_theme.wall_primary[0]
+
+                track_south_sid = _new_sector(
+                    sectors, cell_theme, sector_wall_tex,
+                    floor_h=0, ceil_h=128, floor_tex=fl_t, ceil_tex=cl_t,
+                    light=160, tag=belt_tag, role="boom_control",
+                    room_id=-1, theme_name=base_theme_name, wall_tex=wl_t,
+                )
+                gate_sid = _new_sector(
+                    sectors, cell_theme, sector_wall_tex,
+                    floor_h=0, ceil_h=0, floor_tex=fl_t, ceil_tex=cl_t,
+                    light=160, tag=gate_tag, role="boom_control",
+                    room_id=-1, theme_name=base_theme_name, wall_tex=wl_t,
+                )
+                track_mid_sid = _new_sector(
+                    sectors, cell_theme, sector_wall_tex,
+                    floor_h=0, ceil_h=128, floor_tex=fl_t, ceil_tex=cl_t,
+                    light=160, tag=belt_tag, role="boom_control",
+                    room_id=-1, theme_name=base_theme_name, wall_tex=wl_t,
+                )
+                track_north_sid = _new_sector(
+                    sectors, cell_theme, sector_wall_tex,
+                    floor_h=0, ceil_h=128, floor_tex=fl_t, ceil_tex=cl_t,
+                    light=160, tag=belt_tag, role="boom_control",
+                    room_id=-1, theme_name=base_theme_name, wall_tex=wl_t,
+                )
+                for ix in (0, 1):
+                    for ry in range(0, 3):
+                        cells[(max_gx + ix, by0 + ry)] = ("full", track_south_sid)
+                    cells[(max_gx + ix, by0 + 3)] = ("full", gate_sid)
+                    for ry in range(4, 7):
+                        cells[(max_gx + ix, by0 + ry)] = ("full", track_mid_sid)
+                    for ry in range(7, 12):
+                        cells[(max_gx + ix, by0 + ry)] = ("full", track_north_sid)
+
+                # Dummy 2x2 conveyor driver sector for the voodoo belt (2 u/tic north)
+                _stamp_dummy_2x2(
+                    0, 128, fl_t, cl_t, 160,
+                    SPECIAL_BOOM_SCROLL_CARRY, belt_tag, "boom_conveyor",
+                )
+
+                # South-facing W1 38 line between rows +6 (south/front) and +7 (north/back)
+                voodoo_trigger_lines[((max_gx, by0 + 7), (max_gx + 1, by0 + 7))] = (
+                    SPECIAL_W1_FLOOR_LOWER_LOWEST, closet_tag, "voodoo_trigger",
+                )
+                voodoo_trigger_lines[((max_gx + 1, by0 + 7), (max_gx + 2, by0 + 7))] = (
+                    SPECIAL_W1_FLOOR_LOWER_LOWEST, closet_tag, "voodoo_trigger",
+                )
+                voodoo_doll_positions.append(((max_gx + 1) * MICRO_CELL, int((by0 + 1.5) * MICRO_CELL)))
+
+                sectors[main_sid].ceil_h = max(sectors[main_sid].ceil_h, vr.floor_h + 128)
+                sectors[closet_t_info.door_sid].ceil_h = max(
+                    sectors[closet_t_info.door_sid].ceil_h,
+                    sectors[closet_t_info.door_sid].floor_h + 16,
+                )
+                sectors[closet_t_info.closet_sid].ceil_h = max(
+                    sectors[closet_t_info.closet_sid].ceil_h, vr.floor_h + 128
+                )
+
+                voodoo_t_info = TrapClosetInfo(
+                    room_id=vr.room_id,
+                    trap_tag=gate_tag,
+                    trigger_pedestal_sid=pad_sid,
+                    door_sid=gate_sid,
+                    closet_sid=track_mid_sid,
+                    closet_cells=[],
+                    facing_angle=90,
+                    trigger_pos=trig_pos,
+                    closet_pos=((max_gx + 1) * MICRO_CELL, (by0 + 8) * MICRO_CELL),
+                    wall_tex=room_wall_tex[vr.room_id],
+                    trap_style="door",
+                )
+                trap_doors[gate_sid] = voodoo_t_info
+                trap_triggers[pad_sid] = voodoo_t_info
+                traps.append(closet_t_info)
+                trap_doors[closet_t_info.door_sid] = closet_t_info
+                trap_markers.append({
+                    "trigger_pos": trig_pos,
+                    "closet_pos": closet_t_info.closet_pos,
+                    "tag": closet_tag,
+                    "trap_style": "lower_wall",
+                })
+                boom_voodoo_count = 1
+                break
+
     return BuiltGeometry(
         sectors=sectors,
         cells=cells,
@@ -4792,4 +5073,13 @@ def build_geometry(
         room_wall_tex=room_wall_tex,
         room_wall_sec_tex=room_wall_sec_tex,
         sector_wall_tex=sector_wall_tex,
+        map_format=config.map_format,
+        boom_silent_tp=boom_silent_tp,
+        boom_translucent=boom_translucent,
+        boom_control_lines=boom_control_lines,
+        voodoo_trigger_lines=voodoo_trigger_lines,
+        voodoo_doll_positions=voodoo_doll_positions,
+        boom_conveyor_count=boom_conveyor_count,
+        boom_deep_water_count=boom_deep_water_count,
+        boom_voodoo_count=boom_voodoo_count,
     )

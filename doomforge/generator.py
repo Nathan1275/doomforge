@@ -162,9 +162,11 @@ def generate_map(
     # 4. Half-edge compilation, collinear merging, textures & HOM prevention
     vertices, sidedefs, linedefs = compile_linedefs(geom)
 
-    # 5. Entities (starts, keys, weapons, monsters, ammo, health, barrels, decor, DM/Co-op gear)
+    # 5. Entities (starts, keys, weapons, monsters, ammo, health, barrels, decor, DM/Co-op gear, blueprint edits)
     things, start_pos, m_easy, m_med, m_hard, mp_extra_monsters = populate_entities(
-        plan, geom, slot_cfg, map_index, detail_rng, room_overrides=room_ov
+        plan, geom, slot_cfg, map_index, detail_rng,
+        room_overrides=room_ov,
+        blueprint_edits=bp_edits,
     )
 
     rooms_by_id = {r.room_id: r for r in plan.rooms}
@@ -200,6 +202,7 @@ def generate_map(
         exit_pos=geom.exit_info.alcove_pos if geom.exit_info else None,
         secret_exit_pos=geom.secret_exit_info.alcove_pos if geom.secret_exit_info else None,
         start_pos=start_pos,
+        map_format=slot_cfg.map_format,
     )
 
     # 6. Built-in BSP, BLOCKMAP, REJECT compilation
@@ -259,6 +262,11 @@ def generate_map(
         walkover_traps=geom.walkover_trap_count,
         remote_switches=len(geom.remote_switches),
         mp_extra_monsters=mp_extra_monsters,
+        map_format=slot_cfg.map_format,
+        boom_conveyors=geom.boom_conveyor_count,
+        boom_deep_water=geom.boom_deep_water_count,
+        boom_translucent=geom.boom_translucent_count,
+        boom_voodoo_scripts=geom.boom_voodoo_count,
         estimated_minutes=est_minutes,
         warnings=list(plan.edge_warnings.values()),
     )
@@ -267,15 +275,56 @@ def generate_map(
     return GeneratedMap(map_data=map_data, bsp=bsp)
 
 
+def _level_name_lump_for_slot(slot: str) -> str | None:
+    su = slot.upper()
+    if su.startswith("MAP") and len(su) == 5 and su[3:].isdigit():
+        num = int(su[3:]) - 1
+        if 0 <= num <= 31:
+            return f"CWILV{num:02d}"
+    if len(su) == 4 and su[0] == "E" and su[2] == "M" and su[1].isdigit() and su[3].isdigit():
+        ep = int(su[1]) - 1
+        mp = int(su[3]) - 1
+        if 0 <= ep <= 3 and 0 <= mp <= 8:
+            return f"WILV{ep}{mp}"
+    return None
+
+
+def _music_lump_for_slot(slot: str, map_index: int, slot_plan: MapSlotPlan | None, game: str) -> str:
+    from .campaign import DOOM1_MUSIC, DOOM2_MUSIC
+
+    if slot_plan is not None and slot_plan.music:
+        return slot_plan.music.upper()
+    su = slot.upper()
+    if game == "doom1":
+        cand = f"D_{su}"
+        if cand in DOOM1_MUSIC:
+            return cand
+        return DOOM1_MUSIC[map_index % len(DOOM1_MUSIC)]
+    if su.startswith("MAP") and len(su) == 5 and su[3:].isdigit():
+        num = int(su[3:]) - 1
+        if 0 <= num < len(DOOM2_MUSIC):
+            return DOOM2_MUSIC[num]
+    return DOOM2_MUSIC[map_index % len(DOOM2_MUSIC)]
+
+
 def generate_wad(config: MapConfig, output_path: str | Path | None = None) -> GeneratedWad:
-    """Generate a single-map or multi-map PWAD (plus optional campaign UMAPINFO/MAPINFO & secret maps)."""
+    """Generate a single-map or multi-map PWAD (plus optional campaign UMAPINFO/MAPINFO, graphics, MIDI & bundled packs)."""
     from .campaign import plan_secret_bonus_maps
+    from .packaging import (
+        bundle_external_texture_pack_lumps,
+        generate_doom_midi,
+        generate_interpic_lump,
+        generate_level_name_lump,
+        generate_titlepic_lump,
+        load_doom_palette,
+    )
 
     cfg = config.copy().validate()
     maps: list[GeneratedMap] = []
     extra_lumps: list[tuple[str, bytes]] = []
     umap_text = ""
     mapi_text = ""
+    all_slot_plans: list[MapSlotPlan | None] = []
 
     if cfg.campaign.enabled:
         slot_plans: list[MapSlotPlan] = []
@@ -311,7 +360,42 @@ def generate_wad(config: MapConfig, output_path: str | Path | None = None) -> Ge
             mapi_text = generate_mapinfo(cfg, maps, all_slot_plans)
             extra_lumps.append(("MAPINFO", mapi_text.encode("ascii")))
     else:
-        maps = [generate_map(cfg, idx) for idx in range(cfg.map_count)]
+        for idx in range(cfg.map_count):
+            _sc, sp = resolve_slot_config(cfg, idx)
+            maps.append(generate_map(cfg, idx))
+            all_slot_plans.append(sp)
+
+    # Self-contained megawad packaging (Phase 15)
+    if cfg.bundle_external_textures and cfg.custom_themes:
+        ext_lumps = bundle_external_texture_pack_lumps(maps, cfg.custom_themes, game=cfg.game)
+        if ext_lumps:
+            extra_lumps.extend(ext_lumps)
+
+    if cfg.bundle_title_graphics:
+        pal = load_doom_palette(game=cfg.game)
+        wad_title = cfg.wad_title or "DOOMFORGE"
+        sub = f"{len(maps)} MAP(S) - {cfg.map_format.upper()}"
+        extra_lumps.append(("TITLEPIC", generate_titlepic_lump(wad_title, subtitle=sub, palette=pal, game=cfg.game)))
+        extra_lumps.append(("INTERPIC", generate_interpic_lump(wad_title, palette=pal, game=cfg.game)))
+        seen_lv: set[str] = set()
+        for gm in maps:
+            lv_name = _level_name_lump_for_slot(gm.map_data.slot)
+            if lv_name and lv_name not in seen_lv:
+                seen_lv.add(lv_name)
+                label = gm.map_data.map_title or gm.map_data.slot
+                extra_lumps.append((lv_name, generate_level_name_lump(label, palette=pal, game=cfg.game)))
+
+    if cfg.bundle_music:
+        seen_mus: set[str] = set()
+        for idx, gm in enumerate(maps):
+            sp = all_slot_plans[idx] if idx < len(all_slot_plans) else None
+            mus_name = _music_lump_for_slot(gm.map_data.slot, idx, sp, cfg.game)
+            if mus_name not in seen_mus:
+                seen_mus.add(mus_name)
+                extra_lumps.append((
+                    mus_name,
+                    generate_doom_midi(seed=gm.map_data.seed, map_index=idx, theme_name=gm.map_data.theme),
+                ))
 
     lump_arg = extra_lumps if extra_lumps else None
     wad_bytes = serialize_pwad([(gm.map_data, gm.bsp) for gm in maps], extra_lumps=lump_arg)

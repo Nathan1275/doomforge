@@ -89,6 +89,7 @@ class ThemeEditorDialog(tk.Toplevel):
         self._ext_textures: list[str] = []
         self._ext_flats: list[str] = []
         self._pack_name: str = ""
+        self._pack_path: str = ""
         self._pack_status_var = tk.StringVar(value="No external texture pack loaded.")
         self._swatch_canvases: dict[str, tk.Canvas] = {}
         self._status_var = tk.StringVar(value="Select a theme to inspect or clone into a custom theme.")
@@ -411,6 +412,7 @@ class ThemeEditorDialog(tk.Toplevel):
         self._ext_textures = [str(x).upper() for x in (td.get("external_textures") or ())]
         self._ext_flats = [str(x).upper() for x in (td.get("external_flats") or ())]
         self._pack_name = str(td.get("texture_pack_name") or "")
+        self._pack_path = str(td.get("texture_pack_path") or "")
         self._refresh_asset_combo_values()
 
         self._vars["name"].set(td["name"])
@@ -489,6 +491,7 @@ class ThemeEditorDialog(tk.Toplevel):
         raw["external_textures"] = tuple(self._ext_textures)
         raw["external_flats"] = tuple(self._ext_flats)
         raw["texture_pack_name"] = self._pack_name
+        raw["texture_pack_path"] = self._pack_path
 
         return theme_from_dict(raw)
 
@@ -618,6 +621,8 @@ class ThemeEditorDialog(tk.Toplevel):
         self._ext_textures = sorted(set(self._ext_textures) | set(new_tex))
         self._ext_flats = sorted(set(self._ext_flats) | set(new_flats))
         self._pack_name = str(res.get("source_name") or source_name or "custom_pack.wad")
+        if isinstance(wad_path_or_bytes, (str, Path)):
+            self._pack_path = str(Path(wad_path_or_bytes).resolve())
         self._refresh_asset_combo_values()
         self._status_var.set(
             f"Imported '{self._pack_name}': {len(new_tex)} texture(s), {len(new_flats)} flat(s)."
@@ -688,4 +693,15 @@ class ThemeEditorDialog(tk.Toplevel):
         self._draw_preview()
         self._status_var.set(f"Auto-filled theme fields from '{self._pack_name or 'texture pack'}'. Click Save Theme to persist.")
         return True
+
+    def destroy(self) -> None:
+        self._on_themes_changed = None
+        super().destroy()
+        self._vars.clear()
+        self._asset_combos.clear()
+        self._swatch_canvases.clear()
+        self._pack_status_var = None  # type: ignore[assignment]
+        self._status_var = None  # type: ignore[assignment]
+        self._readonly_hint_var = None  # type: ignore[assignment]
+
 

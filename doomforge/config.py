@@ -20,6 +20,12 @@ GAME_MODE_LABELS: dict[str, str] = {
     "coop": "Co-op (4P)",
     "deathmatch": "Deathmatch Arena",
 }
+MAP_FORMATS: tuple[str, ...] = ("vanilla", "boom", "mbf21")
+MAP_FORMAT_LABELS: dict[str, str] = {
+    "vanilla": "Vanilla / Limit-Removing",
+    "boom": "Boom (complevel 9)",
+    "mbf21": "MBF21 (complevel 21)",
+}
 
 MAP_SIZES: tuple[str, ...] = ("tiny", "small", "medium", "large", "huge")
 SIZE_LABELS: dict[str, str] = {
@@ -378,6 +384,14 @@ class MapConfig:
 
     # Progression & Combat
     game_mode: str = "singleplayer"
+    map_format: str = "vanilla"
+    include_boom_conveyors: bool = True
+    include_boom_translucent: bool = True
+    include_boom_silent_tp: bool = True
+    include_boom_voodoo: bool = True
+    bundle_title_graphics: bool = False
+    bundle_music: bool = False
+    bundle_external_textures: bool = True
     key_count: int = 2
     secret_count: int = 2
     monster_density: str = "medium"
@@ -397,6 +411,8 @@ class MapConfig:
     deleted_room_ids: list[int] = field(default_factory=list)
     custom_edges: list[str] = field(default_factory=list)
     deleted_edges: list[str] = field(default_factory=list)
+    custom_things: list[dict[str, Any]] = field(default_factory=list)
+    deleted_things: list[dict[str, int]] = field(default_factory=list)
     extra_map_overrides: dict[int, dict[str, Any]] = field(default_factory=dict)
     custom_themes: dict[str, dict[str, Any]] = field(default_factory=dict)
     enabled_prefabs: list[str] = field(default_factory=list)
@@ -406,7 +422,16 @@ class MapConfig:
     def _ensure_extra_bucket(self, map_index: int) -> dict[str, Any]:
         bucket = self.extra_map_overrides.setdefault(
             map_index,
-            {"rooms": {}, "edges": {}, "custom_rooms": [], "deleted_room_ids": [], "custom_edges": [], "deleted_edges": []},
+            {
+                "rooms": {},
+                "edges": {},
+                "custom_rooms": [],
+                "deleted_room_ids": [],
+                "custom_edges": [],
+                "deleted_edges": [],
+                "custom_things": [],
+                "deleted_things": [],
+            },
         )
         bucket.setdefault("rooms", {})
         bucket.setdefault("edges", {})
@@ -414,6 +439,8 @@ class MapConfig:
         bucket.setdefault("deleted_room_ids", [])
         bucket.setdefault("custom_edges", [])
         bucket.setdefault("deleted_edges", [])
+        bucket.setdefault("custom_things", [])
+        bucket.setdefault("deleted_things", [])
         return bucket
 
     def get_room_overrides(self, map_index: int = 0) -> dict[int, RoomOverride]:
@@ -439,15 +466,22 @@ class MapConfig:
                 "deleted_room_ids": list(self.deleted_room_ids),
                 "custom_edges": list(self.custom_edges),
                 "deleted_edges": list(self.deleted_edges),
+                "custom_things": copy.deepcopy(self.custom_things),
+                "deleted_things": copy.deepcopy(self.deleted_things),
             }
         bucket = self.extra_map_overrides.get(map_index)
         if not isinstance(bucket, dict):
-            return {"custom_rooms": [], "deleted_room_ids": [], "custom_edges": [], "deleted_edges": []}
+            return {
+                "custom_rooms": [], "deleted_room_ids": [], "custom_edges": [], "deleted_edges": [],
+                "custom_things": [], "deleted_things": [],
+            }
         return {
             "custom_rooms": copy.deepcopy(bucket.get("custom_rooms", [])),
             "deleted_room_ids": list(bucket.get("deleted_room_ids", [])),
             "custom_edges": list(bucket.get("custom_edges", [])),
             "deleted_edges": list(bucket.get("deleted_edges", [])),
+            "custom_things": copy.deepcopy(bucket.get("custom_things", [])),
+            "deleted_things": copy.deepcopy(bucket.get("deleted_things", [])),
         }
 
     def add_custom_room(
@@ -502,6 +536,58 @@ class MapConfig:
             del_list.append(rid)
         r_map.pop(rid, None)
 
+    def add_custom_thing(
+        self,
+        map_index: int,
+        x: int,
+        y: int,
+        type_id: int,
+        angle: int = 0,
+        flags: int = 7,
+        thing_id: int | None = None,
+    ) -> dict[str, Any]:
+        c_list = self.custom_things if map_index == 0 else self._ensure_extra_bucket(map_index)["custom_things"]
+        used = {int(t.get("id", -1)) for t in c_list}
+        nid = int(thing_id) if (thing_id is not None and int(thing_id) not in used) else max([1000, *used]) + 1
+        entry = {
+            "id": nid,
+            "x": int(x),
+            "y": int(y),
+            "angle": int(angle) % 360,
+            "type_id": int(type_id),
+            "flags": int(flags),
+        }
+        c_list.append(entry)
+        return copy.deepcopy(entry)
+
+    def move_custom_thing(self, map_index: int, thing_id: int, x: int, y: int) -> bool:
+        c_list = self.custom_things if map_index == 0 else self._ensure_extra_bucket(map_index)["custom_things"]
+        for entry in c_list:
+            if int(entry.get("id", -1)) == int(thing_id):
+                entry["x"] = int(x)
+                entry["y"] = int(y)
+                return True
+        return False
+
+    def delete_thing_at(self, map_index: int, x: int, y: int, type_id: int, tol: int = 16) -> bool:
+        if int(type_id) in (1, 14, 5, 6, 13, 38, 39, 40):
+            return False
+        if map_index == 0:
+            c_list = self.custom_things
+            d_list = self.deleted_things
+        else:
+            bucket = self._ensure_extra_bucket(map_index)
+            c_list = bucket["custom_things"]
+            d_list = bucket["deleted_things"]
+        for idx, entry in enumerate(c_list):
+            if int(entry.get("type_id", -1)) == int(type_id) and abs(int(entry.get("x", 0)) - int(x)) <= tol and abs(int(entry.get("y", 0)) - int(y)) <= tol:
+                c_list.pop(idx)
+                return True
+        rec = {"x": int(x), "y": int(y), "type_id": int(type_id)}
+        if rec not in d_list:
+            d_list.append(rec)
+        return True
+
     def toggle_custom_edge(
         self,
         map_index: int,
@@ -540,6 +626,8 @@ class MapConfig:
             self.deleted_room_ids.clear()
             self.custom_edges.clear()
             self.deleted_edges.clear()
+            self.custom_things.clear()
+            self.deleted_things.clear()
             for ov in self.room_overrides.values():
                 ov.gx0 = None
                 ov.gy0 = None
@@ -552,6 +640,8 @@ class MapConfig:
                 bucket["deleted_room_ids"] = []
                 bucket["custom_edges"] = []
                 bucket["deleted_edges"] = []
+                bucket["custom_things"] = []
+                bucket["deleted_things"] = []
                 for ov in bucket.get("rooms", {}).values():
                     ov.gx0 = None
                     ov.gy0 = None
@@ -602,6 +692,8 @@ class MapConfig:
             self.deleted_room_ids.clear()
             self.custom_edges.clear()
             self.deleted_edges.clear()
+            self.custom_things.clear()
+            self.deleted_things.clear()
             self.extra_map_overrides.clear()
         elif map_index == 0:
             self.room_overrides.clear()
@@ -610,6 +702,8 @@ class MapConfig:
             self.deleted_room_ids.clear()
             self.custom_edges.clear()
             self.deleted_edges.clear()
+            self.custom_things.clear()
+            self.deleted_things.clear()
         else:
             self.extra_map_overrides.pop(map_index, None)
 
@@ -622,6 +716,8 @@ class MapConfig:
             raise ValueError(f"Unsupported game '{self.game}'. Expected one of {GAMES}.")
         if self.game_mode not in GAME_MODES:
             self.game_mode = "singleplayer"
+        if self.map_format not in MAP_FORMATS:
+            self.map_format = "vanilla"
         self.map_count = int(self.map_count)
         max_maps = 32 if self.game == "doom2" else 9
         if not 1 <= self.map_count <= max_maps:
@@ -675,6 +771,13 @@ class MapConfig:
         self.include_caverns = bool(self.include_caverns)
         self.include_rotundas = bool(self.include_rotundas)
         self.include_balconies = bool(self.include_balconies)
+        self.include_boom_conveyors = bool(self.include_boom_conveyors)
+        self.include_boom_translucent = bool(self.include_boom_translucent)
+        self.include_boom_silent_tp = bool(self.include_boom_silent_tp)
+        self.include_boom_voodoo = bool(self.include_boom_voodoo)
+        self.bundle_title_graphics = bool(self.bundle_title_graphics)
+        self.bundle_music = bool(self.bundle_music)
+        self.bundle_external_textures = bool(self.bundle_external_textures)
         if self.game_mode == "deathmatch":
             self.include_dm_starts = True
         elif self.game_mode == "coop":
@@ -746,6 +849,48 @@ class MapConfig:
         self.custom_edges = _norm_edge_list(self.custom_edges)
         self.deleted_edges = _norm_edge_list(self.deleted_edges)
 
+        def _norm_custom_things(raw_list: Any) -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            seen_ids: set[int] = set()
+            for idx_ct, ct in enumerate(raw_list or []):
+                if not isinstance(ct, dict):
+                    continue
+                try:
+                    tid_raw = int(ct.get("id", 1001 + idx_ct))
+                except (TypeError, ValueError):
+                    tid_raw = 1001 + idx_ct
+                while tid_raw in seen_ids:
+                    tid_raw += 1
+                seen_ids.add(tid_raw)
+                try:
+                    type_id = int(ct.get("type_id", 2011))
+                    x = int(ct.get("x", 0))
+                    y = int(ct.get("y", 0))
+                    ang = int(ct.get("angle", 0)) % 360
+                    flags = int(ct.get("flags", 7))
+                except (TypeError, ValueError):
+                    continue
+                out.append({"id": tid_raw, "x": x, "y": y, "angle": ang, "type_id": type_id, "flags": flags})
+            return out
+
+        def _norm_deleted_things(raw_list: Any) -> list[dict[str, int]]:
+            out: list[dict[str, int]] = []
+            seen_dt: set[tuple[int, int, int]] = set()
+            for dt in raw_list or []:
+                if not isinstance(dt, dict):
+                    continue
+                try:
+                    key = (int(dt["x"]), int(dt["y"]), int(dt["type_id"]))
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if key not in seen_dt:
+                    seen_dt.add(key)
+                    out.append({"x": key[0], "y": key[1], "type_id": key[2]})
+            return out
+
+        self.custom_things = _norm_custom_things(self.custom_things)
+        self.deleted_things = _norm_deleted_things(self.deleted_things)
+
         # Normalize extra_map_overrides (map_index > 0)
         norm_extra: dict[int, dict[str, Any]] = {}
         for mk, mv in (self.extra_map_overrides or {}).items():
@@ -774,7 +919,9 @@ class MapConfig:
             d_rooms = list(dict.fromkeys(int(x) for x in (mv.get("deleted_room_ids") or [])))
             c_edges = _norm_edge_list(mv.get("custom_edges"))
             d_edges = _norm_edge_list(mv.get("deleted_edges"))
-            if r_map or e_map or c_rooms or d_rooms or c_edges or d_edges:
+            c_things = _norm_custom_things(mv.get("custom_things"))
+            d_things = _norm_deleted_things(mv.get("deleted_things"))
+            if r_map or e_map or c_rooms or d_rooms or c_edges or d_edges or c_things or d_things:
                 norm_extra[midx] = {
                     "rooms": r_map,
                     "edges": e_map,
@@ -782,6 +929,8 @@ class MapConfig:
                     "deleted_room_ids": d_rooms,
                     "custom_edges": c_edges,
                     "deleted_edges": d_edges,
+                    "custom_things": c_things,
+                    "deleted_things": d_things,
                 }
         self.extra_map_overrides = norm_extra
 
@@ -828,6 +977,8 @@ class MapConfig:
         raw["deleted_room_ids"] = list(self.deleted_room_ids)
         raw["custom_edges"] = list(self.custom_edges)
         raw["deleted_edges"] = list(self.deleted_edges)
+        raw["custom_things"] = copy.deepcopy(self.custom_things)
+        raw["deleted_things"] = copy.deepcopy(self.deleted_things)
         raw["extra_map_overrides"] = {
             mk: {
                 "rooms": {rk: rv.copy() for rk, rv in mv.get("rooms", {}).items()},
@@ -836,6 +987,8 @@ class MapConfig:
                 "deleted_room_ids": list(mv.get("deleted_room_ids", [])),
                 "custom_edges": list(mv.get("custom_edges", [])),
                 "deleted_edges": list(mv.get("deleted_edges", [])),
+                "custom_things": copy.deepcopy(mv.get("custom_things", [])),
+                "deleted_things": copy.deepcopy(mv.get("deleted_things", [])),
             }
             for mk, mv in self.extra_map_overrides.items()
         }
@@ -857,8 +1010,8 @@ class MapConfig:
                 raw[f.name] = {str(k): v.to_dict() for k, v in sorted(self.room_overrides.items())}
             elif f.name == "edge_overrides":
                 raw[f.name] = {k: v.to_dict() for k, v in sorted(self.edge_overrides.items())}
-            elif f.name in ("custom_rooms",):
-                raw[f.name] = copy.deepcopy(self.custom_rooms)
+            elif f.name in ("custom_rooms", "custom_things", "deleted_things"):
+                raw[f.name] = copy.deepcopy(val)
             elif f.name in ("deleted_room_ids", "custom_edges", "deleted_edges"):
                 raw[f.name] = list(val)
             elif f.name == "extra_map_overrides":
@@ -870,6 +1023,8 @@ class MapConfig:
                         "deleted_room_ids": list(mv.get("deleted_room_ids", [])),
                         "custom_edges": list(mv.get("custom_edges", [])),
                         "deleted_edges": list(mv.get("deleted_edges", [])),
+                        "custom_things": copy.deepcopy(mv.get("custom_things", [])),
+                        "deleted_things": copy.deepcopy(mv.get("deleted_things", [])),
                     }
                     for mk, mv in sorted(self.extra_map_overrides.items())
                 }
@@ -1221,5 +1376,71 @@ PRESETS: dict[str, MapConfig] = {
         include_coop_starts=True,
         allow_cyber_spider=True,
         wad_title="Co-op Assault Citadel",
+    ),
+    "Boom Sci-Fi Complex": MapConfig(
+        game="doom2",
+        map_format="boom",
+        map_count=1,
+        size="large",
+        theme="techbase",
+        layout="cross_bridge_fortress",
+        loop_factor=0.35,
+        corridor_width=128,
+        room_detail="rich",
+        verticality="high",
+        door_frequency="medium",
+        lighting="balanced",
+        include_outdoor=True,
+        include_hazards=True,
+        include_windows=True,
+        include_pillars=True,
+        include_octagons=True,
+        include_boom_conveyors=True,
+        include_boom_translucent=True,
+        include_boom_silent_tp=True,
+        include_boom_voodoo=True,
+        decoration_density="medium",
+        key_count=3,
+        secret_count=3,
+        monster_density="medium",
+        monster_tier="balanced",
+        ammo_balance="standard",
+        health_balance="standard",
+        include_barrels=True,
+        allow_cyber_spider=False,
+        wad_title="Boom Sci-Fi Complex",
+    ),
+    "MBF21 Citadel": MapConfig(
+        game="doom2",
+        map_format="mbf21",
+        map_count=1,
+        size="large",
+        theme="fortress",
+        layout="concentric_citadel",
+        loop_factor=0.30,
+        corridor_width=128,
+        room_detail="rich",
+        verticality="high",
+        door_frequency="medium",
+        lighting="moody",
+        include_outdoor=True,
+        include_hazards=True,
+        include_windows=True,
+        include_pillars=True,
+        include_octagons=True,
+        include_boom_conveyors=True,
+        include_boom_translucent=True,
+        include_boom_silent_tp=True,
+        include_boom_voodoo=True,
+        decoration_density="high",
+        key_count=3,
+        secret_count=3,
+        monster_density="high",
+        monster_tier="heavy",
+        ammo_balance="standard",
+        health_balance="standard",
+        include_barrels=True,
+        allow_cyber_spider=True,
+        wad_title="MBF21 Citadel",
     ),
 }

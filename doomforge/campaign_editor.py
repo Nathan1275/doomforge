@@ -85,6 +85,8 @@ class CampaignEditorDialog(tk.Toplevel):
         self._emit_umap_var = tk.BooleanVar(value=self._campaign.emit_umapinfo)
         self._emit_mapi_var = tk.BooleanVar(value=self._campaign.emit_mapinfo)
         self._include_secret_maps_var = tk.BooleanVar(value=self._campaign.include_secret_maps)
+        self._bundle_gfx_var = tk.BooleanVar(value=self._base_cfg.bundle_title_graphics)
+        self._bundle_mus_var = tk.BooleanVar(value=self._base_cfg.bundle_music)
 
         # Selected slot vars
         self._sl_title_var = tk.StringVar()
@@ -190,6 +192,15 @@ class CampaignEditorDialog(tk.Toplevel):
         s_chk = ttk.Checkbutton(r1, text="Secret Maps", variable=self._include_secret_maps_var, style="Dark.TCheckbutton")
         s_chk.pack(side="left", padx=4)
         attach_tooltip(s_chk, "Append playable secret maps (MAP31/MAP32 in Doom II, E*M9 in Doom I) wired via nextsecret/secretnext.", title="Include Secret Maps (MAP31/32 / E*M9)")
+
+        r2 = ttk.Frame(top_bar, style="Panel.TFrame")
+        r2.pack(fill="x", pady=(6, 0))
+        bg_chk = ttk.Checkbutton(r2, text="Bundle Title/Level Graphics", variable=self._bundle_gfx_var, style="Dark.TCheckbutton")
+        bg_chk.pack(side="left", padx=(0, 12))
+        attach_tooltip(bg_chk, "Embed procedural TITLEPIC, INTERPIC, and CWILVxx/WILVxy intermission level-name patches.", title="Bundle Title/Level Graphics")
+        bm_chk = ttk.Checkbutton(r2, text="Bundle Procedural MIDI", variable=self._bundle_mus_var, style="Dark.TCheckbutton")
+        bm_chk.pack(side="left", padx=(0, 12))
+        attach_tooltip(bm_chk, "Embed looping 16-bar procedural Doom-style SMF Type 0 MIDI music tracks.", title="Bundle Procedural MIDI")
 
         # Body split: left Treeview, right slot editor
         body = ttk.Frame(self, style="Root.TFrame")
@@ -476,6 +487,8 @@ class CampaignEditorDialog(tk.Toplevel):
         self._campaign.enabled = True
         self._enabled_var.set(True)
         self._campaign.normalize(self._base_cfg.game, self._map_count)
+        self.bundle_title_graphics = bool(self._bundle_gfx_var.get())
+        self.bundle_music = bool(self._bundle_mus_var.get())
         if self._on_apply:
             self._on_apply(self._campaign.copy(), self._map_count)
         self._status_var.set(f"Applied campaign '{self._campaign.campaign_name}' ({self._map_count} maps).")

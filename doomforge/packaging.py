@@ -1,0 +1,843 @@
+"""Self-contained megawad packaging: Doom graphics patches, procedural MIDI, and PWAD texture/flat bundling."""
+
+from __future__ import annotations
+
+import math
+import random
+import struct
+from pathlib import Path
+from typing import Any
+
+from .themes import (
+    SKY_FLAT,
+    UNIVERSAL_CEIL_FLATS,
+    UNIVERSAL_DOOR_TEXTURES,
+    UNIVERSAL_FLOOR_FLATS,
+    UNIVERSAL_HAZARD_FLATS,
+    UNIVERSAL_STEP_TEXTURES,
+    UNIVERSAL_SWITCH_TEXTURES,
+    UNIVERSAL_WALL_TEXTURES,
+)
+from .wad import read_wad_directory
+
+# Crisp 5x7 uppercase bitmap font (5 columns wide, 7 rows tall)
+FONT_5X7: dict[str, tuple[str, ...]] = {
+    "A": (".###.", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"),
+    "B": ("####.", "#...#", "#...#", "####.", "#...#", "#...#", "####."),
+    "C": (".####", "#....", "#....", "#....", "#....", "#....", ".####"),
+    "D": ("####.", "#...#", "#...#", "#...#", "#...#", "#...#", "####."),
+    "E": ("#####", "#....", "#....", "####.", "#....", "#....", "#####"),
+    "F": ("#####", "#....", "#....", "####.", "#....", "#....", "#...."),
+    "G": (".####", "#....", "#....", "#.###", "#...#", "#...#", ".###."),
+    "H": ("#...#", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"),
+    "I": (".###.", "..#..", "..#..", "..#..", "..#..", "..#..", ".###."),
+    "J": ("..###", "...#.", "...#.", "...#.", "#..#.", "#..#.", ".##.."),
+    "K": ("#...#", "#..#.", "#.#..", "##...", "#.#..", "#..#.", "#...#"),
+    "L": ("#....", "#....", "#....", "#....", "#....", "#....", "#####"),
+    "M": ("#...#", "##.##", "#.#.#", "#.#.#", "#...#", "#...#", "#...#"),
+    "N": ("#...#", "##..#", "#.#.#", "#..##", "#...#", "#...#", "#...#"),
+    "O": (".###.", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."),
+    "P": ("####.", "#...#", "#...#", "####.", "#....", "#....", "#...."),
+    "Q": (".###.", "#...#", "#...#", "#...#", "#.#.#", "#..#.", ".##.#"),
+    "R": ("####.", "#...#", "#...#", "####.", "#.#..", "#..#.", "#...#"),
+    "S": (".####", "#....", "#....", ".###.", "....#", "....#", "####."),
+    "T": ("#####", "..#..", "..#..", "..#..", "..#..", "..#..", "..#.."),
+    "U": ("#...#", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."),
+    "V": ("#...#", "#...#", "#...#", "#...#", "#...#", ".#.#.", "..#.."),
+    "W": ("#...#", "#...#", "#...#", "#.#.#", "#.#.#", "##.##", "#...#"),
+    "X": ("#...#", "#...#", ".#.#.", "..#..", ".#.#.", "#...#", "#...#"),
+    "Y": ("#...#", "#...#", ".#.#.", "..#..", "..#..", "..#..", "..#.."),
+    "Z": ("#####", "....#", "...#.", "..#..", ".#...", "#....", "#####"),
+    "0": (".###.", "#..##", "#.#.#", "#.#.#", "##..#", "#...#", ".###."),
+    "1": ("..#..", ".##..", "..#..", "..#..", "..#..", "..#..", ".###."),
+    "2": (".###.", "#...#", "....#", "..##.", ".#...", "#....", "#####"),
+    "3": ("####.", "....#", "....#", ".###.", "....#", "....#", "####."),
+    "4": ("...#.", "..##.", ".#.#.", "#..#.", "#####", "...#.", "...#."),
+    "5": ("#####", "#....", "####.", "....#", "....#", "#...#", ".###."),
+    "6": (".###.", "#....", "#....", "####.", "#...#", "#...#", ".###."),
+    "7": ("#####", "....#", "...#.", "..#..", ".#...", ".#...", ".#..."),
+    "8": (".###.", "#...#", "#...#", ".###.", "#...#", "#...#", ".###."),
+    "9": (".###.", "#...#", "#...#", ".####", "....#", "....#", ".###."),
+    "-": (".....", ".....", ".....", "#####", ".....", ".....", "....."),
+    "_": (".....", ".....", ".....", ".....", ".....", ".....", "#####"),
+    ":": (".....", "..#..", "..#..", ".....", "..#..", "..#..", "....."),
+    ".": (".....", ".....", ".....", ".....", ".....", "..#..", "..#.."),
+    "/": ("....#", "...#.", "...#.", "..#..", ".#...", ".#...", "#...."),
+    "!": ("..#..", "..#..", "..#..", "..#..", "..#..", ".....", "..#.."),
+    "+": (".....", "..#..", "..#..", "#####", "..#..", "..#..", "....."),
+    "(": ("...#.", "..#..", ".#...", ".#...", ".#...", "..#..", "...#."),
+    ")": (".#...", "..#..", "...#.", "...#.", "...#.", "..#..", ".#..."),
+    "'": ("..#..", "..#..", ".#...", ".....", ".....", ".....", "....."),
+    " ": (".....", ".....", ".....", ".....", ".....", ".....", "....."),
+}
+
+_FALLBACK_IWADS: dict[str, tuple[str, ...]] = {
+    "doom1": (
+        "/usr/share/games/doom/doom.wad",
+        "/usr/share/games/doom/DOOM.WAD",
+        "/usr/share/games/doom/freedoom1.wad",
+        "/usr/share/doom/freedoom1.wad",
+    ),
+    "doom2": (
+        "/usr/share/games/doom/doom2.wad",
+        "/usr/share/games/doom/DOOM2.WAD",
+        "/usr/share/games/doom/freedoom2.wad",
+        "/usr/share/doom/freedoom2.wad",
+    ),
+}
+
+_UNIVERSAL_TEXTURES_SET: frozenset[str] = frozenset({
+    *UNIVERSAL_WALL_TEXTURES,
+    *UNIVERSAL_DOOR_TEXTURES,
+    *UNIVERSAL_SWITCH_TEXTURES,
+    *UNIVERSAL_STEP_TEXTURES,
+    "EXITSIGN", "DOORBLU", "DOORRED", "DOORYEL", "DOORBLU2", "DOORRED2", "DOORYEL2",
+    "DOORTRAK", "SKY1", "SKY2", "SKY3",
+})
+_UNIVERSAL_FLATS_SET: frozenset[str] = frozenset({
+    *UNIVERSAL_FLOOR_FLATS,
+    *UNIVERSAL_CEIL_FLATS,
+    *UNIVERSAL_HAZARD_FLATS,
+    SKY_FLAT,
+})
+
+
+def _pack_name(name: str) -> bytes:
+    return name.upper().encode("ascii", errors="ignore")[:8].ljust(8, b"\x00")
+
+
+def _fallback_palette() -> list[tuple[int, int, int]]:
+    """Deterministic 256-color Doom-inspired palette used when no IWAD PLAYPAL is available."""
+    pal: list[tuple[int, int, int]] = [(0, 0, 0)]
+    # Grays (1..31)
+    for i in range(1, 32):
+        v = int(round(i * 255 / 31))
+        pal.append((v, v, v))
+    # Reds / Crimsons (32..63)
+    for i in range(32):
+        t = i / 31.0
+        pal.append((int(40 + 215 * t), int(8 + 60 * (t * t)), int(8 + 40 * (t * t))))
+    # Oranges / Ambers / Golds (64..95)
+    for i in range(32):
+        t = i / 31.0
+        pal.append((int(60 + 195 * t), int(28 + 192 * t), int(8 + 70 * (t * t))))
+    # Tans / Rust browns (96..127)
+    for i in range(32):
+        t = i / 31.0
+        pal.append((int(48 + 165 * t), int(34 + 122 * t), int(20 + 78 * t)))
+    # Steel / Slate blues (128..159)
+    for i in range(32):
+        t = i / 31.0
+        pal.append((int(14 + 90 * t), int(22 + 122 * t), int(40 + 195 * t)))
+    # Greens / Slimes (160..191)
+    for i in range(32):
+        t = i / 31.0
+        pal.append((int(10 + 70 * t), int(32 + 210 * t), int(10 + 50 * t)))
+    # Deep purples / magentas (192..223)
+    for i in range(32):
+        t = i / 31.0
+        pal.append((int(32 + 175 * t), int(12 + 48 * t), int(42 + 185 * t)))
+    # High-intensity accents (224..255)
+    for i in range(32):
+        t = i / 31.0
+        pal.append((int(150 + 105 * t), int(60 + 195 * t), int(30 + 225 * t)))
+    return pal[:256]
+
+
+def load_doom_palette(iwad_path: str | Path | None = None, game: str = "doom2") -> list[tuple[int, int, int]]:
+    """Read PLAYPAL from an IWAD if present, falling back to a built-in Doom-style palette."""
+    candidates: list[Path] = []
+    if iwad_path:
+        candidates.append(Path(iwad_path))
+    for p in _FALLBACK_IWADS.get(game, _FALLBACK_IWADS["doom2"]):
+        candidates.append(Path(p))
+    for p in _FALLBACK_IWADS["doom1"] + _FALLBACK_IWADS["doom2"]:
+        cp = Path(p)
+        if cp not in candidates:
+            candidates.append(cp)
+
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        try:
+            _ident, lumps = read_wad_directory(cand.read_bytes())
+        except Exception:
+            continue
+        for name, payload in lumps:
+            if name == "PLAYPAL" and len(payload) >= 768:
+                return [
+                    (payload[i * 3], payload[i * 3 + 1], payload[i * 3 + 2])
+                    for i in range(256)
+                ]
+    return _fallback_palette()
+
+
+def _nearest_pal_index(
+    rgb: tuple[int, int, int],
+    palette: list[tuple[int, int, int]],
+    cache: dict[tuple[int, int, int], int],
+) -> int:
+    # Quantize slightly to maximize cache hit rate on gradients
+    key = (rgb[0] >> 2, rgb[1] >> 2, rgb[2] >> 2)
+    hit = cache.get(key)
+    if hit is not None:
+        return hit
+    r, g, b = rgb
+    best_i = 0
+    best_d = 1 << 30
+    for i, (pr, pg, pb) in enumerate(palette):
+        dr = r - pr
+        dg = g - pg
+        db = b - pb
+        d = dr * dr * 3 + dg * dg * 4 + db * db * 2
+        if d < best_d:
+            best_d = d
+            best_i = i
+    cache[key] = best_i
+    return best_i
+
+
+def encode_doom_patch(
+    width: int,
+    height: int,
+    indexed_pixels: list[list[int]],
+    left_offset: int = 0,
+    top_offset: int = 0,
+) -> bytes:
+    """Encode a 2D array (height x width) of palette indices (-1 = transparent) into a Doom picture patch."""
+    w = max(1, int(width))
+    h = max(1, int(height))
+    header = struct.pack("<HHhh", w, h, int(left_offset), int(top_offset))
+    col_ofs_table_size = w * 4
+    cursor = 8 + col_ofs_table_size
+    offsets: list[int] = []
+    col_blobs: list[bytes] = []
+
+    for x in range(w):
+        offsets.append(cursor)
+        buf = bytearray()
+        y = 0
+        while y < h:
+            val = indexed_pixels[y][x]
+            if val < 0:
+                y += 1
+                continue
+            start_y = y
+            # Clamp post length at 254 and topdelta at 254
+            if start_y > 254:
+                break
+            run: list[int] = []
+            while y < h and len(run) < 254:
+                px = indexed_pixels[y][x]
+                if px < 0:
+                    break
+                run.append(px & 0xFF)
+                y += 1
+            buf.append(start_y & 0xFF)
+            buf.append(len(run) & 0xFF)
+            buf.append(0)
+            buf.extend(run)
+            buf.append(0)
+        buf.append(0xFF)
+        blob = bytes(buf)
+        col_blobs.append(blob)
+        cursor += len(blob)
+
+    return header + struct.pack(f"<{w}I", *offsets) + b"".join(col_blobs)
+
+
+def render_patch_to_rgb(
+    patch_bytes: bytes,
+    palette: list[tuple[int, int, int]] | None = None,
+    bg_rgb: tuple[int, int, int] = (18, 20, 26),
+) -> tuple[int, int, list[tuple[int, int, int]]]:
+    """Decode a Doom picture patch into (width, height, flat_rgb_pixels)."""
+    pal = palette if palette is not None else load_doom_palette()
+    w, h, _lo, _to = struct.unpack_from("<HHhh", patch_bytes, 0)
+    col_offsets = struct.unpack_from(f"<{w}I", patch_bytes, 8)
+    out = [bg_rgb] * (w * h)
+    for x in range(w):
+        pos = col_offsets[x]
+        while pos < len(patch_bytes):
+            topdelta = patch_bytes[pos]
+            if topdelta == 0xFF:
+                break
+            if pos + 3 > len(patch_bytes):
+                break
+            length = patch_bytes[pos + 1]
+            pos += 3  # topdelta, length, unused
+            for k in range(length):
+                if pos + k >= len(patch_bytes):
+                    break
+                py = topdelta + k
+                if 0 <= py < h:
+                    out[py * w + x] = pal[patch_bytes[pos + k] & 0xFF]
+            pos += length + 1  # pixel bytes + trailing unused byte
+    return w, h, out
+
+
+def draw_pixel_text(
+    canvas: list[list[int]],
+    text: str,
+    x: int,
+    y: int,
+    color_idx: int,
+    scale: int = 1,
+    shadow_idx: int | None = None,
+) -> None:
+    """Draw crisp 5x7 bitmap text onto a height x width indexed canvas."""
+    h = len(canvas)
+    w = len(canvas[0]) if h else 0
+    s = max(1, int(scale))
+    adv = 6 * s
+    cx = int(x)
+    cy = int(y)
+    for ch in text.upper():
+        glyph = FONT_5X7.get(ch, FONT_5X7[" "])
+        for row_i, row in enumerate(glyph):
+            for col_i, bit in enumerate(row):
+                if bit != "#":
+                    continue
+                px0 = cx + col_i * s
+                py0 = cy + row_i * s
+                if shadow_idx is not None:
+                    for sy in range(py0 + s, min(h, py0 + s + max(1, s))):
+                        if sy < 0:
+                            continue
+                        for sx in range(px0 + max(1, s // 2), min(w, px0 + s + max(1, s // 2))):
+                            if sx >= 0:
+                                canvas[sy][sx] = shadow_idx
+                for sy in range(py0, min(h, py0 + s)):
+                    if sy < 0:
+                        continue
+                    for sx in range(px0, min(w, px0 + s)):
+                        if sx >= 0:
+                            canvas[sy][sx] = color_idx
+        cx += adv
+
+
+def _text_pixel_width(text: str, scale: int = 1) -> int:
+    if not text:
+        return 0
+    s = max(1, int(scale))
+    return len(text) * 6 * s - s
+
+
+def generate_titlepic_lump(
+    title: str,
+    subtitle: str = "DOOMFORGE PROCEDURAL WAD",
+    palette: list[tuple[int, int, int]] | None = None,
+    game: str = "doom2",
+) -> bytes:
+    """Generate a 320x200 Doom TITLEPIC graphic patch."""
+    pal = palette if palette is not None else load_doom_palette(game=game)
+    cache: dict[tuple[int, int, int], int] = {}
+    w, h = 320, 200
+    canvas = [[0] * w for _ in range(h)]
+
+    # Dramatic obsidian-to-crimson horizon gradient with subtle architectural skyline
+    for y in range(h):
+        t = y / (h - 1)
+        # Ember horizon glow around y = 132
+        glow = max(0.0, 1.0 - abs(t - 0.66) * 3.4)
+        for x in range(w):
+            # Subtle radial vignette
+            dx = (x - w * 0.5) / (w * 0.5)
+            vig = max(0.45, 1.0 - dx * dx * 0.38)
+            r = int(min(255, (14 + 54 * t + 145 * glow * glow) * vig))
+            g = int(min(255, (10 + 18 * t + 48 * glow * glow) * vig))
+            b = int(min(255, (18 + 20 * (1.0 - t) + 18 * glow) * vig))
+            # Subtle horizontal scanline modulation
+            if y % 3 == 0:
+                r = int(r * 0.88)
+                g = int(g * 0.88)
+                b = int(b * 0.88)
+            canvas[y][x] = _nearest_pal_index((r, g, b), pal, cache)
+
+    # Silhouetted fortress towers along the horizon
+    skyline = [
+        (0, 118, 28), (28, 96, 18), (46, 126, 22), (68, 108, 24),
+        (92, 134, 34), (126, 112, 16), (142, 128, 36), (178, 102, 20),
+        (198, 130, 28), (226, 106, 26), (252, 122, 22), (274, 92, 24),
+        (298, 114, 22),
+    ]
+    dark_idx = _nearest_pal_index((10, 9, 12), pal, cache)
+    win_idx = _nearest_pal_index((255, 165, 42), pal, cache)
+    for sx, sy, sw in skyline:
+        for y in range(sy, h):
+            for x in range(sx, min(w, sx + sw)):
+                canvas[y][x] = dark_idx
+        for wy in range(sy + 8, min(h - 20, sy + 46), 9):
+            for wx in range(sx + 4, min(w - 3, sx + sw - 4), 7):
+                canvas[wy][wx] = win_idx
+                if wy + 1 < h:
+                    canvas[wy + 1][wx] = win_idx
+
+    # Beveled metallic outer border
+    b_hi = _nearest_pal_index((165, 170, 182), pal, cache)
+    b_mid = _nearest_pal_index((92, 96, 106), pal, cache)
+    b_lo = _nearest_pal_index((36, 38, 44), pal, cache)
+    for i in range(w):
+        canvas[0][i] = canvas[1][i] = b_hi
+        canvas[2][i] = canvas[3][i] = b_mid
+        canvas[h - 1][i] = canvas[h - 2][i] = b_lo
+        canvas[h - 3][i] = canvas[h - 4][i] = b_mid
+    for y in range(h):
+        canvas[y][0] = canvas[y][1] = b_hi
+        canvas[y][2] = canvas[y][3] = b_mid
+        canvas[y][w - 1] = canvas[y][w - 2] = b_lo
+        canvas[y][w - 3] = canvas[y][w - 4] = b_mid
+
+    # Emblem diamond crest behind title
+    accent_idx = _nearest_pal_index((220, 48, 32), pal, cache)
+    gold_idx = _nearest_pal_index((255, 208, 92), pal, cache)
+    white_idx = _nearest_pal_index((242, 238, 224), pal, cache)
+    shadow_idx = _nearest_pal_index((18, 6, 6), pal, cache)
+
+    # Divider bars
+    for x in range(28, w - 28):
+        canvas[112][x] = accent_idx
+        canvas[113][x] = gold_idx
+
+    clean_title = (title.strip() or "DOOMFORGE").upper()
+    # Fit 1 or 2 lines comfortably inside 320px width
+    scale = 3 if _text_pixel_width(clean_title, 3) <= 284 else (2 if _text_pixel_width(clean_title, 2) <= 290 else 1)
+    lines: list[str]
+    if _text_pixel_width(clean_title, scale) <= 292:
+        lines = [clean_title]
+    else:
+        words = clean_title.split()
+        mid = max(1, len(words) // 2)
+        lines = [" ".join(words[:mid])[:20], " ".join(words[mid:])[:20]]
+        scale = 2 if max(_text_pixel_width(ln, 2) for ln in lines) <= 290 else 1
+
+    total_h = len(lines) * (7 * scale) + max(0, len(lines) - 1) * (4 * scale)
+    ty = max(24, 68 - total_h // 2)
+    for ln in lines:
+        tw = _text_pixel_width(ln, scale)
+        tx = (w - tw) // 2
+        draw_pixel_text(canvas, ln, tx, ty, gold_idx, scale=scale, shadow_idx=shadow_idx)
+        ty += 7 * scale + 4 * scale
+
+    sub = subtitle.strip().upper()[:44]
+    sw = _text_pixel_width(sub, 1)
+    draw_pixel_text(canvas, sub, (w - sw) // 2, 126, white_idx, scale=1, shadow_idx=shadow_idx)
+
+    tag = "PRESS ANY KEY TO ENTER"
+    tag_w = _text_pixel_width(tag, 1)
+    draw_pixel_text(canvas, tag, (w - tag_w) // 2, 174, accent_idx, scale=1, shadow_idx=dark_idx)
+
+    return encode_doom_patch(w, h, canvas)
+
+
+def generate_interpic_lump(
+    title: str = "AREA CLEARED",
+    subtitle: str = "PROCEEDING TO NEXT SECTOR",
+    palette: list[tuple[int, int, int]] | None = None,
+    game: str = "doom2",
+) -> bytes:
+    """Generate a 320x200 moody slate/amber INTERPIC graphic patch."""
+    pal = palette if palette is not None else load_doom_palette(game=game)
+    cache: dict[tuple[int, int, int], int] = {}
+    w, h = 320, 200
+    canvas = [[0] * w for _ in range(h)]
+
+    for y in range(h):
+        t = y / (h - 1)
+        for x in range(w):
+            grid = ((x % 32 == 0) or (y % 32 == 0))
+            r = int(20 + 26 * (1.0 - t) + (12 if grid else 0))
+            g = int(24 + 28 * (1.0 - t) + (14 if grid else 0))
+            b = int(32 + 38 * t + (20 if grid else 0))
+            canvas[y][x] = _nearest_pal_index((r, g, b), pal, cache)
+
+    b_edge = _nearest_pal_index((120, 130, 148), pal, cache)
+    amber = _nearest_pal_index((242, 176, 62), pal, cache)
+    shadow = _nearest_pal_index((10, 12, 16), pal, cache)
+    for i in range(w):
+        canvas[0][i] = canvas[1][i] = canvas[h - 1][i] = canvas[h - 2][i] = b_edge
+    for y in range(h):
+        canvas[y][0] = canvas[y][1] = canvas[y][w - 1] = canvas[y][w - 2] = b_edge
+
+    # Corner rivets
+    for rx, ry in ((10, 10), (w - 12, 10), (10, h - 12), (w - 12, h - 12)):
+        for dy in range(3):
+            for dx in range(3):
+                canvas[ry + dy][rx + dx] = amber
+
+    clean_sub = subtitle.strip().upper()[:42]
+    sw = _text_pixel_width(clean_sub, 1)
+    draw_pixel_text(canvas, clean_sub, (w - sw) // 2, 182, amber, scale=1, shadow_idx=shadow)
+    clean_title = title.strip().upper()[:24]
+    tw = _text_pixel_width(clean_title, 1)
+    draw_pixel_text(canvas, clean_title, (w - tw) // 2, 10, b_edge, scale=1, shadow_idx=shadow)
+    return encode_doom_patch(w, h, canvas)
+
+
+def generate_level_name_lump(
+    text: str,
+    palette: list[tuple[int, int, int]] | None = None,
+    game: str = "doom2",
+) -> bytes:
+    """Generate a transparent-background intermission level-name patch (CWILVxx / WILVxy)."""
+    pal = palette if palette is not None else load_doom_palette(game=game)
+    cache: dict[tuple[int, int, int], int] = {}
+    clean = (text.strip() or "UNTITLED").upper()[:28]
+    scale = 2 if _text_pixel_width(clean, 2) <= 296 else 1
+    w = min(316, max(16, _text_pixel_width(clean, scale) + 6))
+    h = 7 * scale + 4
+    canvas = [[-1] * w for _ in range(h)]
+    fg = _nearest_pal_index((242, 198, 72), pal, cache)
+    sh = _nearest_pal_index((24, 10, 8), pal, cache)
+    draw_pixel_text(canvas, clean, 2, 1, fg, scale=scale, shadow_idx=sh)
+    return encode_doom_patch(w, h, canvas)
+
+
+def _vlq(value: int) -> bytes:
+    """Encode a non-negative integer as a MIDI variable-length quantity."""
+    v = max(0, int(value))
+    out = [v & 0x7F]
+    v >>= 7
+    while v:
+        out.append((v & 0x7F) | 0x80)
+        v >>= 7
+    return bytes(reversed(out))
+
+
+def generate_doom_midi(
+    seed: int = 0,
+    map_index: int = 0,
+    theme_name: str = "techbase",
+) -> bytes:
+    """Generate a looping 16-bar procedural SMF Type 0 Doom-style MIDI track (D Phrygian / minor)."""
+    rng = random.Random((int(seed) * 2654435761 + int(map_index) * 40503) & 0xFFFFFFFF)
+    tpb = 480  # ticks per quarter note
+    tname = (theme_name or "techbase").lower()
+    if any(k in tname for k in ("hell", "lava", "slaughter")):
+        bpm = 138
+        scale = (38, 39, 41, 43, 45, 46, 48, 50)  # D Phrygian
+        lead_prog = 30  # Distortion Guitar
+    elif any(k in tname for k in ("fortress", "castle", "gothic")):
+        bpm = 116
+        scale = (38, 40, 41, 43, 45, 46, 49, 50)  # D Harmonic Minor
+        lead_prog = 30
+    elif any(k in tname for k in ("cavern", "slime", "nukage", "sewer")):
+        bpm = 108
+        scale = (38, 39, 41, 43, 44, 46, 48, 50)  # D Locrian/Phrygian brooding
+        lead_prog = 81  # Sawtooth Lead
+    else:
+        bpm = 128
+        scale = (38, 41, 43, 44, 45, 46, 48, 50)  # D minor / blues metal
+        lead_prog = 29  # Overdriven Guitar
+
+    # Transpose slightly per map_index for megawad variety
+    transpose = rng.choice((0, 0, 2, -2, 3, -3))
+    sc = [n + transpose for n in scale]
+    root = sc[0]
+
+    events: list[tuple[int, int, bytes]] = []
+    # Tempo meta event
+    mpq = int(60_000_000 / bpm)
+    events.append((0, 0, b"\xFF\x51\x03" + mpq.to_bytes(3, "big")))
+    # Program changes (Ch 0 lead, Ch 1 bass, Ch 2 strings/pad)
+    events.append((0, 1, bytes([0xC0, lead_prog])))
+    events.append((0, 1, bytes([0xC1, 34])))  # Picked Bass
+    events.append((0, 1, bytes([0xC2, 50])))  # Synth Strings
+
+    def add_note(tick: int, dur: int, ch: int, note: int, vel: int) -> None:
+        nn = max(24, min(108, int(note)))
+        vv = max(1, min(127, int(vel)))
+        events.append((int(tick), 3, bytes([0x90 | ch, nn, vv])))
+        events.append((int(tick + max(10, dur)), 2, bytes([0x80 | ch, nn, 0])))
+
+    # Classic 4-bar root progression repeated with variations across 16 bars
+    prog_offsets = [0, 0, 1, 0, 0, 3, 2, 1, 0, 0, 5, 4, 3, 1, 0, 2]
+    riff_motif = [rng.choice((0, 0, 1, 2, 3, 4, 5)) for _ in range(8)]
+
+    bar_ticks = tpb * 4
+    eighth = tpb // 2
+    for bar in range(16):
+        b_start = bar * bar_ticks
+        chord_deg = prog_offsets[bar] % len(sc)
+        bass_note = sc[chord_deg]
+
+        # Ch 1: Driving chugging 8th-note bass pedal
+        for step in range(8):
+            st = b_start + step * eighth
+            vel = 108 if step % 2 == 0 else 86
+            n = bass_note + (12 if step == 7 and bar % 4 == 3 else 0)
+            add_note(st, eighth - 30, 1, n, vel)
+
+        # Ch 2: Sustaining power chord (root + fifth) on dark bars
+        if bar % 2 == 0:
+            pad_root = bass_note + 12
+            add_note(b_start, bar_ticks * 2 - 40, 2, pad_root, 58)
+            add_note(b_start, bar_ticks * 2 - 40, 2, pad_root + 7, 52)
+
+        # Ch 0: Aggressive lead riff on bars 2..15 (bars 0-1 intro bass+drums)
+        if bar >= 2:
+            for step in range(8):
+                if rng.random() < 0.18 and step % 2 == 1:
+                    continue
+                deg = (riff_motif[step] + (chord_deg if step in (0, 4) else 0)) % len(sc)
+                note = sc[deg] + (24 if bar >= 8 else 12)
+                st = b_start + step * eighth
+                dur = eighth - 25 if step != 7 else eighth * 2 - 40
+                add_note(st, dur, 0, note, 98 if step % 2 == 0 else 84)
+                if bar >= 10 and step in (0, 4):
+                    add_note(st, dur, 0, note + 7, 74)
+
+        # Ch 9: GM Drum Groove
+        if bar in (0, 4, 8, 12):
+            add_note(b_start, tpb, 9, 49, 102)  # Crash
+        for beat in range(4):
+            bt = b_start + beat * tpb
+            if beat in (0, 2):
+                add_note(bt, 120, 9, 36, 118)  # Kick
+            else:
+                add_note(bt, 120, 9, 38, 108)  # Snare
+            # Double kick punch before bar turn
+            if beat == 2 and bar % 2 == 1:
+                add_note(bt + eighth, 120, 9, 36, 98)
+            # Hi-hat 8ths
+            add_note(bt, 90, 9, 42, 72)
+            add_note(bt + eighth, 90, 9, 46 if beat == 3 else 42, 68)
+
+    total_end = 16 * bar_ticks
+    events.append((total_end, 9, b"\xFF\x2F\x00"))
+    events.sort(key=lambda e: (e[0], e[1]))
+
+    track = bytearray()
+    prev_tick = 0
+    for tick, _ord, data in events:
+        track.extend(_vlq(tick - prev_tick))
+        track.extend(data)
+        prev_tick = tick
+
+    header = b"MThd" + struct.pack(">IHHH", 6, 0, 1, tpb)
+    mtrk = b"MTrk" + struct.pack(">I", len(track)) + bytes(track)
+    return header + mtrk
+
+
+def _parse_pnames_list(payload: bytes) -> list[str]:
+    if len(payload) < 4:
+        return []
+    cnt = struct.unpack_from("<I", payload, 0)[0]
+    max_fit = max(0, (len(payload) - 4) // 8)
+    names: list[str] = []
+    for i in range(min(cnt, max_fit)):
+        raw = payload[4 + i * 8 : 4 + (i + 1) * 8]
+        nm = raw.split(b"\x00", 1)[0].decode("ascii", errors="ignore").strip().upper()
+        names.append(nm)
+    return names
+
+
+def _parse_texture_lump_entries(payload: bytes) -> list[tuple[str, bytes, list[int]]]:
+    """Return list of (name, raw_entry_bytes, list_of_patch_indices) for TEXTURE1/TEXTURE2."""
+    if len(payload) < 4:
+        return []
+    cnt = struct.unpack_from("<I", payload, 0)[0]
+    if 4 + cnt * 4 > len(payload):
+        return []
+    offsets = struct.unpack_from(f"<{cnt}i", payload, 4)
+    entries: list[tuple[str, bytes, list[int]]] = []
+    for ofs in offsets:
+        if ofs < 0 or ofs + 22 > len(payload):
+            continue
+        tname_raw, _masked, _w, _h, _coldir, pcnt = struct.unpack_from("<8sIhhIH", payload, ofs)
+        tname = tname_raw.split(b"\x00", 1)[0].decode("ascii", errors="ignore").strip().upper()
+        end_ofs = ofs + 22 + int(pcnt) * 10
+        if end_ofs > len(payload):
+            continue
+        patch_indices: list[int] = []
+        for pi in range(pcnt):
+            p_ofs = ofs + 22 + pi * 10
+            patch_idx = struct.unpack_from("<h", payload, p_ofs + 4)[0]
+            patch_indices.append(int(patch_idx))
+        entries.append((tname, payload[ofs:end_ofs], patch_indices))
+    return entries
+
+
+def _build_pnames_lump(names: list[str]) -> bytes:
+    return struct.pack("<I", len(names)) + b"".join(_pack_name(n) for n in names)
+
+
+def _build_texture1_lump(entries: list[tuple[str, bytes]]) -> bytes:
+    cnt = len(entries)
+    cursor = 4 + cnt * 4
+    offsets: list[int] = []
+    blobs: list[bytes] = []
+    for _name, raw in entries:
+        offsets.append(cursor)
+        blobs.append(raw)
+        cursor += len(raw)
+    return struct.pack("<I", cnt) + struct.pack(f"<{cnt}i", *offsets) + b"".join(blobs)
+
+
+def bundle_external_texture_pack_lumps(
+    maps: list[Any],
+    custom_themes: dict[str, dict[str, Any]] | None = None,
+    *,
+    game: str = "doom2",
+    base_iwad_path: str | Path | None = None,
+) -> list[tuple[str, bytes]]:
+    """Bundle only non-universal external PWAD textures, patches, and flats used by `maps`.
+
+    Merges new textures and patches cleanly with the base IWAD's PNAMES + TEXTURE1 so
+    generated PWADs remain self-contained across source ports.
+    """
+    used_tex: set[str] = set()
+    used_flats: set[str] = set()
+    for gm in maps:
+        md = gm.map_data
+        for sd in md.sidedefs:
+            for t in (sd.upper_tex, sd.lower_tex, sd.middle_tex):
+                tu = (t or "").strip().upper()
+                if tu and tu != "-" and tu not in _UNIVERSAL_TEXTURES_SET:
+                    used_tex.add(tu)
+        for sec in md.sectors:
+            for fl in (sec.floor_tex, sec.ceil_tex):
+                fu = (fl or "").strip().upper()
+                if fu and fu not in _UNIVERSAL_FLATS_SET:
+                    used_flats.add(fu)
+
+    if not used_tex and not used_flats:
+        return []
+
+    pack_paths: list[Path] = []
+    seen_paths: set[str] = set()
+    for td in (custom_themes or {}).values():
+        if not isinstance(td, dict):
+            continue
+        pstr = str(td.get("texture_pack_path", "") or "").strip()
+        if not pstr or pstr in seen_paths:
+            continue
+        p = Path(pstr)
+        if p.is_file():
+            seen_paths.add(pstr)
+            pack_paths.append(p)
+
+    if not pack_paths:
+        return []
+
+    ext_textures: dict[str, tuple[bytes, list[str]]] = {}  # tex_name -> (raw_entry, [patch_names])
+    ext_patches: dict[str, bytes] = {}
+    ext_flats: dict[str, bytes] = {}
+    flat_starts = {"F_START", "FF_START", "F1_START", "F2_START"}
+    flat_ends = {"F_END", "FF_END", "F1_END", "F2_END"}
+
+    for pp in pack_paths:
+        try:
+            _ident, lumps = read_wad_directory(pp.read_bytes())
+        except Exception:
+            continue
+        pnames: list[str] = []
+        lump_map: dict[str, bytes] = {}
+        in_flats = False
+        for lname, payload in lumps:
+            if lname in flat_starts:
+                in_flats = True
+                continue
+            if lname in flat_ends:
+                in_flats = False
+                continue
+            if in_flats and len(payload) == 4096:
+                if lname in used_flats and lname not in ext_flats:
+                    ext_flats[lname] = payload
+            elif lname == "PNAMES" and not pnames:
+                pnames = _parse_pnames_list(payload)
+            elif lname not in ("TEXTURE1", "TEXTURE2", "PP_START", "PP_END", "P_START", "P_END"):
+                if payload and lname not in lump_map:
+                    lump_map[lname] = payload
+
+        for lname, payload in lumps:
+            if lname not in ("TEXTURE1", "TEXTURE2"):
+                continue
+            for tname, raw_entry, p_indices in _parse_texture_lump_entries(payload):
+                if tname not in used_tex or tname in ext_textures:
+                    continue
+                resolved_patches: list[str] = []
+                valid = True
+                for pidx in p_indices:
+                    if 0 <= pidx < len(pnames):
+                        pname = pnames[pidx]
+                        resolved_patches.append(pname)
+                        if pname in lump_map and pname not in ext_patches:
+                            ext_patches[pname] = lump_map[pname]
+                    else:
+                        valid = False
+                        break
+                if valid:
+                    ext_textures[tname] = (raw_entry, resolved_patches)
+
+    out_lumps: list[tuple[str, bytes]] = []
+
+    if ext_textures:
+        base_pnames: list[str] = []
+        base_tex_entries: list[tuple[str, bytes]] = []
+        base_tex_names: set[str] = set()
+
+        # Merge onto base IWAD PNAMES/TEXTURE1 when available
+        base_candidates: list[Path] = []
+        if base_iwad_path:
+            base_candidates.append(Path(base_iwad_path))
+        for bp in _FALLBACK_IWADS.get(game, _FALLBACK_IWADS["doom2"]):
+            cp = Path(bp)
+            if cp not in base_candidates:
+                base_candidates.append(cp)
+        for bp in base_candidates:
+            if not bp.is_file():
+                continue
+            try:
+                _ident, blumps = read_wad_directory(bp.read_bytes())
+            except Exception:
+                continue
+            for lname, payload in blumps:
+                if lname == "PNAMES" and not base_pnames:
+                    base_pnames = _parse_pnames_list(payload)
+                elif lname == "TEXTURE1" and not base_tex_entries:
+                    for tname, raw_e, _pi in _parse_texture_lump_entries(payload):
+                        base_tex_entries.append((tname, raw_e))
+                        base_tex_names.add(tname)
+            if base_pnames and base_tex_entries:
+                break
+
+        pname_to_idx: dict[str, int] = {nm: i for i, nm in enumerate(base_pnames)}
+        merged_pnames = list(base_pnames)
+        merged_textures = list(base_tex_entries)
+        added_patches: list[tuple[str, bytes]] = []
+        seen_added_patches: set[str] = set()
+
+        for tname in sorted(ext_textures.keys()):
+            if tname in base_tex_names:
+                continue
+            raw_entry, p_list = ext_textures[tname]
+            buf = bytearray(raw_entry)
+            for pi, pname in enumerate(p_list):
+                new_idx = pname_to_idx.get(pname)
+                if new_idx is None:
+                    new_idx = len(merged_pnames)
+                    merged_pnames.append(pname)
+                    pname_to_idx[pname] = new_idx
+                struct.pack_into("<h", buf, 22 + pi * 10 + 4, new_idx)
+                if pname in ext_patches and pname not in seen_added_patches:
+                    seen_added_patches.add(pname)
+                    added_patches.append((pname, ext_patches[pname]))
+            merged_textures.append((tname, bytes(buf)))
+            base_tex_names.add(tname)
+
+        if added_patches or len(merged_textures) > len(base_tex_entries):
+            out_lumps.append(("PNAMES", _build_pnames_lump(merged_pnames)))
+            out_lumps.append(("TEXTURE1", _build_texture1_lump(merged_textures)))
+            if added_patches:
+                out_lumps.append(("PP_START", b""))
+                out_lumps.extend(added_patches)
+                out_lumps.append(("PP_END", b""))
+
+    if ext_flats:
+        out_lumps.append(("FF_START", b""))
+        for fname in sorted(ext_flats.keys()):
+            out_lumps.append((fname, ext_flats[fname]))
+        out_lumps.append(("F_END", b""))
+
+    return out_lumps

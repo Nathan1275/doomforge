@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import gc
 import math
 import queue
 import random
@@ -29,6 +30,7 @@ from .config import (
     HEALTH_BALANCES,
     LAYOUT_STYLES,
     LIGHTING_MOODS,
+    MAP_FORMATS,
     MAP_SIZES,
     MONSTER_DENSITIES,
     MONSTER_TIERS,
@@ -47,6 +49,7 @@ from .campaign import CampaignSettings
 from .campaign_editor import CampaignEditorDialog
 from .diagnostics import compute_balance_autofix
 from .diagnostics_dialog import GRADE_COLORS, PlayabilityDiagnosticsDialog
+from .fps_view import FpsCamera, draw_fps_canvas, init_fps_camera, render_fps_png, step_fps_camera
 from .generator import GeneratedMap, GeneratedWad, generate_wad
 from .iso_view import _shade_hex, draw_iso_canvas, hit_test_iso, render_iso_png, sample_quad_bezier
 from .launcher import (
@@ -82,9 +85,9 @@ from .themes import (
     theme_from_dict,
     theme_to_dict,
 )
-from .things_catalog import get_thing_def
+from .things_catalog import THING_DEFS, get_thing_def
 from .tooltips import attach_notebook_tooltips, attach_tooltip
-from .validator import ValidationReport, validate_wad
+from .validator import ValidationReport, validate_wad, verify_walkability
 
 # Dark Doom-inspired studio palette
 BG_ROOT = "#111318"
@@ -205,7 +208,7 @@ class DoomForgeApp:
         self._prefab_lib_win: PrefabLibraryDialog | None = None
         self._room_reroll_counter: int = 0
 
-        # Viewport pan/zoom & Iso 3D state
+        # Viewport pan/zoom, Iso 3D & FPS state
         self._view_mode: str = "2d"
         self._iso_angle: float = 35.0
         self._iso_cutaway_var = tk.BooleanVar(value=True)
@@ -213,6 +216,8 @@ class DoomForgeApp:
         self._iso_pan_x: float = 0.0
         self._iso_pan_y: float = 0.0
         self._iso_hit_polys: list[tuple[str, Any, list[tuple[float, float]]]] = []
+        self._fps_cam: FpsCamera | None = None
+        self._fps_drag_last: tuple[int, int] | None = None
         self._zoom: float = 0.25
         self._pan_x: float = 0.0
         self._pan_y: float = 0.0
@@ -222,7 +227,18 @@ class DoomForgeApp:
         self._edit_mode_btns: dict[str, ttk.Button] = {}
         self._link_src_room_id: int | None = None
         self._move_drag: dict[str, Any] | None = None
-        self._edit_hint_var = tk.StringVar(value="Click to inspect • Drag bg to pan")
+        self._resize_drag: dict[str, Any] | None = None
+        self._thing_drag: dict[str, Any] | None = None
+        self._room_clipboard: dict[str, Any] | None = None
+        self._thing_brush_choices: list[tuple[int, str]] = [
+            (td.type_id, f"{td.type_id} — {td.name}")
+            for td in THING_DEFS
+            if td.category in ("monster", "weapon", "ammo", "health", "armor", "powerup", "hazard", "decor")
+        ]
+        default_brush = next((lbl for tid, lbl in self._thing_brush_choices if tid == 3001), self._thing_brush_choices[0][1])
+        self._thing_brush_var = tk.StringVar(value=default_brush)
+        self._walkability_var = tk.StringVar(value="")
+        self._edit_hint_var = tk.StringVar(value="Click inspect")
 
         # Tk Variables bound to MapConfig
         self._vars: dict[str, tk.Variable] = {}
@@ -302,6 +318,10 @@ class DoomForgeApp:
         self.root.bind("<Control-y>", self._on_redo_key)
         self.root.bind("<Control-Y>", self._on_redo_key)
         self.root.bind("<Control-Shift-Z>", self._on_redo_key)
+        self.root.bind("<Control-c>", self._on_copy_room_key)
+        self.root.bind("<Control-C>", self._on_copy_room_key)
+        self.root.bind("<Control-v>", self._on_paste_room_key)
+        self.root.bind("<Control-V>", self._on_paste_room_key)
         self._poll_results()
 
         if auto_generate:
@@ -572,6 +592,13 @@ class DoomForgeApp:
             "include_dm_starts": tk.BooleanVar(value=self.config.include_dm_starts),
             "progressive_difficulty": tk.BooleanVar(value=self.config.progressive_difficulty),
             "allow_cyber_spider": tk.BooleanVar(value=self.config.allow_cyber_spider),
+            "map_format": tk.StringVar(value=self.config.map_format),
+            "include_boom_conveyors": tk.BooleanVar(value=self.config.include_boom_conveyors),
+            "include_boom_translucent": tk.BooleanVar(value=self.config.include_boom_translucent),
+            "include_boom_silent_tp": tk.BooleanVar(value=self.config.include_boom_silent_tp),
+            "include_boom_voodoo": tk.BooleanVar(value=self.config.include_boom_voodoo),
+            "bundle_title_graphics": tk.BooleanVar(value=self.config.bundle_title_graphics),
+            "bundle_music": tk.BooleanVar(value=self.config.bundle_music),
         }
 
     def _sync_embedded_assets(self, cfg: MapConfig) -> None:
@@ -631,6 +658,9 @@ class DoomForgeApp:
         d["deleted_room_ids"] = list(self.config.deleted_room_ids)
         d["custom_edges"] = list(self.config.custom_edges)
         d["deleted_edges"] = list(self.config.deleted_edges)
+        d["custom_things"] = copy.deepcopy(self.config.custom_things)
+        d["deleted_things"] = copy.deepcopy(self.config.deleted_things)
+        d["bundle_external_textures"] = self.config.bundle_external_textures
         d["extra_map_overrides"] = {
             str(mk): {
                 "rooms": {str(rk): rv.to_dict() for rk, rv in mv.get("rooms", {}).items()},
@@ -639,6 +669,8 @@ class DoomForgeApp:
                 "deleted_room_ids": list(mv.get("deleted_room_ids", [])),
                 "custom_edges": list(mv.get("custom_edges", [])),
                 "deleted_edges": list(mv.get("deleted_edges", [])),
+                "custom_things": copy.deepcopy(mv.get("custom_things", [])),
+                "deleted_things": copy.deepcopy(mv.get("deleted_things", [])),
             }
             for mk, mv in self.config.extra_map_overrides.items()
         }
@@ -669,7 +701,14 @@ class DoomForgeApp:
         r_ov = self.config.get_room_overrides(self.active_map_index)
         e_ov = self.config.get_edge_overrides(self.active_map_index)
         bp = self.config.get_blueprint_edits(self.active_map_index)
-        bp_cnt = len(bp["custom_rooms"]) + len(bp["deleted_room_ids"]) + len(bp["custom_edges"]) + len(bp["deleted_edges"])
+        bp_cnt = (
+            len(bp["custom_rooms"])
+            + len(bp["deleted_room_ids"])
+            + len(bp["custom_edges"])
+            + len(bp["deleted_edges"])
+            + len(bp.get("custom_things", ()))
+            + len(bp.get("deleted_things", ()))
+        )
         pinned = sum(1 for ov in r_ov.values() if ov.pinned)
         edited = len(r_ov) + len(e_ov) + bp_cnt
         nr, ne = len(r_ov), len(e_ov)
@@ -942,8 +981,15 @@ class DoomForgeApp:
         self._rot_left_btn.pack(side="right", padx=1)
         attach_tooltip(self._rot_left_btn, "rot_left")
 
+        self._fps_btn = ttk.Button(
+            vbar_top, text="FPS", style="Header.TButton",
+            command=lambda: self.set_view_mode("fps"),
+        )
+        self._fps_btn.pack(side="right", padx=1)
+        attach_tooltip(self._fps_btn, "view_fps")
+
         self._iso_btn = ttk.Button(
-            vbar_top, text="Iso 3D", style="Header.TButton",
+            vbar_top, text="Iso", style="Header.TButton",
             command=lambda: self.set_view_mode("iso"),
         )
         self._iso_btn.pack(side="right", padx=1)
@@ -1021,15 +1067,17 @@ class DoomForgeApp:
         seeds_btn.pack(side="right", padx=1)
         attach_tooltip(seeds_btn, "seed_browser_btn")
 
-        # Row 3: Interactive Blueprint Edit Mode bar (dedicated row keeps rows 1 & 2 unclipped at 1200x720)
+        # Row 3: Interactive Blueprint Edit Mode bar (compact labels keep all 3 rows unclipped at 1200x720)
         self._vbar_edit = ttk.Frame(vbar, style="Header.TFrame")
         self._vbar_edit.pack(side="top", fill="x", pady=(2, 0))
-        ttk.Label(self._vbar_edit, text="Edit:", style="Bar.TLabel").pack(side="left", padx=(0, 3))
+        ttk.Label(self._vbar_edit, text="Edit:", style="Bar.TLabel").pack(side="left", padx=(0, 2))
         for mk, lbl, tkey in (
             ("select", "Select", "edit_select"),
             ("move", "Move", "edit_move"),
-            ("add_room", "+ Room", "edit_add_room"),
+            ("resize", "Resize", "edit_resize"),
+            ("add_room", "+Room", "edit_add_room"),
             ("link", "Link", "edit_link"),
+            ("thing", "Thing", "edit_thing"),
         ):
             eb = ttk.Button(
                 self._vbar_edit,
@@ -1040,8 +1088,8 @@ class DoomForgeApp:
             eb.pack(side="left", padx=1)
             attach_tooltip(eb, tkey)
             self._edit_mode_btns[mk] = eb
-        rst_btn = ttk.Button(self._vbar_edit, text="Reset Edits", style="Header.TButton", command=self.reset_blueprint_edits)
-        rst_btn.pack(side="left", padx=(4, 4))
+        rst_btn = ttk.Button(self._vbar_edit, text="Reset", style="Header.TButton", command=self.reset_blueprint_edits)
+        rst_btn.pack(side="left", padx=(3, 2))
         attach_tooltip(rst_btn, "edit_reset")
         ttk.Label(self._vbar_edit, textvariable=self._edit_hint_var, style="Bar.TLabel").pack(side="right", padx=(2, 2))
 
@@ -1062,10 +1110,18 @@ class DoomForgeApp:
         self.canvas.bind("<Button-3>", self._on_canvas_right_click)
         self.canvas.bind("<Motion>", self._on_canvas_hover)
         self.canvas.bind("<MouseWheel>", self._on_canvas_zoom)
-        self.canvas.bind("<Button-4>", lambda e: self._zoom_at(e.x, e.y, 1.18))
-        self.canvas.bind("<Button-5>", lambda e: self._zoom_at(e.x, e.y, 1.0 / 1.18))
-        self.canvas.bind("<Key-q>", lambda _e: self._rotate_iso(-15.0))
-        self.canvas.bind("<Key-e>", lambda _e: self._rotate_iso(15.0))
+        self.canvas.bind("<Button-4>", lambda e: self._on_wheel_linux(e, 1))
+        self.canvas.bind("<Button-5>", lambda e: self._on_wheel_linux(e, -1))
+        self.canvas.bind("<Key-q>", lambda _e: self._on_viewport_key("q"))
+        self.canvas.bind("<Key-e>", lambda _e: self._on_viewport_key("e"))
+        self.canvas.bind("<Key-w>", lambda _e: self._on_viewport_key("w"))
+        self.canvas.bind("<Key-s>", lambda _e: self._on_viewport_key("s"))
+        self.canvas.bind("<Key-a>", lambda _e: self._on_viewport_key("a"))
+        self.canvas.bind("<Key-d>", lambda _e: self._on_viewport_key("d"))
+        self.canvas.bind("<Up>", lambda _e: self._on_viewport_key("w"))
+        self.canvas.bind("<Down>", lambda _e: self._on_viewport_key("s"))
+        self.canvas.bind("<Left>", lambda _e: self._on_viewport_key("q"))
+        self.canvas.bind("<Right>", lambda _e: self._on_viewport_key("e"))
 
         # Bottom Status + Validation Badge Bar
         tk.Frame(self.root, height=1, bg=BORDER).pack(side="bottom", fill="x")
@@ -1280,8 +1336,11 @@ class DoomForgeApp:
         )
         cr += 1
         cb_btn = ttk.Button(c1, text="Campaign Builder…", style="Dark.TButton", command=self._on_open_campaign_editor)
-        cb_btn.grid(row=cr, column=0, columnspan=2, sticky="ew", pady=(2, 2))
+        cb_btn.grid(row=cr, column=0, columnspan=2, sticky="ew", pady=(2, 4))
         attach_tooltip(cb_btn, "campaign_btn")
+        cr += 1
+        cr = self._add_check(c1, "Bundle Title & Level Graphics", "bundle_title_graphics", cr)
+        cr = self._add_check(c1, "Bundle Procedural MIDI Music", "bundle_music", cr)
 
         # Card 2: Layout & Style
         c2, r = self._make_card(f, "Layout & Style", r)
@@ -1388,6 +1447,14 @@ class DoomForgeApp:
         f.columnconfigure(0, weight=1)
         r = 0
 
+        c0, r = self._make_card(f, "Format & Boom/MBF21", r)
+        cr = 1
+        _, cr = self._add_combo(c0, "Map Format", "map_format", MAP_FORMATS, cr)
+        cr = self._add_check(c0, "Conveyor Belts (253)", "include_boom_conveyors", cr)
+        cr = self._add_check(c0, "Translucent Glass Windows (260)", "include_boom_translucent", cr)
+        cr = self._add_check(c0, "Silent Teleporters (208)", "include_boom_silent_tp", cr)
+        cr = self._add_check(c0, "Voodoo-Doll Scripted Ambushes", "include_boom_voodoo", cr)
+
         c1, r = self._make_card(f, "Traversal & Locks", r)
         cr = 1
         cr = self._add_check(c1, "Corridor Lifts / Elevators", "include_lifts", cr)
@@ -1420,7 +1487,7 @@ class DoomForgeApp:
 
         ttk.Label(
             f,
-            text="All mechanics use universal Doom I & II specials\nand are strictly verified for solvability.",
+            text="Vanilla uses universal Doom I & II specials.\nBoom/MBF21 unlock conveyors, 242 water, 260 glass & voodoo scripts.",
             style="Muted.TLabel",
             justify="left",
         ).grid(row=r, column=0, sticky="w", padx=10, pady=(8, 12))
@@ -1544,6 +1611,35 @@ class DoomForgeApp:
             ov_card, textvariable=self._overview_var, style="CardMuted.TLabel",
             font=(self.mono_font, 8), justify="left", wraplength=225,
         ).pack(anchor="w")
+        vw_btn = ttk.Button(
+            ov_card, text="Verify Walkability", style="Dark.TButton",
+            command=self._on_verify_walkability,
+        )
+        vw_btn.pack(fill="x", pady=(6, 2))
+        attach_tooltip(vw_btn, "verify_walk_btn")
+        ttk.Label(
+            ov_card, textvariable=self._walkability_var, style="CardMuted.TLabel",
+            font=(self.mono_font, 7), justify="left", wraplength=225,
+        ).pack(anchor="w")
+
+        tb_outer = tk.Frame(self._insp_empty_frame, bg=BORDER)
+        tb_outer.pack(fill="x", pady=(0, 10))
+        tb_card = ttk.Frame(tb_outer, style="Card.TFrame", padding=(9, 8))
+        tb_card.pack(fill="x", padx=1, pady=1)
+        ttk.Label(tb_card, text="THING BRUSH", style="CardTitle.TLabel").pack(anchor="w", pady=(0, 4))
+        tb_cb = ttk.Combobox(
+            tb_card, textvariable=self._thing_brush_var,
+            values=[lbl for _tid, lbl in self._thing_brush_choices],
+            state="readonly", width=22,
+        )
+        tb_cb.pack(fill="x", pady=(0, 3))
+        attach_tooltip(tb_cb, "thing_palette")
+        tb_btn = ttk.Button(
+            tb_card, text="Activate Thing Brush", style="Header.TButton",
+            command=lambda: self.set_edit_mode("thing"),
+        )
+        tb_btn.pack(fill="x")
+        attach_tooltip(tb_btn, "edit_thing")
 
         ttk.Label(
             self._insp_empty_frame,
@@ -1554,18 +1650,14 @@ class DoomForgeApp:
         ttk.Label(
             self._insp_empty_frame,
             text=(
-                "Click any room, archway, foyer, or corridor on the map to customize:\n\n"
-                "• Archetype / Setpiece\n"
-                "• Theme & Custom Themes\n"
-                "• Floor height & ceiling delta\n"
-                "• Lighting & monster scale\n"
-                "• Outdoor sky, pillars, octagon\n\n"
-                "Pin rooms to keep them locked on 'Re-roll'. Right-click for quick actions."
+                "Click any room, archway, foyer, or corridor to inspect.\n\n"
+                "Edit bar: Move, Resize (SE corner), +Room, Link, or Thing Brush.\n"
+                "Ctrl+C / Ctrl+V copies & pastes rooms. Right-click for quick actions."
             ),
             style="Muted.TLabel",
             justify="left",
             wraplength=240,
-        ).pack(anchor="w", pady=(0, 12))
+        ).pack(anchor="w", pady=(0, 10))
         clr_empty = ttk.Button(
             self._insp_empty_frame,
             text="Clear All Edits",
@@ -1761,6 +1853,19 @@ class DoomForgeApp:
         b_rr = ttk.Button(btn_wrap, text="Re-roll This Room", style="Accent.TButton", command=lambda: self._reroll_single_room(self.selected_room_id))
         b_rr.pack(fill="x", pady=2)
         attach_tooltip(b_rr, "insp_reroll")
+        b_fps = ttk.Button(btn_wrap, text="FPS Here", style="Dark.TButton", command=lambda: self._fps_jump_to_room(self.selected_room_id))
+        b_fps.pack(fill="x", pady=2)
+        attach_tooltip(b_fps, "view_fps")
+        cp_row = ttk.Frame(btn_wrap, style="Panel.TFrame")
+        cp_row.pack(fill="x", pady=2)
+        cp_row.columnconfigure(0, weight=1)
+        cp_row.columnconfigure(1, weight=1)
+        b_cp = ttk.Button(cp_row, text="Copy Room", style="Dark.TButton", command=lambda: self.copy_room_by_id(self.selected_room_id))
+        b_cp.grid(row=0, column=0, sticky="ew", padx=(0, 2))
+        attach_tooltip(b_cp, "insp_copy_room")
+        b_ps = ttk.Button(cp_row, text="Paste Room", style="Dark.TButton", command=lambda: self.paste_room_at())
+        b_ps.grid(row=0, column=1, sticky="ew", padx=(2, 0))
+        attach_tooltip(b_ps, "insp_paste_room")
         b_rs = ttk.Button(btn_wrap, text="Reset Room", style="Dark.TButton", command=lambda: self._reset_single_room(self.selected_room_id))
         b_rs.pack(fill="x", pady=2)
         attach_tooltip(b_rs, "insp_reset")
@@ -2314,30 +2419,212 @@ class DoomForgeApp:
 
     # ------------------------------------------------------------------ Interactive Blueprint Editing
     def set_edit_mode(self, mode: str) -> None:
-        if mode not in ("select", "move", "add_room", "link"):
+        if mode not in ("select", "move", "resize", "add_room", "link", "thing"):
             return
         self._edit_mode_var.set(mode)
         self._link_src_room_id = None
         self._move_drag = None
+        self._resize_drag = None
+        self._thing_drag = None
         if hasattr(self, "canvas"):
             self.canvas.delete("move_ghost")
             cursor_map = {
                 "select": "crosshair",
                 "move": "fleur",
+                "resize": "sizing",
                 "add_room": "plus",
                 "link": "hand2",
+                "thing": "dotbox",
             }
             self.canvas.configure(cursor=cursor_map[mode])
         for mk, btn in self._edit_mode_btns.items():
             btn.configure(style="HeaderActive.TButton" if mk == mode else "Header.TButton")
         hints = {
-            "select": "Click to inspect • Drag bg to pan",
-            "move": "Drag room (64u snap)",
-            "add_room": "Click empty space to add",
-            "link": "Click 2 rooms or corridor",
+            "select": "Click inspect",
+            "move": "Drag room",
+            "resize": "Drag SE corner",
+            "add_room": "Click empty",
+            "link": "Click 2 rooms",
+            "thing": "Click place Thing",
         }
         self._edit_hint_var.set(hints[mode])
         self._redraw_map()
+
+    def resize_room_to(self, room_id: int, new_w_cells: int, new_h_cells: int) -> bool:
+        rm = self._room_by_id(room_id)
+        if rm is None or rm.role == "secret":
+            return False
+        nw = (max(8, min(30, int(new_w_cells))) // 2) * 2
+        nh = (max(8, min(30, int(new_h_cells))) // 2) * 2
+        if nw == rm.width_cells and nh == rm.height_cells:
+            return False
+        self._push_undo_snapshot()
+        ov = self._ensure_override(room_id)
+        ov.width_cells = nw
+        ov.height_cells = nh
+        ov.normalize()
+        # Keep custom_rooms record in sync if this is a user-created room
+        bp_rooms = (
+            self.config.custom_rooms
+            if self.active_map_index == 0
+            else self.config.extra_map_overrides.get(self.active_map_index, {}).get("custom_rooms", [])
+        )
+        for cr in bp_rooms:
+            if int(cr.get("room_id", -1)) == int(room_id):
+                cr["width_cells"] = nw
+                cr["height_cells"] = nh
+                break
+        self._preserve_camera = True
+        self.preset_var.set("Custom")
+        self._update_counts_label()
+        self.status_var.set(f"Resized room #{room_id} to {nw * 32}x{nh * 32}u ({nw}x{nh} cells).")
+        self.trigger_generate(immediate=True)
+        return True
+
+    def copy_room_by_id(self, room_id: int | None) -> bool:
+        rm = self._room_by_id(room_id)
+        if rm is None or rm.role == "secret":
+            self.status_var.set("Select a non-secret room to copy.")
+            return False
+        safe_role = rm.role if rm.role not in PROTECTED_ROOM_ROLES else "standard"
+        self._room_clipboard = {
+            "width_cells": int(rm.width_cells),
+            "height_cells": int(rm.height_cells),
+            "role": safe_role,
+            "theme_name": rm.theme_name,
+            "floor_h": int(rm.floor_h),
+            "ceil_delta": max(128, int(rm.ceil_h - rm.floor_h)),
+            "light": int(rm.light),
+            "is_outdoor": bool(rm.is_outdoor),
+            "has_pillars": bool(rm.has_pillars),
+            "is_octagon": bool(rm.is_octagon),
+            "name": f"{rm.name} Copy",
+            "src_gx0": int(rm.gx0),
+            "src_gy0": int(rm.gy0),
+        }
+        self.status_var.set(f"Copied room #{rm.room_id} ({rm.name}) to Blueprint clipboard.")
+        return True
+
+    def paste_room_at(self, gx0: int | None = None, gy0: int | None = None) -> int | None:
+        clip = self._room_clipboard
+        if not clip:
+            self.status_var.set("Blueprint clipboard is empty — copy a room first (Ctrl+C).")
+            return None
+        if gx0 is None or gy0 is None:
+            ref_rm = self._room_by_id(self.selected_room_id)
+            if ref_rm is not None:
+                gx0 = ref_rm.gx1 + 4
+                gy0 = ref_rm.gy0
+            else:
+                gm = self._active_map()
+                if gm and gm.map_data.rooms:
+                    gx0 = max(r.gx1 for r in gm.map_data.rooms) + 4
+                    gy0 = min(r.gy0 for r in gm.map_data.rooms)
+                else:
+                    gx0 = clip["src_gx0"] + clip["width_cells"] + 4
+                    gy0 = clip["src_gy0"]
+        self._push_undo_snapshot()
+        entry = self.config.add_custom_room(
+            self.active_map_index,
+            gx0=int(gx0),
+            gy0=int(gy0),
+            width_cells=int(clip["width_cells"]),
+            height_cells=int(clip["height_cells"]),
+            name=str(clip["name"]),
+            role=str(clip["role"]),
+        )
+        new_id = int(entry["room_id"])
+        ov = self._ensure_override(new_id)
+        ov.theme_name = str(clip["theme_name"])
+        ov.floor_h = int(clip["floor_h"])
+        ov.ceil_delta = int(clip["ceil_delta"])
+        ov.light = int(clip["light"])
+        ov.is_outdoor = bool(clip["is_outdoor"])
+        ov.has_pillars = bool(clip["has_pillars"])
+        ov.is_octagon = bool(clip["is_octagon"])
+        ov.normalize()
+        self.selected_room_id = new_id
+        self.selected_edge_key = None
+        self._preserve_camera = True
+        self.preset_var.set("Custom")
+        self._update_counts_label()
+        self.status_var.set(f"Pasted room #{new_id} at ({entry['gx0'] * 32}, {entry['gy0'] * 32}).")
+        self.trigger_generate(immediate=True)
+        return new_id
+
+    def _focus_in_text_widget(self) -> bool:
+        w = self.root.focus_get()
+        if w is None:
+            return False
+        cls = w.winfo_class()
+        return cls in ("Entry", "TEntry", "Text", "Spinbox", "TSpinbox", "TCombobox")
+
+    def _on_copy_room_key(self, _evt: Any = None) -> None:
+        if self._focus_in_text_widget():
+            return
+        self.copy_room_by_id(self.selected_room_id)
+
+    def _on_paste_room_key(self, _evt: Any = None) -> None:
+        if self._focus_in_text_widget():
+            return
+        self.paste_room_at()
+
+    def _selected_brush_type_id(self) -> int:
+        raw = self._thing_brush_var.get().strip()
+        head = raw.split(" ", 1)[0].split("—", 1)[0].strip()
+        try:
+            return int(head)
+        except ValueError:
+            return 3001
+
+    def place_custom_thing_at(self, wx: float, wy: float, type_id: int | None = None) -> dict[str, Any] | None:
+        tid = int(type_id) if type_id is not None else self._selected_brush_type_id()
+        ix, iy = int(round(wx)), int(round(wy))
+        self._push_undo_snapshot()
+        entry = self.config.add_custom_thing(self.active_map_index, ix, iy, tid)
+        self._preserve_camera = True
+        self.preset_var.set("Custom")
+        self._update_counts_label()
+        tdef = get_thing_def(tid)
+        tname = tdef.name if tdef else f"Thing {tid}"
+        self.status_var.set(f"Placed {tname} (#{entry['id']}) at ({ix}, {iy}).")
+        self.trigger_generate(immediate=True)
+        return entry
+
+    def move_custom_thing_to(self, thing_id: int, wx: float, wy: float) -> bool:
+        ix, iy = int(round(wx)), int(round(wy))
+        self._push_undo_snapshot()
+        ok = self.config.move_custom_thing(self.active_map_index, thing_id, ix, iy)
+        if not ok:
+            return False
+        self._preserve_camera = True
+        self.preset_var.set("Custom")
+        self._update_counts_label()
+        self.status_var.set(f"Moved custom Thing #{thing_id} to ({ix}, {iy}).")
+        self.trigger_generate(immediate=True)
+        return True
+
+    def delete_thing_at(self, wx: float, wy: float, type_id: int) -> bool:
+        self._push_undo_snapshot()
+        ok = self.config.delete_thing_at(self.active_map_index, int(round(wx)), int(round(wy)), int(type_id))
+        if not ok:
+            return False
+        self._preserve_camera = True
+        self.preset_var.set("Custom")
+        self._update_counts_label()
+        tdef = get_thing_def(int(type_id))
+        self.status_var.set(f"Deleted {tdef.name if tdef else f'Thing {type_id}'}.")
+        self.trigger_generate(immediate=True)
+        return True
+
+    def _on_verify_walkability(self) -> Any:
+        if not self.current_wad or not self.current_wad.wad_bytes:
+            self._walkability_var.set("Generate a map first.")
+            return None
+        rep = verify_walkability(self.current_wad.wad_bytes, game=self.config.game)
+        self._walkability_var.set(rep.summary())
+        self.status_var.set(rep.summary())
+        return rep
 
     def move_room_to(self, room_id: int, gx0: int, gy0: int) -> bool:
         rm = self._room_by_id(room_id)
@@ -2433,38 +2720,99 @@ class DoomForgeApp:
         self.config.clear_blueprint_edits(self.active_map_index)
         self._link_src_room_id = None
         self._move_drag = None
+        self._resize_drag = None
+        self._thing_drag = None
         self._preserve_camera = True
         self._update_counts_label()
         self._populate_inspector()
-        self.status_var.set("Cleared blueprint moves, custom rooms, deletions, and custom links.")
+        self.status_var.set("Cleared blueprint moves, custom rooms, deletions, Things, and custom links.")
         self.trigger_generate(immediate=True)
 
     # ------------------------------------------------------------------ View Mode & Studio Dialogs
     def _update_view_buttons(self) -> None:
         if not hasattr(self, "_2d_btn"):
             return
-        is_iso = self._view_mode == "iso"
-        self._2d_btn.configure(style="Header.TButton" if is_iso else "HeaderActive.TButton")
-        self._iso_btn.configure(style="HeaderActive.TButton" if is_iso else "Header.TButton")
-        st = "normal" if is_iso else "disabled"
+        vm = self._view_mode
+        self._2d_btn.configure(style="HeaderActive.TButton" if vm == "2d" else "Header.TButton")
+        self._iso_btn.configure(style="HeaderActive.TButton" if vm == "iso" else "Header.TButton")
+        if hasattr(self, "_fps_btn"):
+            self._fps_btn.configure(style="HeaderActive.TButton" if vm == "fps" else "Header.TButton")
+        st = "normal" if vm == "iso" else "disabled"
         self._rot_left_btn.configure(state=st)
         self._rot_right_btn.configure(state=st)
         self._cutaway_chk.configure(state=st)
 
     def set_view_mode(self, mode: str) -> None:
-        if mode not in ("2d", "iso"):
+        if mode not in ("2d", "iso", "fps"):
             return
         self._view_mode = mode
-        if mode == "iso" and self._edit_mode_var.get() != "select":
+        if mode in ("iso", "fps") and self._edit_mode_var.get() != "select":
             self.set_edit_mode("select")
+        if mode == "fps":
+            gm = self._active_map()
+            if gm is not None and self._fps_cam is None:
+                self._fps_cam = init_fps_camera(gm.map_data)
+            self._update_view_buttons()
+            if hasattr(self, "canvas"):
+                self.canvas.focus_set()
+                self.canvas.configure(cursor="crosshair")
+            self._redraw_map()
+            return
         self._update_view_buttons()
         self.fit_view()
+
+    def _fps_jump_to_room(self, room_id: int | None) -> None:
+        gm = self._active_map()
+        rm = self._room_by_id(room_id)
+        if gm is None or rm is None:
+            return
+        self._fps_cam = init_fps_camera(gm.map_data, pos=(rm.cx, rm.cy))
+        self.set_view_mode("fps")
+        self.status_var.set(f"FPS preview jumped to Room #{rm.room_id} ({rm.name}).")
 
     def _rotate_iso(self, delta_deg: float) -> None:
         if self._view_mode != "iso":
             return
         self._iso_angle = (self._iso_angle + delta_deg) % 360.0
         self._redraw_map()
+
+    def _on_viewport_key(self, key: str) -> None:
+        if self._view_mode == "iso":
+            if key == "q":
+                self._rotate_iso(-15.0)
+            elif key == "e":
+                self._rotate_iso(15.0)
+            return
+        if self._view_mode == "fps":
+            gm = self._active_map()
+            if gm is None:
+                return
+            if self._fps_cam is None:
+                self._fps_cam = init_fps_camera(gm.map_data)
+            if key == "w":
+                step_fps_camera(gm.map_data, self._fps_cam, forward=32.0)
+            elif key == "s":
+                step_fps_camera(gm.map_data, self._fps_cam, forward=-32.0)
+            elif key == "a":
+                step_fps_camera(gm.map_data, self._fps_cam, strafe=-28.0)
+            elif key == "d":
+                step_fps_camera(gm.map_data, self._fps_cam, strafe=28.0)
+            elif key == "q":
+                step_fps_camera(gm.map_data, self._fps_cam, yaw_deg=12.0)
+            elif key == "e":
+                step_fps_camera(gm.map_data, self._fps_cam, yaw_deg=-12.0)
+            self._redraw_map()
+
+    def _on_wheel_linux(self, evt: Any, direction: int) -> None:
+        if self._view_mode == "fps":
+            gm = self._active_map()
+            if gm is not None:
+                if self._fps_cam is None:
+                    self._fps_cam = init_fps_camera(gm.map_data)
+                step_fps_camera(gm.map_data, self._fps_cam, forward=28.0 * direction)
+                self._redraw_map()
+            return
+        self._zoom_at(evt.x, evt.y, 1.18 if direction > 0 else 1.0 / 1.18)
 
     # ------------------------------------------------------------------ Actions
     def _on_preset_selected(self, _e: Any = None) -> None:
@@ -2571,6 +2919,12 @@ class DoomForgeApp:
         def _apply_camp(camp: CampaignSettings, map_count: int) -> None:
             self.config.campaign = camp.copy()
             self._vars["map_count"].set(map_count)
+            win = self._campaign_editor_win
+            if win is not None:
+                if hasattr(win, "bundle_title_graphics"):
+                    self._vars["bundle_title_graphics"].set(bool(win.bundle_title_graphics))
+                if hasattr(win, "bundle_music"):
+                    self._vars["bundle_music"].set(bool(win.bundle_music))
             self._update_campaign_status()
             self._preserve_camera = False
             self.preset_var.set("Custom")
@@ -2742,11 +3096,12 @@ class DoomForgeApp:
         def worker() -> None:
             try:
                 gen = generate_wad(cfg)
-                rep = validate_wad(gen.wad_bytes, game=cfg.game)
+                rep = validate_wad(gen.wad_bytes, game=cfg.game, map_format=cfg.map_format)
                 self._result_queue.put((job_id, gen, rep, None))
             except Exception as exc:
                 self._result_queue.put((job_id, None, None, str(exc)))
 
+        gc.collect()
         threading.Thread(target=worker, daemon=True).start()
 
     def _poll_results(self) -> None:
@@ -2777,6 +3132,8 @@ class DoomForgeApp:
                         self._preserve_camera = False
                         self._redraw_map()
                     else:
+                        self._fps_cam = None
+                        self._walkability_var.set("")
                         self.fit_view()
         except queue.Empty:
             pass
@@ -2821,6 +3178,8 @@ class DoomForgeApp:
         self.warp_var.set(idx + 1)
         self.selected_room_id = None
         self.selected_edge_key = None
+        self._fps_cam = None
+        self._walkability_var.set("")
         self._rebuild_map_switcher()
         self._update_status_badge()
         self._populate_inspector()
@@ -3040,7 +3399,49 @@ class DoomForgeApp:
         self._pan_y = (min_y + max_y) * 0.5
         self._redraw_map()
 
+    def _hit_custom_thing(self, wx: float, wy: float, tol_px: float = 20.0) -> dict[str, Any] | None:
+        bp = self.config.get_blueprint_edits(self.active_map_index)
+        tol_w = max(24.0, tol_px / max(0.05, self._zoom))
+        best: dict[str, Any] | None = None
+        best_d = tol_w * tol_w
+        for ct in bp.get("custom_things", ()):
+            dx = float(ct["x"]) - wx
+            dy = float(ct["y"]) - wy
+            d2 = dx * dx + dy * dy
+            if d2 <= best_d:
+                best_d = d2
+                best = ct
+        return best
+
+    def _hit_any_thing(self, wx: float, wy: float, tol_px: float = 24.0) -> Thing | None:
+        gm = self._active_map()
+        if not gm:
+            return None
+        bx0, by0, bx1, by1 = gm.map_data.bounds
+        tol_w = max(20.0, tol_px / max(0.05, self._zoom))
+        best: Thing | None = None
+        best_d = tol_w * tol_w
+        for th in gm.map_data.things:
+            if not (bx0 <= th.x <= bx1 and by0 <= th.y <= by1):
+                continue
+            dx = float(th.x) - wx
+            dy = float(th.y) - wy
+            d2 = dx * dx + dy * dy
+            if d2 <= best_d:
+                best_d = d2
+                best = th
+        return best
+
     def _on_pan_start(self, evt: Any) -> None:
+        if hasattr(self, "canvas"):
+            self.canvas.focus_set()
+        if self._view_mode == "fps":
+            gm = self._active_map()
+            if gm is not None and self._fps_cam is None:
+                self._fps_cam = init_fps_camera(gm.map_data)
+            self._fps_drag_last = (evt.x, evt.y)
+            self._drag_origin_px = (evt.x, evt.y)
+            return
         if self._view_mode == "iso":
             self._drag_start = (evt.x, evt.y, self._iso_pan_x, self._iso_pan_y)
             self._drag_origin_px = (evt.x, evt.y)
@@ -3064,11 +3465,67 @@ class DoomForgeApp:
                 self._drag_origin_px = (evt.x, evt.y)
                 self._drag_start = None
                 return
+        elif mode == "resize":
+            wx, wy = self._s2w(evt.x, evt.y)
+            gm = self._active_map()
+            target_rm: RoomMeta | None = None
+            if gm is not None:
+                # Prefer SE corner handle within 20px, else room interior
+                for r in gm.map_data.rooms:
+                    if r.role == "secret":
+                        continue
+                    hx, hy = self._w2s(r.x1, r.y0)
+                    if math.hypot(evt.x - hx, evt.y - hy) <= 20.0:
+                        target_rm = r
+                        break
+            if target_rm is None:
+                cand = self._room_at_world(wx, wy)
+                if cand is not None and cand.role != "secret":
+                    target_rm = cand
+            if target_rm is not None:
+                self._resize_drag = {
+                    "room_id": target_rm.room_id,
+                    "orig_gx0": target_rm.gx0,
+                    "orig_gy0": target_rm.gy0,
+                    "orig_w": target_rm.width_cells,
+                    "orig_h": target_rm.height_cells,
+                    "new_w": target_rm.width_cells,
+                    "new_h": target_rm.height_cells,
+                }
+                self._drag_origin_px = (evt.x, evt.y)
+                self._drag_start = None
+                return
+        elif mode == "thing":
+            wx, wy = self._s2w(evt.x, evt.y)
+            hit_ct = self._hit_custom_thing(wx, wy)
+            if hit_ct is not None:
+                self._thing_drag = {
+                    "id": int(hit_ct["id"]),
+                    "orig_x": int(hit_ct["x"]),
+                    "orig_y": int(hit_ct["y"]),
+                    "new_x": int(hit_ct["x"]),
+                    "new_y": int(hit_ct["y"]),
+                }
+                self._drag_origin_px = (evt.x, evt.y)
+                self._drag_start = None
+                return
         self._move_drag = None
+        self._resize_drag = None
+        self._thing_drag = None
         self._drag_start = (evt.x, evt.y, self._pan_x, self._pan_y)
         self._drag_origin_px = (evt.x, evt.y)
 
     def _on_pan_move(self, evt: Any) -> None:
+        if self._view_mode == "fps" and self._fps_drag_last is not None:
+            lx, ly = self._fps_drag_last
+            dx = evt.x - lx
+            dy = evt.y - ly
+            self._fps_drag_last = (evt.x, evt.y)
+            gm = self._active_map()
+            if gm is not None and self._fps_cam is not None:
+                step_fps_camera(gm.map_data, self._fps_cam, yaw_deg=-dx * 0.45, pitch_delta=-dy * 0.0025)
+                self._redraw_map()
+            return
         if self._move_drag is not None and self._view_mode == "2d":
             wx, wy = self._s2w(evt.x, evt.y)
             dx_cells = int(round((wx - self._move_drag["start_wx"]) / 64.0)) * 2
@@ -3090,6 +3547,43 @@ class DoomForgeApp:
                 f"Move Room #{self._move_drag['room_id']} → ({new_gx0 * 32}, {new_gy0 * 32})  •  Δ({dx_cells * 32:+d}, {dy_cells * 32:+d})"
             )
             return
+        if self._resize_drag is not None and self._view_mode == "2d":
+            wx, wy = self._s2w(evt.x, evt.y)
+            gx0 = self._resize_drag["orig_gx0"]
+            gy0 = self._resize_drag["orig_gy0"]
+            orig_h = self._resize_drag["orig_h"]
+            top_gy = gy0 + orig_h
+            raw_w = int(round((wx / 32.0 - gx0) / 2.0)) * 2
+            raw_h = int(round((top_gy - wy / 32.0) / 2.0)) * 2
+            nw = max(8, min(30, raw_w))
+            nh = max(8, min(30, raw_h))
+            self._resize_drag["new_w"] = nw
+            self._resize_drag["new_h"] = nh
+            self.canvas.delete("move_ghost")
+            sx0, sy1 = self._w2s(gx0 * 32, (gy0 + nh) * 32)
+            sx1, sy0 = self._w2s((gx0 + nw) * 32, gy0 * 32)
+            self.canvas.create_rectangle(
+                sx0, sy1, sx1, sy0,
+                fill="", outline="#ffd43b", width=2.5, dash=(6, 4), tags="move_ghost",
+            )
+            self.hover_var.set(
+                f"Resize Room #{self._resize_drag['room_id']} → {nw * 32}x{nh * 32}u ({nw}x{nh} cells)"
+            )
+            return
+        if self._thing_drag is not None and self._view_mode == "2d":
+            wx, wy = self._s2w(evt.x, evt.y)
+            nx = int(round(wx / 16.0)) * 16
+            ny = int(round(wy / 16.0)) * 16
+            self._thing_drag["new_x"] = nx
+            self._thing_drag["new_y"] = ny
+            self.canvas.delete("move_ghost")
+            sx, sy = self._w2s(nx, ny)
+            self.canvas.create_oval(
+                sx - 8, sy - 8, sx + 8, sy + 8,
+                fill="", outline="#ffd43b", width=2, dash=(4, 2), tags="move_ghost",
+            )
+            self.hover_var.set(f"Move Custom Thing #{self._thing_drag['id']} → ({nx}, {ny})")
+            return
         if not self._drag_start:
             return
         sx, sy, px, py = self._drag_start
@@ -3106,6 +3600,10 @@ class DoomForgeApp:
         self._redraw_map()
 
     def _on_canvas_release(self, evt: Any) -> None:
+        if self._view_mode == "fps":
+            self._fps_drag_last = None
+            self._drag_origin_px = None
+            return
         if self._move_drag is not None and self._view_mode == "2d":
             mdrag = self._move_drag
             self._move_drag = None
@@ -3117,6 +3615,27 @@ class DoomForgeApp:
                 return
             if origin is not None and math.hypot(evt.x - origin[0], evt.y - origin[1]) <= 4.0:
                 self.select_room(mdrag["room_id"])
+            return
+        if self._resize_drag is not None and self._view_mode == "2d":
+            rdrag = self._resize_drag
+            self._resize_drag = None
+            origin = self._drag_origin_px
+            self._drag_origin_px = None
+            self.canvas.delete("move_ghost")
+            if rdrag["new_w"] != rdrag["orig_w"] or rdrag["new_h"] != rdrag["orig_h"]:
+                self.resize_room_to(rdrag["room_id"], rdrag["new_w"], rdrag["new_h"])
+                return
+            if origin is not None and math.hypot(evt.x - origin[0], evt.y - origin[1]) <= 4.0:
+                self.select_room(rdrag["room_id"])
+            return
+        if self._thing_drag is not None and self._view_mode == "2d":
+            tdrag = self._thing_drag
+            self._thing_drag = None
+            self._drag_origin_px = None
+            self.canvas.delete("move_ghost")
+            if tdrag["new_x"] != tdrag["orig_x"] or tdrag["new_y"] != tdrag["orig_y"]:
+                self.move_custom_thing_to(tdrag["id"], tdrag["new_x"], tdrag["new_y"])
+                return
             return
 
         origin = self._drag_origin_px
@@ -3137,6 +3656,12 @@ class DoomForgeApp:
             mode = self._edit_mode_var.get()
             rm = self._room_at_world(wx, wy)
             cm = self._corridor_at_world(wx, wy) if rm is None else None
+            if mode == "thing":
+                if rm is not None:
+                    self.place_custom_thing_at(wx, wy)
+                else:
+                    self.status_var.set("Click inside a room to place the selected Thing.")
+                return
             if mode == "add_room":
                 if rm is None and cm is None:
                     gx0 = int(round((wx - 12 * 16) / 64.0)) * 2
@@ -3175,6 +3700,8 @@ class DoomForgeApp:
     def _on_canvas_right_click(self, evt: Any) -> None:
         rm: RoomMeta | None = None
         cm: dict[str, Any] | None = None
+        hit_th: Thing | None = None
+        wx, wy = 0.0, 0.0
         if self._view_mode == "iso":
             hit = hit_test_iso(self._iso_hit_polys, evt.x, evt.y)
             if hit is not None:
@@ -3182,13 +3709,22 @@ class DoomForgeApp:
                     rm = self._room_by_id(int(hit[1]))
                 else:
                     cm = self._corridor_by_key(str(hit[1]))
-        else:
+        elif self._view_mode == "2d":
             wx, wy = self._s2w(evt.x, evt.y)
+            hit_th = self._hit_any_thing(wx, wy, tol_px=24.0)
             rm = self._room_at_world(wx, wy)
             if rm is None:
                 cm = self._corridor_at_world(wx, wy)
 
         menu = tk.Menu(self.root, tearoff=0, bg=BG_CARD, fg=FG_PRIMARY, activebackground=ACCENT, activeforeground="#ffffff")
+        if hit_th is not None and hit_th.type_id not in (1, 14, 5, 6, 13, 38, 39, 40):
+            tdef = get_thing_def(hit_th.type_id)
+            tlabel = tdef.name if tdef else f"Thing {hit_th.type_id}"
+            menu.add_command(
+                label=f"Delete Thing ({tlabel})",
+                command=lambda tx=hit_th.x, ty=hit_th.y, tid=hit_th.type_id: self.delete_thing_at(tx, ty, tid),
+            )
+            menu.add_separator()
         if rm is not None:
             self.select_room(rm.room_id)
             ov = self.config.get_room_overrides(self.active_map_index).get(rm.room_id)
@@ -3200,6 +3736,10 @@ class DoomForgeApp:
                 self._on_inspector_pin_toggle()
 
             menu.add_command(label=pin_label, command=_toggle_pin)
+            menu.add_command(label="FPS Here", command=lambda r=rm.room_id: self._fps_jump_to_room(r))
+            menu.add_command(label="Copy Room", command=lambda r=rm.room_id: self.copy_room_by_id(r))
+            if self._room_clipboard is not None:
+                menu.add_command(label="Paste Room", command=lambda: self.paste_room_at())
             menu.add_command(label="Re-roll This Room", command=lambda r=rm.room_id: self._reroll_single_room(r))
             menu.add_command(label="Save Room as Prefab…", command=lambda: self._on_open_prefab_library(capture=True))
             menu.add_command(label="Reset Room Overrides", command=lambda r=rm.room_id: self._reset_single_room(r))
@@ -3234,6 +3774,11 @@ class DoomForgeApp:
             menu.add_command(label=f"Toggle Security Bar (→ {next_bar})", command=lambda v=next_bar: _set_corr_field(self._corr_bar_var, v))
             menu.add_command(label="Reset Corridor", command=self._reset_selected_corridor)
             menu.add_separator()
+        elif self._room_clipboard is not None and self._view_mode == "2d":
+            px_g = int(round((wx - self._room_clipboard["width_cells"] * 16) / 64.0)) * 2
+            py_g = int(round((wy - self._room_clipboard["height_cells"] * 16) / 64.0)) * 2
+            menu.add_command(label="Paste Room Here", command=lambda gx=px_g, gy=py_g: self.paste_room_at(gx, gy))
+            menu.add_separator()
         menu.add_command(label="Open Theme Editor…", command=self._on_open_theme_editor)
         menu.add_command(label="Open Prefab Library…", command=self._on_open_prefab_library)
         try:
@@ -3242,6 +3787,14 @@ class DoomForgeApp:
             menu.grab_release()
 
     def _on_canvas_zoom(self, evt: Any) -> None:
+        if self._view_mode == "fps":
+            gm = self._active_map()
+            if gm is not None:
+                if self._fps_cam is None:
+                    self._fps_cam = init_fps_camera(gm.map_data)
+                step_fps_camera(gm.map_data, self._fps_cam, forward=28.0 if evt.delta > 0 else -28.0)
+                self._redraw_map()
+            return
         factor = 1.15 if evt.delta > 0 else 1.0 / 1.15
         self._zoom_at(evt.x, evt.y, factor)
 
@@ -3466,6 +4019,12 @@ class DoomForgeApp:
         heatmap_mode = self._heatmap_var.get().lower()
         room_ovs = self.config.get_room_overrides(self.active_map_index)
 
+        if self._view_mode == "fps":
+            if self._fps_cam is None:
+                self._fps_cam = init_fps_camera(md)
+            draw_fps_canvas(c, md, self._fps_cam)
+            return
+
         if self._view_mode == "iso":
             pinned_ids = {
                 rm.room_id
@@ -3584,6 +4143,14 @@ class DoomForgeApp:
         # 3. Linedefs (walls, portals, doors, lifts, bars, teleporters, windows, exit switch)
         verts = md.vertices
         for ld in md.linedefs:
+            f_role = md.sectors[md.sidedefs[ld.front_side].sector_id].role
+            if ld.back_side < 0:
+                if f_role == "boom_control":
+                    continue
+            else:
+                b_role = md.sectors[md.sidedefs[ld.back_side].sector_id].role
+                if f_role == "boom_control" and b_role == "boom_control":
+                    continue
             a = verts[ld.v1]
             b = verts[ld.v2]
             sx0, sy0 = self._w2s(a.x, a.y)
@@ -3762,7 +4329,16 @@ class DoomForgeApp:
                 c.create_text(sx, sy, text="C", fill="#ffffff", font=(self.mono_font, 6, "bold"))
 
         # 5. Entities (things)
+        bx0_m, by0_m, bx1_m, by1_m = md.bounds
+        if self._edit_mode_var.get() == "resize":
+            for rm in md.rooms:
+                if rm.role == "secret":
+                    continue
+                hx, hy = self._w2s(rm.x1, rm.y0)
+                c.create_rectangle(hx - 5, hy - 5, hx + 5, hy + 5, fill="#ffd43b", outline="#0b0d12", width=1.5)
         for th in md.things:
+            if not (bx0_m <= th.x <= bx1_m and by0_m <= th.y <= by1_m):
+                continue
             tdef = get_thing_def(th.type_id)
             cat = tdef.category if tdef else "decor"
             if cat == "monster" and not show_monsters:
@@ -3915,6 +4491,9 @@ class DoomForgeApp:
         if not gm:
             raise RuntimeError("No generated map to export.")
         hm_mode = self._heatmap_var.get().lower()
+        if self._view_mode == "fps":
+            cam = self._fps_cam if self._fps_cam is not None else init_fps_camera(gm.map_data)
+            return render_fps_png(gm.map_data, cam, path, width=width, height=height)
         if self._view_mode == "iso":
             return render_iso_png(
                 gm.map_data,
@@ -3978,6 +4557,14 @@ class DoomForgeApp:
                     draw.rectangle([cx0, cy1, cx1, cy0], fill=BG_CANVAS)
 
         for ld in md.linedefs:
+            f_role = md.sectors[md.sidedefs[ld.front_side].sector_id].role
+            if ld.back_side < 0:
+                if f_role == "boom_control":
+                    continue
+            else:
+                b_role = md.sectors[md.sidedefs[ld.back_side].sector_id].role
+                if f_role == "boom_control" and b_role == "boom_control":
+                    continue
             a, b = md.vertices[ld.v1], md.vertices[ld.v2]
             if ld.kind == "door":
                 col = {"blue": "#339af0", "yellow": "#fcc419", "red": "#ff4d4d"}.get(ld.key_color, "#ff9f1c")
@@ -4053,7 +4640,10 @@ class DoomForgeApp:
             draw.rectangle([sx - 28, sy - 16, sx + 28, sy - 1], fill="#2b1238", outline="#be4bdb")
             draw.text((sx - 24, sy - 14), "SEC EXIT", fill="#f3d9fa")
 
+        bx0_p, by0_p, bx1_p, by1_p = md.bounds
         for th in md.things:
+            if not (bx0_p <= th.x <= bx1_p and by0_p <= th.y <= by1_p):
+                continue
             tdef = get_thing_def(th.type_id)
             px, py = pt(th.x, th.y)
             r = max(2.5, min(7, (tdef.radius if tdef else 16) * scale * 0.55))

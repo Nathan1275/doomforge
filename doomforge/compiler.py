@@ -14,6 +14,8 @@ from .map_data import (
     ML_SECRET,
     ML_SOUNDBLOCK,
     ML_TWO_SIDED,
+    SPECIAL_BOOM_SILENT_TELEPORT,
+    SPECIAL_BOOM_TRANSLUCENT,
     SPECIAL_DR_DOOR,
     SPECIAL_NONE,
     SPECIAL_S1_BRIDGE_RAISE,
@@ -203,7 +205,11 @@ def compile_linedefs(
                     f_sid, b_sid = back_sec_id, front_sec_id
                 tp_info = geom.teleporters[b_sid]
                 if tp_info.is_source:
-                    special = SPECIAL_WR_TELEPORT
+                    special = (
+                        SPECIAL_BOOM_SILENT_TELEPORT
+                        if b_sid in geom.boom_silent_tp
+                        else SPECIAL_WR_TELEPORT
+                    )
                     tag = tp_info.target_tag
                     kind = "teleporter"
                 else:
@@ -226,14 +232,24 @@ def compile_linedefs(
                 special = SPECIAL_W1_FLOOR_LOWER_LOWEST if t_info.trap_style == "lower_wall" else SPECIAL_W1_DOOR_OPEN_STAY
                 tag = t_info.trap_tag
                 kind = "trap_trigger"
+            elif (va, vb) in geom.voodoo_trigger_lines or (vb, va) in geom.voodoo_trigger_lines:
+                if (vb, va) in geom.voodoo_trigger_lines:
+                    va, vb = vb, va
+                    f_sid, b_sid = b_sid, f_sid
+                special, tag, kind = geom.voodoo_trigger_lines[(va, vb)]
             elif f_sid in geom.window_sectors or b_sid in geom.window_sectors:
                 flags |= ML_IMPASSABLE
-                kind = "window"
+                if f_sid in geom.boom_translucent or b_sid in geom.boom_translucent:
+                    special = SPECIAL_BOOM_TRANSLUCENT
+                    flags |= ML_LOWER_UNPEGGED
+                    kind = "window_translucent"
+                else:
+                    kind = "window"
 
             if getattr(geom, "enable_sound_blocking", False):
                 f_role = geom.sectors[f_sid].role
                 b_role = geom.sectors[b_sid].role
-                excluded = ("window", "trap_door", "lowering_wall", "trap_closet", "crusher", "remote_door", "remote_vault")
+                excluded = ("window", "trap_door", "lowering_wall", "trap_closet", "crusher", "remote_door", "remote_vault", "boom_control")
                 if f_role not in excluded and b_role not in excluded:
                     conn_roles = ("corridor", "archway", "foyer", "stair", "door", "lift", "bar", "crusher_trig")
                     if (f_role in conn_roles) != (b_role in conn_roles):
@@ -300,6 +316,8 @@ def compile_linedefs(
                         tag = rs.tag
                         kind = "remote_switch"
                         break
+            if special == SPECIAL_NONE and (a, b) in geom.boom_control_lines:
+                special, tag, kind = geom.boom_control_lines[(a, b)]
 
             raw_lines.append({
                 "a": a,
@@ -384,6 +402,7 @@ def compile_linedefs(
     # Step 6: Smooth wall X-offsets along contiguous chains & strict HOM prevention pass
     _smooth_wall_offsets(vertices, sidedefs, linedefs)
     _hom_prevention_pass(geom, sidedefs, linedefs)
+    geom.boom_translucent_count = sum(1 for ld in linedefs if ld.special == SPECIAL_BOOM_TRANSLUCENT)
 
     return vertices, sidedefs, linedefs
 
@@ -569,6 +588,9 @@ def _assign_initial_textures(ln: dict, geom: BuiltGeometry) -> None:
         return
 
     # Standard height/ceiling step textures (respecting sky-to-sky rule!)
+    if ln["kind"] == "window_translucent":
+        ln["f_mid"] = "COMPBLUE"
+        ln["b_mid"] = "COMPBLUE"
     both_sky = (f_sec.ceil_tex == SKY_FLAT and b_sec.ceil_tex == SKY_FLAT)
 
     if b_sec.floor_h > f_sec.floor_h:

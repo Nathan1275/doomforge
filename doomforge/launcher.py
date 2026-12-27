@@ -188,6 +188,9 @@ def launch_wad(
         cmd.extend(["-warp", str(map_index + 1)])
     else:
         cmd.extend(["-warp", str(config.episode), str(map_index + 1)])
+    port_l = Path(port_path).name.lower()
+    if config.map_format in ("boom", "mbf21") and any(k in port_l for k in ("dsda-doom", "prboom", "woof")):
+        cmd.extend(["-complevel", "9" if config.map_format == "boom" else "21"])
     if sys.platform == "win32":
         flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         return subprocess.Popen(cmd, creationflags=flags)

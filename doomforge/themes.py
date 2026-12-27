@@ -57,6 +57,7 @@ class ThemeDef:
     external_textures: tuple[str, ...] = ()
     external_flats: tuple[str, ...] = ()
     texture_pack_name: str = ""
+    texture_pack_path: str = ""
 
 
 THEME_DEFS: dict[str, ThemeDef] = {
@@ -383,6 +384,7 @@ def theme_from_dict(data: dict[str, Any]) -> ThemeDef:
         external_textures=ext_tex,
         external_flats=ext_flats,
         texture_pack_name=pack_name,
+        texture_pack_path=str(data.get("texture_pack_path", "") or "").strip(),
     )
 
 

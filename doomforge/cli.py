@@ -16,6 +16,7 @@ from .config import (
     HEALTH_BALANCES,
     LAYOUT_STYLES,
     LIGHTING_MOODS,
+    MAP_FORMATS,
     MAP_SIZES,
     MONSTER_DENSITIES,
     MONSTER_TIERS,
@@ -27,7 +28,7 @@ from .config import (
     parse_seed,
 )
 from .generator import generate_wad
-from .validator import validate_wad
+from .validator import validate_wad, verify_walkability
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -40,6 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--load-preset", metavar="JSON", help="Load configuration from a JSON preset file.")
     p.add_argument("--game", choices=GAMES, help="Target game (doom2 or doom1).")
     p.add_argument("--mode", dest="game_mode", choices=GAME_MODES, help="Gameplay mode (singleplayer, coop, or deathmatch).")
+    p.add_argument("--format", dest="map_format", choices=MAP_FORMATS, help="Map compatibility format (vanilla, boom, or mbf21).")
     p.add_argument("--maps", type=int, dest="map_count", help="Number of maps (1-32 Doom II, 1-9 Doom I).")
     p.add_argument("--episode", type=int, choices=(1, 2, 3, 4), help="Episode number for Doom I.")
     p.add_argument("--seed", help="Integer or string seed for deterministic generation.")
@@ -83,6 +85,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-caverns", action="store_true", help="Disable natural cavern room archetypes.")
     p.add_argument("--no-rotundas", action="store_true", help="Disable circular rotunda room archetypes.")
     p.add_argument("--no-balconies", action="store_true", help="Disable wrap-around balcony court archetypes.")
+    p.add_argument("--no-boom-conveyors", action="store_true", help="Disable Boom 253 scrolling conveyor floors.")
+    p.add_argument("--no-boom-translucent", action="store_true", help="Disable Boom 260 translucent windows and 242 deep water.")
+    p.add_argument("--no-boom-silent-tp", action="store_true", help="Disable Boom 208 silent teleporters.")
+    p.add_argument("--no-boom-voodoo", action="store_true", help="Disable Boom/MBF21 voodoo-doll scripted encounters.")
+    p.add_argument("--bundle-graphics", action="store_true", help="Embed custom TITLEPIC, INTERPIC, and CWILV/WILV level name graphics.")
+    p.add_argument("--bundle-music", action="store_true", help="Embed procedural Doom-style looping MIDI music lumps.")
     p.add_argument("--no-barrels", action="store_true", help="Disable explosive barrels.")
     p.add_argument("--allow-boss", action="store_true", help="Allow Cyberdemons & Spider Masterminds.")
     p.add_argument("--campaign", action="store_true", help="Enable campaign progression with UMAPINFO & MAPINFO lumps.")
@@ -93,6 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-o", "--output", default="doomforge_out.wad", help="Output PWAD file path.")
     p.add_argument("--sheet", metavar="PNG_PATH", help="Export a combined 2D + Iso 3D + Diagnostics PNG map sheet for the first map.")
     p.add_argument("--validate", action="store_true", help="Run full binary WAD validation after generation.")
+    p.add_argument("--verify-walkability", action="store_true", help="Run strict 16u-radius BSP reachability/walkability check.")
     return p
 
 
@@ -108,7 +117,7 @@ def main(argv: list[str] | None = None) -> int:
         cfg = MapConfig()
 
     overrides = (
-        "game", "game_mode", "map_count", "episode", "wad_title", "size", "theme", "layout",
+        "game", "game_mode", "map_format", "map_count", "episode", "wad_title", "size", "theme", "layout",
         "loop_factor", "corridor_width", "room_detail", "verticality", "door_frequency",
         "lighting", "decoration_density", "key_count", "secret_count", "monster_density",
         "monster_tier", "ammo_balance", "health_balance",
@@ -166,6 +175,18 @@ def main(argv: list[str] | None = None) -> int:
         cfg.include_rotundas = False
     if args.no_balconies:
         cfg.include_balconies = False
+    if args.no_boom_conveyors:
+        cfg.include_boom_conveyors = False
+    if args.no_boom_translucent:
+        cfg.include_boom_translucent = False
+    if args.no_boom_silent_tp:
+        cfg.include_boom_silent_tp = False
+    if args.no_boom_voodoo:
+        cfg.include_boom_voodoo = False
+    if args.bundle_graphics:
+        cfg.bundle_title_graphics = True
+    if args.bundle_music:
+        cfg.bundle_music = True
     if args.no_barrels:
         cfg.include_barrels = False
     if args.allow_boss:
@@ -185,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
     out_path = Path(args.output)
     gen = generate_wad(cfg, output_path=out_path)
 
-    print(f"Generated {out_path} ({len(gen.wad_bytes):,} bytes) — {cfg.game.upper()}")
+    print(f"Generated {out_path} ({len(gen.wad_bytes):,} bytes) — {cfg.game.upper()} [{cfg.map_format.upper()}]")
     for gm in gen.maps:
         if gm.map_data.stats:
             print("  " + gm.map_data.stats.summary_text())
@@ -196,13 +217,21 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Exported map sheet PNG: {sheet_path}")
 
     if args.validate:
-        report = validate_wad(gen.wad_bytes, game=cfg.game)
+        report = validate_wad(gen.wad_bytes, game=cfg.game, map_format=cfg.map_format)
         print(f"Validation: {report.summary()}")
         for w in report.warnings:
             print(f"  WARN: {w}", file=sys.stderr)
         for e in report.errors:
             print(f"  ERROR: {e}", file=sys.stderr)
         if not report.ok:
+            return 1
+
+    if args.verify_walkability:
+        wrep = verify_walkability(gen.wad_bytes, game=cfg.game)
+        print(f"Walkability: {wrep.summary()}")
+        for detail in wrep.details:
+            print(f"  UNREACHABLE: {detail}", file=sys.stderr)
+        if not wrep.ok:
             return 1
     return 0
 

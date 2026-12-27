@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import random
 from dataclasses import dataclass
+from typing import Any
 
 from .config import DIFFICULTY_CURVE, MapConfig
 from .geometry import BuiltGeometry
@@ -20,6 +21,7 @@ from .map_data import (
     Thing,
 )
 from .things_catalog import (
+    DOOM2_ONLY_IDS,
     THEME_DECORATIONS,
     get_key_thing_id,
     get_monster_pool,
@@ -1422,10 +1424,16 @@ def populate_entities(
     map_index: int,
     rng: random.Random,
     room_overrides: dict[int, Any] | None = None,
+    blueprint_edits: dict[str, Any] | None = None,
 ) -> tuple[list[Thing], tuple[int, int], int, int, int, int]:
     """Place all map entities with collision clearance and balanced combat/multiplayer resources."""
     tracker = PlacementTracker(placed=[], geom=geom)
     things: list[Thing] = []
+
+    # Doom assigns player control to the LAST Thing with type_id == 1,
+    # so any Boom voodoo dolls MUST precede the real Player 1 Start.
+    for vx, vy in getattr(geom, "voodoo_doll_positions", ()):
+        things.append(Thing(int(vx), int(vy), 90, 1, MTF_EASY | MTF_MEDIUM | MTF_HARD))
 
     start_pos = _place_starts(plan, geom, config, tracker, things)
     _place_teleporter_dests(plan, geom, tracker, things)
@@ -1460,4 +1468,63 @@ def populate_entities(
         _place_dm_roster(plan, geom, config, tracker, things, rng)
     elif config.game_mode == "coop":
         mp_extra_monsters = _place_coop_reinforcements(plan, geom, config, tracker, things, rng)
+
+    # Apply Blueprint Studio thing deletions and custom placements
+    if isinstance(blueprint_edits, dict):
+        protected_ids = {1, 14, 5, 6, 13, 38, 39, 40}
+        for dt in blueprint_edits.get("deleted_things") or ():
+            if not isinstance(dt, dict):
+                continue
+            try:
+                tx, ty, tid = int(dt["x"]), int(dt["y"]), int(dt["type_id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if tid in protected_ids:
+                continue
+            for idx, existing in enumerate(things):
+                if existing.type_id == tid and abs(existing.x - tx) <= 8 and abs(existing.y - ty) <= 8:
+                    removed = things.pop(idx)
+                    tdef = get_thing_def(removed.type_id)
+                    if tdef is not None and tdef.category == "monster":
+                        if removed.flags & MTF_EASY:
+                            c_easy = max(0, c_easy - 1)
+                        if removed.flags & MTF_MEDIUM:
+                            c_med = max(0, c_med - 1)
+                        if removed.flags & MTF_HARD:
+                            c_hard = max(0, c_hard - 1)
+                    break
+
+        custom_list = blueprint_edits.get("custom_things") or ()
+        if custom_list:
+            room_centers = [(r.cx, r.cy) for r in plan.rooms]
+            for ct in custom_list:
+                if not isinstance(ct, dict):
+                    continue
+                try:
+                    tid = int(ct["type_id"])
+                    x = int(ct["x"])
+                    y = int(ct["y"])
+                    ang = int(ct.get("angle", 0)) % 360
+                    flags = int(ct.get("flags", MTF_EASY | MTF_MEDIUM | MTF_HARD))
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if config.game == "doom1" and tid in DOOM2_ONLY_IDS:
+                    continue
+                if tid in (1,):
+                    # Never let custom thing override real Player 1 start
+                    continue
+                ent = geom.cells.get((x // MICRO_CELL, y // MICRO_CELL))
+                if ent is None or geom.sectors[ent[-1]].role == "boom_control":
+                    if room_centers:
+                        x, y = min(room_centers, key=lambda p: (p[0] - x) ** 2 + (p[1] - y) ** 2)
+                things.append(Thing(x, y, ang, tid, flags))
+                tdef = get_thing_def(tid)
+                if tdef is not None and tdef.category == "monster":
+                    if flags & MTF_EASY:
+                        c_easy += 1
+                    if flags & MTF_MEDIUM:
+                        c_med += 1
+                    if flags & MTF_HARD:
+                        c_hard += 1
+
     return things, start_pos, c_easy, c_med, c_hard, mp_extra_monsters

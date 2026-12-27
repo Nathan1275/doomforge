@@ -1629,6 +1629,259 @@ class TestWadGeneration(unittest.TestCase):
         self.assertGreater(coop_md.stats.mp_extra_monsters, 0)
         self.assertTrue(any(t.flags & MTF_MULTIPLAYER for t in coop_md.things))
 
+    def test_phase14_resize_thing_placement_and_copy_paste(self) -> None:
+        cfg = MapConfig(game="doom2", size="small", layout="open_courtyard", seed=42)
+        base = generate_wad(cfg)
+        self.assertTrue(validate_wad(base.wad_bytes, game="doom2").ok)
+        base_md = base.maps[0].map_data
+        target = next(r for r in base_md.rooms if r.role not in ("start", "exit", "secret"))
+        orig_w, orig_h = target.width_cells, target.height_cells
+
+        # 1. Resize room (clamped even 8..30 cells)
+        new_w = 18 if orig_w != 18 else 14
+        new_h = 16 if orig_h != 16 else 12
+        ov = cfg.get_room_overrides(0).get(target.room_id)
+        from doomforge.config import RoomOverride
+        if ov is None:
+            ov = RoomOverride(room_id=target.room_id)
+            cfg.room_overrides[target.room_id] = ov
+        ov.width_cells = new_w
+        ov.height_cells = new_h
+        ov.normalize()
+
+        # 2. Place custom Thing (Cyberdemon or Shotgun Guy), move it, and verify deletion skips protected IDs
+        ct = cfg.add_custom_thing(0, target.cx, target.cy, 82)  # Super Shotgun (Doom II)
+        self.assertTrue(cfg.move_custom_thing(0, ct["id"], target.cx + 16, target.cy))
+        self.assertFalse(cfg.delete_thing_at(0, base_md.start_pos[0], base_md.start_pos[1], 1))
+        # Also test deleting a non-protected monster from base map
+        mon = next((t for t in base_md.things if t.type_id in (3004, 9, 3001)), None)
+        if mon is not None:
+            self.assertTrue(cfg.delete_thing_at(0, mon.x, mon.y, mon.type_id))
+
+        # 3. Copy/Paste via custom room with copied override attributes
+        max_gx = max(r.gx1 for r in base_md.rooms)
+        min_gy = min(r.gy0 for r in base_md.rooms)
+        pasted = cfg.add_custom_room(
+            0, gx0=max_gx + 6, gy0=min_gy,
+            width_cells=12, height_cells=12, name=f"{target.name} Copy", role="standard",
+        )
+        p_id = pasted["room_id"]
+        cfg.room_overrides[p_id] = RoomOverride(room_id=p_id, theme_name="hell", light=192)
+
+        # Round-trip JSON serialization must preserve custom_things & deleted_things
+        rt = MapConfig.from_dict(cfg.to_dict())
+        self.assertEqual(len(rt.custom_things), 1)
+        self.assertEqual(rt.custom_things[0]["type_id"], 82)
+        if mon is not None:
+            self.assertEqual(len(rt.deleted_things), 1)
+
+        edited = generate_wad(rt)
+        self.assertTrue(validate_wad(edited.wad_bytes, game="doom2").ok)
+        ed_md = edited.maps[0].map_data
+        ed_target = next(r for r in ed_md.rooms if r.room_id == target.room_id)
+        self.assertEqual(ed_target.width_cells, new_w)
+        self.assertEqual(ed_target.height_cells, new_h)
+        self.assertTrue(any(r.room_id == p_id for r in ed_md.rooms))
+        self.assertTrue(any(t.type_id == 82 for t in ed_md.things))
+
+        # Doom I filters out Doom II-only custom Things cleanly
+        d1_cfg = MapConfig(game="doom1", size="small", seed=42)
+        d1_cfg.add_custom_thing(0, 0, 0, 82)
+        d1_gw = generate_wad(d1_cfg)
+        self.assertTrue(validate_wad(d1_gw.wad_bytes, game="doom1").ok)
+        self.assertFalse(any(t.type_id == 82 for t in d1_gw.maps[0].map_data.things))
+
+    def test_phase15_self_contained_packaging_graphics_midi_and_bundled_pwad(self) -> None:
+        from doomforge.packaging import (
+            encode_doom_patch,
+            generate_doom_midi,
+            generate_interpic_lump,
+            generate_level_name_lump,
+            generate_titlepic_lump,
+            render_patch_to_rgb,
+        )
+        from doomforge.themes import delete_custom_theme, get_theme, register_custom_theme, theme_from_dict, theme_to_dict
+        from doomforge.wad import read_wad_directory, serialize_pwad
+
+        # Direct graphic & MIDI checks
+        tp = generate_titlepic_lump("IRON CITADEL", subtitle="DOOMFORGE TEST")
+        w, h, px = render_patch_to_rgb(tp)
+        self.assertEqual((w, h), (320, 200))
+        self.assertEqual(len(px), 320 * 200)
+        ip = generate_interpic_lump("IRON CITADEL")
+        self.assertEqual(render_patch_to_rgb(ip)[:2], (320, 200))
+        lv = generate_level_name_lump("REACTOR ANNEX")
+        lw, lh, _lpx = render_patch_to_rgb(lv)
+        self.assertGreater(lw, 16)
+        self.assertGreaterEqual(lh, 11)
+
+        midi = generate_doom_midi(seed=42, map_index=0, theme_name="hell")
+        self.assertTrue(midi.startswith(b"MThd"))
+        self.assertIn(b"MTrk", midi)
+        self.assertTrue(midi.endswith(b"\xFF\x2F\x00"))
+
+        # Full self-contained PWAD with synthetic bundled external texture & flat
+        patch_bytes = encode_doom_patch(8, 8, [[32] * 8 for _ in range(8)])
+        pnames = struct.pack("<I", 1) + b"SYNPAT1\x00"
+        tex_hdr = struct.pack("<8sIhhIH", b"BNDWALL1", 0, 8, 8, 0, 1)
+        tex_patch = struct.pack("<hhHhh", 0, 0, 0, 1, 0)
+        tex1 = struct.pack("<Ii", 1, 8) + tex_hdr + tex_patch
+        synth_pack = serialize_pwad([], extra_lumps=[
+            ("PNAMES", pnames),
+            ("TEXTURE1", tex1),
+            ("PP_START", b""),
+            ("SYNPAT1", patch_bytes),
+            ("PP_END", b""),
+            ("FF_START", b""),
+            ("BNDFLT1", bytes([44]) * 4096),
+            ("FF_END", b""),
+        ])
+
+        tname = "_test_bundle_theme"
+        with tempfile.TemporaryDirectory() as tmp:
+            pack_path = Path(tmp) / "synth_bundle.wad"
+            pack_path.write_bytes(synth_pack)
+            try:
+                td = theme_to_dict(get_theme("techbase"))
+                td["name"] = tname
+                td["display_name"] = "Bundle Test"
+                td["external_textures"] = ["BNDWALL1"]
+                td["external_flats"] = ["BNDFLT1"]
+                td["texture_pack_name"] = "synth_bundle.wad"
+                td["texture_pack_path"] = str(pack_path)
+                td["wall_primary"] = ["BNDWALL1"]
+                td["floor_primary"] = ["BNDFLT1"]
+                register_custom_theme(theme_from_dict(td))
+
+                cfg = MapConfig(
+                    game="doom2",
+                    map_count=2,
+                    size="small",
+                    theme=tname,
+                    seed=77,
+                    wad_title="Bundled Pack",
+                    bundle_title_graphics=True,
+                    bundle_music=True,
+                    bundle_external_textures=True,
+                )
+                cfg.custom_themes[tname] = td
+                gw = generate_wad(cfg)
+                rep = validate_wad(gw.wad_bytes, game="doom2")
+                self.assertTrue(rep.ok, rep.errors)
+                _ident, lumps = read_wad_directory(gw.wad_bytes)
+                lmap = {nm: data for nm, data in lumps}
+                for req in ("TITLEPIC", "INTERPIC", "CWILV00", "CWILV01", "D_RUNNIN", "D_STALKS", "PNAMES", "TEXTURE1", "PP_START", "PP_END", "SYNPAT1", "FF_START", "F_END", "BNDFLT1"):
+                    self.assertIn(req, lmap, f"Missing packaged lump {req}")
+                self.assertTrue(lmap["D_RUNNIN"].startswith(b"MThd"))
+                self.assertTrue(lmap["D_STALKS"].startswith(b"MThd"))
+                # Validate passes even with default universal-only sets because validate_wad auto-merges embedded assets!
+                rep_strict = validate_wad(
+                    gw.wad_bytes,
+                    game="doom2",
+                    allowed_textures=get_all_theme_textures(include_external=False),
+                    allowed_flats=get_all_theme_flats(include_external=False),
+                )
+                self.assertTrue(rep_strict.ok, rep_strict.errors)
+            finally:
+                delete_custom_theme(tname)
+
+    def test_phase16_fps_raycaster_render_and_png(self) -> None:
+        from doomforge.fps_view import init_fps_camera, render_fps_png, render_fps_ppm, render_fps_rgb, step_fps_camera
+
+        cfg = PRESETS["Boom Sci-Fi Complex"].copy()
+        cfg.seed = 42
+        gw = generate_wad(cfg)
+        md = gw.maps[0].map_data
+        cam = init_fps_camera(md)
+        rgb = render_fps_rgb(md, cam, width=320, height=200)
+        self.assertEqual(len(rgb), 320 * 200 * 3)
+        # Ensure non-uniform scene (sky/ceiling/walls/floor/things rendered)
+        sample_colors = {tuple(rgb[i : i + 3]) for i in range(0, len(rgb), 90)}
+        self.assertGreater(len(sample_colors), 8, "FPS frame looks flat/uniform")
+
+        ppm = render_fps_ppm(md, cam, width=160, height=100)
+        self.assertTrue(ppm.startswith(b"P6\n160 100\n255\n"))
+
+        start_xy = (cam.x, cam.y)
+        step_fps_camera(md, cam, forward=64.0, yaw_deg=25.0)
+        self.assertNotEqual((cam.x, cam.y), start_xy)
+        self.assertAlmostEqual(cam.angle_deg % 360.0, (init_fps_camera(md).angle_deg + 25.0) % 360.0, delta=0.5)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "fps.png"
+            render_fps_png(md, cam, out, width=640, height=400)
+            self.assertTrue(out.is_file())
+            self.assertGreater(out.stat().st_size, 2000)
+
+    def test_phase17_boom_and_mbf21_mechanics_and_vanilla_isolation(self) -> None:
+        from doomforge.map_data import (
+            SPECIAL_BOOM_DEEP_WATER,
+            SPECIAL_BOOM_SCROLL_CARRY,
+            SPECIAL_BOOM_SILENT_TELEPORT,
+            SPECIAL_BOOM_TRANSLUCENT,
+        )
+
+        # Vanilla MUST contain zero Boom specials & zero boom_control sectors
+        v_cfg = MapConfig(game="doom2", size="large", layout="cross_bridge_fortress", map_format="vanilla", seed=42)
+        v_gw = generate_wad(v_cfg)
+        v_md = v_gw.maps[0].map_data
+        v_specs = {ld.special for ld in v_md.linedefs}
+        for bs in (SPECIAL_BOOM_SILENT_TELEPORT, SPECIAL_BOOM_DEEP_WATER, SPECIAL_BOOM_SCROLL_CARRY, SPECIAL_BOOM_TRANSLUCENT):
+            self.assertNotIn(bs, v_specs)
+        self.assertFalse(any(s.role == "boom_control" for s in v_md.sectors))
+        self.assertTrue(validate_wad(v_gw.wad_bytes, game="doom2", map_format="vanilla").ok)
+
+        # Boom & MBF21 presets emit all Boom features cleanly and put real P1 Start LAST
+        for preset_name, expected_fmt in (("Boom Sci-Fi Complex", "boom"), ("MBF21 Citadel", "mbf21")):
+            cfg = PRESETS[preset_name].copy()
+            cfg.seed = 42
+            gw = generate_wad(cfg)
+            md = gw.maps[0].map_data
+            self.assertEqual(md.map_format, expected_fmt)
+            self.assertTrue(validate_wad(gw.wad_bytes, game=cfg.game, map_format=expected_fmt).ok)
+            self.assertFalse(validate_wad(gw.wad_bytes, game=cfg.game, map_format="vanilla").ok)
+
+            specs = {ld.special for ld in md.linedefs}
+            self.assertIn(SPECIAL_BOOM_SCROLL_CARRY, specs)
+            self.assertIn(SPECIAL_BOOM_DEEP_WATER, specs)
+            self.assertIn(SPECIAL_BOOM_TRANSLUCENT, specs)
+            self.assertIn(SPECIAL_BOOM_SILENT_TELEPORT, specs)
+            self.assertGreater(md.stats.boom_conveyors, 0)
+            self.assertGreater(md.stats.boom_deep_water, 0)
+            self.assertGreater(md.stats.boom_translucent, 0)
+            self.assertGreater(md.stats.boom_voodoo_scripts, 0)
+
+            p1s = [t for t in md.things if t.type_id == 1]
+            self.assertGreaterEqual(len(p1s), 2, "Expected voodoo doll + real Player 1 Start")
+            # Real Player 1 Start MUST be the LAST Thing 1 and inside playable md.bounds
+            real_p1 = p1s[-1]
+            bx0, by0, bx1, by1 = md.bounds
+            self.assertTrue(bx0 <= real_p1.x <= bx1 and by0 <= real_p1.y <= by1)
+            self.assertLess(bx1, max(r.x1 for r in md.rooms) + 320)
+
+    def test_phase18_walkability_verifier_and_multiseed_stress_sweep(self) -> None:
+        from doomforge.config import LAYOUT_STYLES
+        from doomforge.validator import verify_walkability
+
+        cases: list[tuple[str, str, str, str, int]] = []
+        # All 9 layout styles x multiple seeds, Doom I & II, vanilla / boom / mbf21
+        for idx, layout in enumerate(LAYOUT_STYLES):
+            cases.append(("doom2", layout, "small", "vanilla", 101 + idx * 7))
+            cases.append(("doom1", layout, "small", "vanilla", 202 + idx * 11))
+            cases.append(("doom2", layout, "medium", "boom" if idx % 2 == 0 else "mbf21", 303 + idx * 13))
+        # Total = 27 maps in stress sweep!
+        failures: list[str] = []
+        for game, layout, size, fmt, seed in cases:
+            cfg = MapConfig(game=game, layout=layout, size=size, map_format=fmt, seed=seed, key_count=2 if size == "small" else 3)
+            gw = generate_wad(cfg)
+            vrep = validate_wad(gw.wad_bytes, game=game, map_format=fmt)
+            wrep = verify_walkability(gw.wad_bytes, game=game)
+            if not vrep.ok:
+                failures.append(f"VALID {game}/{layout}/{size}/{fmt}/s{seed}: {vrep.summary()}")
+            if not wrep.ok:
+                failures.append(f"WALK  {game}/{layout}/{size}/{fmt}/s{seed}: {wrep.summary()}")
+        self.assertEqual(failures, [], "Stress sweep failures:\n" + "\n".join(failures))
+
 
 if __name__ == "__main__":
     unittest.main()

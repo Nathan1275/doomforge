@@ -42,6 +42,12 @@ SPECIAL_WR_LIFT = 88                # WR Lift Lower Wait Raise
 SPECIAL_WR_TELEPORT = 97            # WR Teleport
 SPECIAL_S1_DOOR_OPEN_STAY = 103     # S1 Door Open Stay (remote switch-unlocked bonus rooms)
 
+# Boom / MBF21 extended linedef specials (used only when map_format in ("boom", "mbf21"))
+SPECIAL_BOOM_SILENT_TELEPORT = 208  # WR Silent Teleport (same angle, no fog)
+SPECIAL_BOOM_DEEP_WATER = 242       # Create Fake Ceiling and Floor (deep water / transfer heights)
+SPECIAL_BOOM_SCROLL_CARRY = 253     # Scroll Floor, Move Things (conveyor belt)
+SPECIAL_BOOM_TRANSLUCENT = 260      # Make Middle Texture Translucent (windows / forcefields)
+
 KEY_DOOR_SPECIALS: dict[str, int] = {
     "blue": SPECIAL_DR_BLUE_DOOR,
     "yellow": SPECIAL_DR_YELLOW_DOOR,
@@ -240,12 +246,19 @@ class GenerationStats:
     walkover_traps: int = 0
     remote_switches: int = 0
     mp_extra_monsters: int = 0
+    map_format: str = "vanilla"
+    boom_conveyors: int = 0
+    boom_deep_water: int = 0
+    boom_translucent: int = 0
+    boom_voodoo_scripts: int = 0
     estimated_minutes: float = 0.0
     warnings: list[str] = field(default_factory=list)
 
     def summary_text(self) -> str:
         key_str = ", ".join(k.title() for k in self.keys) if self.keys else "None"
         mech_parts: list[str] = []
+        if self.map_format != "vanilla":
+            mech_parts.append(self.map_format.upper())
         if self.lifts:
             mech_parts.append(f"Lifts:{self.lifts}")
         if self.teleporters:
@@ -270,6 +283,14 @@ class GenerationStats:
             mech_parts.append(f"Diag:{self.diagonal_corridors}")
         if self.mp_extra_monsters:
             mech_parts.append(f"MP+:{self.mp_extra_monsters}")
+        if self.boom_conveyors:
+            mech_parts.append(f"Conv:{self.boom_conveyors}")
+        if self.boom_deep_water:
+            mech_parts.append(f"DW:{self.boom_deep_water}")
+        if self.boom_translucent:
+            mech_parts.append(f"Trns:{self.boom_translucent}")
+        if self.boom_voodoo_scripts:
+            mech_parts.append(f"Voodoo:{self.boom_voodoo_scripts}")
         mech_str = f" | {' '.join(mech_parts)}" if mech_parts else ""
         conn_str = f" | Arch:{self.direct_connections} Hall:{self.corridor_connections}" if (self.direct_connections or self.corridor_connections) else ""
         return (
@@ -304,6 +325,8 @@ class MapData:
     remote_switch_links: list[dict[str, Any]] = field(default_factory=list)
     satellite_room_ids: list[int] = field(default_factory=list)
     game_mode: str = "singleplayer"
+    map_format: str = "vanilla"
+    walkability: dict[str, Any] = field(default_factory=dict)
     diagnostics: dict[str, Any] = field(default_factory=dict)
     progression_flow: dict[str, Any] = field(default_factory=dict)
     corridor_meta: list[dict[str, Any]] = field(default_factory=list)
@@ -322,7 +345,22 @@ class MapData:
         if not self.vertices:
             self.bounds = (0, 0, 0, 0)
             return self.bounds
-        xs = [v.x for v in self.vertices]
-        ys = [v.y for v in self.vertices]
+        # Exclude off-map Boom control/voodoo dummy sectors so viewport framing stays tight on playable space
+        playable_verts: list[Vertex] = []
+        if self.sectors and self.sidedefs and self.linedefs:
+            seen_v: set[int] = set()
+            for ld in self.linedefs:
+                fs_sec = self.sectors[self.sidedefs[ld.front_side].sector_id]
+                bs_ok = False
+                if ld.back_side >= 0:
+                    bs_sec = self.sectors[self.sidedefs[ld.back_side].sector_id]
+                    bs_ok = bs_sec.role != "boom_control"
+                if fs_sec.role != "boom_control" or bs_ok:
+                    seen_v.add(ld.v1)
+                    seen_v.add(ld.v2)
+            playable_verts = [self.vertices[i] for i in seen_v if 0 <= i < len(self.vertices)]
+        verts = playable_verts if playable_verts else self.vertices
+        xs = [v.x for v in verts]
+        ys = [v.y for v in verts]
         self.bounds = (min(xs), min(ys), max(xs), max(ys))
         return self.bounds

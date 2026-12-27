@@ -155,6 +155,21 @@ TOOLTIPS: dict[str, tuple[str, str]] = {
     "insp_delete_room": ("Delete Room", "Remove this room from the blueprint (disabled on Start/Exit rooms or when 3 or fewer non-secret rooms remain)."),
     "theme_import_pack": ("Import Texture Pack (WAD)", "Read TEXTURE1/TEXTURE2, PNAMES, and 4096-byte flats from any external PWAD or IWAD without leaving DoomForge."),
     "theme_autofill_pack": ("Auto-Fill from Pack", "Populate primary walls, floors, ceilings, and trims using textures imported from the loaded texture pack."),
+    # Phase 14-18 controls
+    "view_fps": ("First-Person 3D View", "Switch to interactive 2.5D raycast preview with WASD/Arrows movement, Q/E turning, drag mouselook, and minimap radar."),
+    "edit_resize": ("Resize Room Mode", "Drag a room's SE corner handle to resize it (8..30 cells, snapped to 64u grid)."),
+    "edit_thing": ("Thing Brush Mode", "Click anywhere in a room to place the selected Thing, drag custom Things to move them, or right-click to delete."),
+    "insp_copy_room": ("Copy Room", "Copy this room's shape, dimensions, role, and theme to the Blueprint clipboard (Ctrl+C)."),
+    "insp_paste_room": ("Paste Room", "Paste the copied room into the blueprint near the selection or cursor (Ctrl+V)."),
+    "thing_palette": ("Thing Brush Palette", "Choose which monster, weapon, powerup, key, or prop to stamp in Thing Brush mode."),
+    "map_format": ("Map Format / Target Port", "Vanilla guarantees DOOM/DOOM2.EXE limits. Boom (-complevel 9) and MBF21 (-complevel 21) enable conveyors, deep water, translucent glass, silent teleporters, and voodoo scripts."),
+    "include_boom_conveyors": ("Boom Conveyors (253)", "Add off-map 253 scroll-carry control sectors to push players/items along hazard channels or runner strips."),
+    "include_boom_translucent": ("Translucent Windows (260)", "Apply Boom special 260 translucent tinted glass to lookout windows."),
+    "include_boom_silent_tp": ("Silent Teleporters (208)", "Use Boom special 208 silent angle-preserving teleporters instead of classic fog teleporters (97)."),
+    "include_boom_voodoo": ("Voodoo-Doll Scripts", "Build an enclosed off-map conveyor track with a voodoo doll triggered by arena walkover pads to unleash scripted ambush closets."),
+    "bundle_title_graphics": ("Bundle Title & Level Graphics", "Generate and embed procedural TITLEPIC, INTERPIC, and CWILVxx/WILVxy intermission level-name patches inside the PWAD."),
+    "bundle_music": ("Bundle Procedural MIDI", "Generate and embed looping 16-bar dark Phrygian/D-minor SMF Type 0 MIDI music tracks for each map slot."),
+    "verify_walk_btn": ("Verify 16u Walkability", "Run strict binary BSP reachability verification (16u grid, >=12u clearance, <=24u step, >=56u headroom, dynamic keys/switches/lifts/teleporters)."),
 }
 
 

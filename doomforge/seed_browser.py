@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import queue
 import random
 import threading
@@ -51,7 +52,7 @@ def evaluate_seed_candidates(
         cfg.validate()
 
         gw = generate_wad(cfg)
-        rep = validate_wad(gw.wad_bytes, game=cfg.game)
+        rep = validate_wad(gw.wad_bytes, game=cfg.game, map_format=cfg.map_format)
         md = gw.maps[0].map_data
         st = md.stats
         summ = (md.diagnostics or {}).get("summary") or {}
@@ -310,6 +311,7 @@ class SeedBrowserDialog(tk.Toplevel):
             except Exception as exc:
                 self._queue.put(("error", str(exc)))
 
+        gc.collect()
         threading.Thread(target=worker, daemon=True).start()
         self._schedule_poll()
 
