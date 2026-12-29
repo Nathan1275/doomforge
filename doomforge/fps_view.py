@@ -378,7 +378,16 @@ def render_fps_rgb(
     stride = w * 3
     buf = bytearray(w * h * 3)
     secs = map_data.sectors
-    lines = _build_line_cache(map_data)
+    cache_key = (len(map_data.linedefs), len(secs), len(map_data.vertices))
+    cached = getattr(map_data, "_fps_line_cache", None)
+    if cached is not None and cached[0] == cache_key:
+        lines = cached[1]
+    else:
+        lines = _build_line_cache(map_data)
+        try:
+            map_data._fps_line_cache = (cache_key, lines)  # type: ignore[attr-defined]
+        except AttributeError:
+            pass
     use_tex = bool(textured and assets is not None and getattr(assets, "has_assets", False))
     cmap_rgb = assets.colormap_rgb if use_tex else None
     sky_tex = assets.get_sky(map_data.game) if use_tex else None
@@ -633,6 +642,11 @@ def render_fps_rgb(
                     buf[idx + 2] = b
                 idx += stride
 
+    inv_row_denom: list[float] = [
+        1.0 / (abs(y - horizon) if abs(y - horizon) > 0.5 else 0.5)
+        for y in range(h)
+    ]
+
     def _fill_flat_span(
         col: int,
         y0: int,
@@ -660,28 +674,32 @@ def render_fps_rgb(
             _fill_col(col, cy0, cy1, fallback_rgb)
             return
         idx = cy0 * stride + col * 3
+        cam_x = cam.x
+        cam_y = cam.y
+        dz_f = abs_dz * focal
+        base_lt = (255 - light) * 0.125
         if tint_hex:
             tr, tg, tb = _hex_rgb(tint_hex)
             rm, gm, bm = 160 + tr, 160 + tg, 160 + tb
             for y in range(cy0, cy1 + 1):
-                denom = abs(y - horizon)
-                dist = (abs_dz * focal) / (denom if denom > 0.5 else 0.5)
-                wx = cam.x + col_dir_x * dist
-                wy = cam.y + col_dir_y * dist
+                dist = dz_f * inv_row_denom[y]
+                wx = cam_x + col_dir_x * dist
+                wy = cam_y + col_dir_y * dist
                 pi = flat_bytes[((int(wy) & 63) << 6) | (int(wx) & 63)]
-                r, g, b = cmap_rgb[_cmap_index(light, dist)][pi]
+                ci = int(base_lt + dist * 0.00689655)
+                r, g, b = cmap_rgb[0 if ci < 0 else (31 if ci > 31 else ci)][pi]
                 buf[idx] = (r * rm) // 415
                 buf[idx + 1] = (g * gm) // 415
                 buf[idx + 2] = (b * bm) // 415
                 idx += stride
         else:
             for y in range(cy0, cy1 + 1):
-                denom = abs(y - horizon)
-                dist = (abs_dz * focal) / (denom if denom > 0.5 else 0.5)
-                wx = cam.x + col_dir_x * dist
-                wy = cam.y + col_dir_y * dist
+                dist = dz_f * inv_row_denom[y]
+                wx = cam_x + col_dir_x * dist
+                wy = cam_y + col_dir_y * dist
                 pi = flat_bytes[((int(wy) & 63) << 6) | (int(wx) & 63)]
-                r, g, b = cmap_rgb[_cmap_index(light, dist)][pi]
+                ci = int(base_lt + dist * 0.00689655)
+                r, g, b = cmap_rgb[0 if ci < 0 else (31 if ci > 31 else ci)][pi]
                 buf[idx] = r
                 buf[idx + 1] = g
                 buf[idx + 2] = b
@@ -967,6 +985,102 @@ def render_fps_rgb(
                         _fill_col(col, cy0, cy0, outline)
                         _fill_col(col, cy1, cy1, outline)
 
+    # Phase 25: Project elevated UDMF 3D floor / overpass slabs with open space underneath
+    for f3d in getattr(map_data, "udmf_3d_floors", ()):
+        fz_lo = float(f3d.get("floor_z", 72))
+        fz_hi = float(f3d.get("ceil_z", fz_lo + 16))
+        is_ov = bool(f3d.get("is_overpass"))
+        slab_rgb = (78, 205, 196) if is_ov else (100, 223, 223)
+        trim_rgb = (24, 62, 74)
+        for rx0, ry0, rx1, ry1 in f3d.get("rects", ()):
+            faces = (
+                (rx0, ry0, rx1, ry0),
+                (rx1, ry0, rx1, ry1),
+                (rx1, ry1, rx0, ry1),
+                (rx0, ry1, rx0, ry0),
+            )
+            for ax, ay, bx, by in faces:
+                arx, ary = ax - cam.x, ay - cam.y
+                brx, bry = bx - cam.x, by - cam.y
+                cz1 = arx * fwd_x + ary * fwd_y
+                cz2 = brx * fwd_x + bry * fwd_y
+                if cz1 < near_z and cz2 < near_z:
+                    continue
+                cx1 = arx * right_x + ary * right_y
+                cx2 = brx * right_x + bry * right_y
+                if cz1 < near_z:
+                    t = (near_z - cz1) / (cz2 - cz1)
+                    cx1 = cx1 + (cx2 - cx1) * t
+                    cz1 = near_z
+                elif cz2 < near_z:
+                    t = (near_z - cz2) / (cz1 - cz2)
+                    cx2 = cx2 + (cx1 - cx2) * t
+                    cz2 = near_z
+                sx1 = w * 0.5 + (cx1 / cz1) * focal
+                sx2 = w * 0.5 + (cx2 / cz2) * focal
+                if sx1 > sx2:
+                    sx1, sx2 = sx2, sx1
+                    cz1, cz2 = cz2, cz1
+                span = sx2 - sx1
+                if span < 0.5 or sx2 < 0 or sx1 >= w:
+                    continue
+                c0 = max(0, int(math.floor(sx1)))
+                c1 = min(w - 1, int(math.ceil(sx2)))
+                iz1, iz2 = 1.0 / cz1, 1.0 / cz2
+                for col in range(c0, c1 + 1):
+                    tt = max(0.0, min(1.0, (col - sx1) / span))
+                    iz = iz1 + (iz2 - iz1) * tt
+                    z = 1.0 / iz
+                    if z >= z_buffer[col]:
+                        continue
+                    yt = int(horizon - (fz_hi - cam.z) * focal * iz)
+                    yb = int(horizon - (fz_lo - cam.z) * focal * iz)
+                    cy0 = 0 if yt < 0 else yt
+                    cy1 = h - 1 if yb >= h else yb
+                    if cy1 < cy0:
+                        continue
+                    _fill_col(col, cy0, cy1, slab_rgb, alpha=0.84)
+                    if cy1 - cy0 >= 2:
+                        _fill_col(col, cy0, cy0, trim_rgb, alpha=0.92)
+                        _fill_col(col, cy1, cy1, trim_rgb, alpha=0.92)
+
+    # Phase 25: Additive colored glow orbs for UDMF dynamic point lights (9800-9802)
+    for th in map_data.things:
+        if th.type_id not in (9800, 9801, 9802):
+            continue
+        rx, ry = th.x - cam.x, th.y - cam.y
+        cz = rx * fwd_x + ry * fwd_y
+        if cz < 8.0 or cz > 1600.0:
+            continue
+        cx_s = rx * right_x + ry * right_y
+        sx = w * 0.5 + (cx_s / cz) * focal
+        if sx < -40 or sx >= w + 40:
+            continue
+        fl_t, _cl_t, _rt, _st = _find_sector_floor_ceil(map_data, th.x, th.y)
+        lz = fl_t + float(getattr(th, "z_height", 28) or 28)
+        sy = horizon - (lz - cam.z) * focal / cz
+        u_args = getattr(th, "udmf_args", ()) or ()
+        lr, lg, lb = (int(u_args[0]), int(u_args[1]), int(u_args[2])) if len(u_args) >= 3 else (255, 224, 128)
+        rad_px = max(3, min(28, int(22.0 * focal / cz)))
+        x0, x1 = max(0, int(sx - rad_px)), min(w - 1, int(sx + rad_px))
+        y0, y1 = max(0, int(sy - rad_px)), min(h - 1, int(sy + rad_px))
+        r2_max = float(rad_px * rad_px)
+        for col in range(x0, x1 + 1):
+            if cz >= z_buffer[col]:
+                continue
+            dxp = col - sx
+            for yy in range(y0, y1 + 1):
+                d2 = dxp * dxp + (yy - sy) * (yy - sy)
+                if d2 < r2_max:
+                    att = (1.0 - d2 / r2_max) * 0.42
+                    idx = yy * stride + col * 3
+                    nv_r = buf[idx] + int(lr * att)
+                    nv_g = buf[idx + 1] + int(lg * att)
+                    nv_b = buf[idx + 2] + int(lb * att)
+                    buf[idx] = 255 if nv_r > 255 else nv_r
+                    buf[idx + 1] = 255 if nv_g > 255 else nv_g
+                    buf[idx + 2] = 255 if nv_b > 255 else nv_b
+
     # Blend translucent Boom 260 glass windows back-to-front
     translucent_spans.sort(key=lambda sp: -sp[0])
     for tz, col, ty0, ty1, rgb in translucent_spans:
@@ -1000,13 +1114,18 @@ def draw_fps_canvas(
     render_h: int = 190,
     assets: Any = None,
     textured: bool = True,
+    show_hud: bool = True,
 ) -> None:
-    """Render interactive FPS frame onto a Tkinter Canvas with crosshair, HUD strip, and radar minimap."""
+    """Render interactive FPS frame onto a Tkinter Canvas with crosshair, Doom HUD strip, and radar minimap."""
+    import time
+
     cw = max(200, int(canvas.winfo_width() or 640))
     ch = max(160, int(canvas.winfo_height() or 420))
     canvas.delete("all")
 
+    t0 = time.perf_counter()
     ppm = render_fps_ppm(map_data, cam, width=render_w, height=render_h, assets=assets, textured=textured)
+    ms = (time.perf_counter() - t0) * 1000.0
     img = tk.PhotoImage(data=ppm)
     zoom_x = max(1, cw // render_w)
     zoom_y = max(1, ch // render_h)
@@ -1020,16 +1139,33 @@ def draw_fps_canvas(
     canvas.create_line(cx - 8, cy, cx + 8, cy, fill="#f2b84b", width=1)
     canvas.create_line(cx, cy - 8, cx, cy + 8, fill="#f2b84b", width=1)
 
-    _fl, _cl, role, _sid = _find_sector_floor_ceil(map_data, cam.x, cam.y)
-    is_tex = bool(textured and assets is not None and getattr(assets, "has_assets", False))
-    mode_tag = "TEX" if is_tex else "FLAT"
-    hud_txt = (
-        f"FPS [{mode_tag}]  ({int(cam.x)}, {int(cam.y)}, z={int(cam.z)})  "
-        f"Yaw {int(cam.angle_deg) % 360}°  [{role}]   "
-        "WASD/Arrows Move • Q/E Turn • Drag Look • T Tex/Flat"
-    )
-    canvas.create_rectangle(0, ch - 24, cw, ch, fill="#0b0d12", outline="#2c3342")
-    canvas.create_text(10, ch - 12, text=hud_txt, anchor="w", fill="#edf1f7", font=("DejaVu Sans Mono", 8))
+    if show_hud:
+        fl_h, cl_h, role, sid = _find_sector_floor_ceil(map_data, cam.x, cam.y)
+        sec = map_data.sectors[sid] if 0 <= sid < len(map_data.sectors) else None
+        lt_val = sec.light if sec else 160
+        l_col = getattr(sec, "light_color", "") if sec else ""
+        has_3df = bool(sec and sec.tag and any(int(f.get("target_tag", -1)) == sec.tag for f in getattr(map_data, "udmf_3d_floors", ())))
+        rm_name = role.upper()
+        for rm in map_data.rooms:
+            if rm.x0 <= cam.x <= rm.x1 and rm.y0 <= cam.y <= rm.y1:
+                rm_name = rm.name
+                break
+        is_tex = bool(textured and assets is not None and getattr(assets, "has_assets", False))
+        mode_tag = "TEX" if is_tex else "FLAT"
+        badge_3df = "  [3DF]" if has_3df else ""
+        canvas.create_rectangle(0, ch - 42, cw, ch, fill="#0e1118", outline="#384152")
+        canvas.create_line(0, ch - 21, cw, ch - 21, fill="#222836")
+        row1 = (
+            f"[{mode_tag}] {rm_name} ({role})  |  FL {fl_h}  CL {cl_h}  LT {lt_val}{badge_3df}  |  {ms:.0f} ms"
+        )
+        canvas.create_text(10, ch - 31, text=row1, anchor="w", fill="#f2b84b", font=("DejaVu Sans Mono", 8, "bold"))
+        if l_col:
+            canvas.create_rectangle(cw - 24, ch - 37, cw - 10, ch - 25, fill=l_col, outline="#ffffff")
+        row2 = (
+            f"Pos ({int(cam.x)}, {int(cam.y)}, z={int(cam.z)})  Yaw {int(cam.angle_deg) % 360}°   "
+            "•  WASD/Arrows Move  •  Q/E Turn  •  T Tex/Flat  •  H HUD"
+        )
+        canvas.create_text(10, ch - 10, text=row2, anchor="w", fill="#d5dce8", font=("DejaVu Sans Mono", 8))
 
     # Top-right corner minimap radar
     rw = 112

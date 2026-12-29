@@ -14,6 +14,8 @@ from .prefabs import (
     BUILTIN_PREFAB_NAMES,
     CUSTOM_PREFABS,
     PREFAB_FEATURE_TYPES,
+    PREFAB_GRID_BRUSHES,
+    PREFAB_GRID_SIZE,
     RoomPrefab,
     _slugify,
     delete_custom_prefab,
@@ -101,6 +103,10 @@ class PrefabLibraryDialog(tk.Toplevel):
         self._hazard_var = tk.BooleanVar(value=False)
         self._auto_var = tk.BooleanVar(value=False)
         self._feat_vars: dict[str, tk.BooleanVar] = {f: tk.BooleanVar(value=False) for f in PREFAB_FEATURE_TYPES}
+        self._grid_cells: dict[str, str] = {}
+        self._grid_things: list[dict[str, Any]] = []
+        self._grid_brush_var = tk.StringVar(value="pillar")
+        self._grid_sym_var = tk.BooleanVar(value=True)
         self._hint_var = tk.StringVar(value="")
         self._status_var = tk.StringVar(value="Browse built-in prefabs or save your own custom room recipes.")
 
@@ -295,6 +301,106 @@ class PrefabLibraryDialog(tk.Toplevel):
                 f, text=_FEATURE_LABELS.get(feat, feat), variable=self._feat_vars[feat],
                 style="Dark.TCheckbutton", command=self._draw_preview,
             ).grid(row=row_i, column=col, columnspan=2, sticky="w", pady=2)
+        r += (len(PREFAB_FEATURE_TYPES) + 1) // 2
+
+        # Phase 27: Visual 8x8 Prefab Grid Painter
+        ttk.Label(f, text="VISUAL GRID PAINTER (8×8)", style="Section.TLabel").grid(row=r, column=0, columnspan=4, sticky="w", pady=(10, 3))
+        r += 1
+        painter_row = ttk.Frame(f, style="Panel.TFrame")
+        painter_row.grid(row=r, column=0, columnspan=4, sticky="w", pady=(0, 8))
+        self._grid_canvas = tk.Canvas(
+            painter_row, width=224, height=224, bg=BG_CANVAS,
+            highlightthickness=1, highlightbackground=BORDER, cursor="crosshair",
+        )
+        self._grid_canvas.pack(side="left", padx=(0, 12))
+        self._grid_canvas.bind("<Button-1>", self._paint_grid_event)
+        self._grid_canvas.bind("<B1-Motion>", self._paint_grid_event)
+
+        brush_col = ttk.Frame(painter_row, style="Panel.TFrame")
+        brush_col.pack(side="left", anchor="n")
+        ttk.Label(brush_col, text="BRUSH", style="Section.TLabel").pack(anchor="w", pady=(0, 3))
+        brush_labels = {
+            "floor": "Floor (Erase)",
+            "pillar": "Solid Pillar",
+            "raised": "Raised (+16u)",
+            "sunken": "Sunken Hazard",
+            "light": "Overhead Light",
+            "console": "Console Block",
+        }
+        for bname in PREFAB_GRID_BRUSHES:
+            tk.Radiobutton(
+                brush_col, text=brush_labels.get(bname, bname.title()),
+                variable=self._grid_brush_var, value=bname,
+                bg=BG_PANEL, fg=FG_PRIMARY, selectcolor=BG_CARD,
+                activebackground=BG_PANEL, activeforeground=GOLD,
+                highlightthickness=0, anchor="w", font=(self._ui_font, 8),
+            ).pack(anchor="w", pady=1)
+        ttk.Checkbutton(
+            brush_col, text="4-Way Symmetry", variable=self._grid_sym_var, style="Dark.TCheckbutton",
+        ).pack(anchor="w", pady=(8, 4))
+        b_clr = ttk.Button(brush_col, text="Clear Grid", style="Dark.TButton", command=self._clear_grid)
+        b_clr.pack(fill="x", pady=(2, 0))
+        attach_tooltip(b_clr, "Clear all painted cells from the 8×8 prefab layout grid.", title="Clear Grid")
+        self._draw_grid_canvas()
+
+    def _brush_color(self, brush: str) -> str:
+        return {
+            "pillar": "#5c677d",
+            "raised": "#b59d65",
+            "sunken": "#3a8f49",
+            "light": "#f2d679",
+            "console": "#38bdf8",
+        }.get(brush, "#252b38")
+
+    def _draw_grid_canvas(self) -> None:
+        if not hasattr(self, "_grid_canvas"):
+            return
+        gc = self._grid_canvas
+        gc.delete("all")
+        cell_px = 224 // PREFAB_GRID_SIZE
+        for gy in range(PREFAB_GRID_SIZE):
+            for gx in range(PREFAB_GRID_SIZE):
+                b = self._grid_cells.get(f"{gx},{gy}", "floor")
+                x0, y0 = gx * cell_px, gy * cell_px
+                gc.create_rectangle(
+                    x0, y0, x0 + cell_px, y0 + cell_px,
+                    fill=self._brush_color(b), outline="#1a1f2a", width=1,
+                )
+        # Subtle center crosshair guides
+        mid = (PREFAB_GRID_SIZE * cell_px) // 2
+        gc.create_line(mid, 0, mid, 224, fill="#495468", dash=(2, 2))
+        gc.create_line(0, mid, 224, mid, fill="#495468", dash=(2, 2))
+
+    def paint_grid_cell(self, gx: int, gy: int, brush: str | None = None) -> None:
+        """Paint a cell (with optional 4-way symmetry) on the 8x8 visual prefab grid."""
+        if not (0 <= gx < PREFAB_GRID_SIZE and 0 <= gy < PREFAB_GRID_SIZE):
+            return
+        b = (brush or self._grid_brush_var.get() or "pillar").strip().lower()
+        coords = [(gx, gy)]
+        if self._grid_sym_var.get():
+            mx, my = PREFAB_GRID_SIZE - 1 - gx, PREFAB_GRID_SIZE - 1 - gy
+            coords.extend([(mx, gy), (gx, my), (mx, my)])
+        for cx, cy in dict.fromkeys(coords):
+            key = f"{cx},{cy}"
+            if b == "floor":
+                self._grid_cells.pop(key, None)
+            else:
+                self._grid_cells[key] = b
+        self._draw_grid_canvas()
+        self._draw_preview()
+
+    def _paint_grid_event(self, event: Any) -> None:
+        cell_px = 224 // PREFAB_GRID_SIZE
+        gx = int(event.x // cell_px)
+        gy = int(event.y // cell_px)
+        if _slugify(self._name_var.get()) in BUILTIN_PREFAB_NAMES:
+            self._status_var.set("Built-in template is read-only — click 'New / Clone Selected' to paint & save.")
+        self.paint_grid_cell(gx, gy)
+
+    def _clear_grid(self) -> None:
+        self._grid_cells.clear()
+        self._draw_grid_canvas()
+        self._draw_preview()
 
     # ------------------------------------------------------------------ Data Binding
     def _refresh_lists(self, select_key: str | None = None) -> None:
@@ -359,6 +465,9 @@ class PrefabLibraryDialog(tk.Toplevel):
         self._auto_var.set(pf.name in self._enabled)
         for fk, fvar in self._feat_vars.items():
             fvar.set(fk in pf.features)
+        self._grid_cells = dict(getattr(pf, "grid_cells", {}) or {})
+        self._grid_things = list(getattr(pf, "grid_things", []) or [])
+        self._draw_grid_canvas()
 
         if pf.name in BUILTIN_PREFAB_NAMES:
             self._hint_var.set("Built-in prefab (read-only template). Clone or change Slug ID to save custom copy.")
@@ -390,6 +499,8 @@ class PrefabLibraryDialog(tk.Toplevel):
             is_octagon=bool(self._octagon_var.get()),
             has_hazard=bool(self._hazard_var.get()),
             features=feats,
+            grid_cells=dict(self._grid_cells),
+            grid_things=list(self._grid_things),
             builtin=False,
         ).normalize()
 

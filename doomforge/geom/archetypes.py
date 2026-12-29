@@ -2243,9 +2243,12 @@ def _stamp_prefab_features(
     ceil_t: str,
     pillar_cells_map: dict[int, set[tuple[int, int]]],
     hazard_cells_map: dict[int, set[tuple[int, int]]],
+    *,
+    grid_cells: dict[str, str] | None = None,
+    portal_cells: set[tuple[int, int]] | None = None,
 ) -> None:
     """Stamp custom interior prefab features strictly inside [gx0+3, gx1-3) x [gy0+3, gy1-3)."""
-    if not features:
+    if not features and not grid_cells:
         return
     theme = get_theme(room.theme_name)
     ix0, ix1 = room.gx0 + 3, room.gx1 - 3
@@ -2382,6 +2385,74 @@ def _stamp_prefab_features(
                 )
                 for c in pts:
                     cells[c] = ("full", sid)
+
+    # Phase 27: Stamp custom 8x8 visual prefab grid cells safely centered inside interior
+    if grid_cells:
+        p_avoid = portal_cells or set()
+        ox0 = (room.gx0 + room.gx1 - 8) // 2
+        oy0 = (room.gy0 + room.gy1 - 8) // 2
+        s_cache: dict[str, int] = {}
+        for key, brush in grid_cells.items():
+            if "," not in key:
+                continue
+            gx_s, gy_s = key.split(",", 1)
+            try:
+                lx, ly = int(gx_s), int(gy_s)
+            except ValueError:
+                continue
+            wx = ox0 + lx
+            wy = oy0 + (7 - ly)
+            if not (room.gx0 + 2 <= wx < room.gx1 - 2 and room.gy0 + 2 <= wy < room.gy1 - 2):
+                continue
+            c = (wx, wy)
+            if c in hset or any(abs(wx - px) <= 1 and abs(wy - py) <= 1 for px, py in p_avoid):
+                continue
+            ent = cells.get(c)
+            if not ent or ent[0] != "full":
+                continue
+            if brush == "pillar":
+                cells.pop(c, None)
+                pset.add(c)
+                continue
+            if brush not in s_cache:
+                if brush == "raised":
+                    s_cache[brush] = _new_sector(
+                        sectors, cell_theme, sector_wall_tex,
+                        floor_h=room.floor_h + 16, ceil_h=max(room.ceil_h, room.floor_h + 128),
+                        floor_tex=theme.pedestal_floor, ceil_tex=ceil_t,
+                        light=min(248, room.light + 12), role="pedestal",
+                        room_id=room.room_id, theme_name=room.theme_name, wall_tex=theme.trim_lower,
+                    )
+                elif brush == "sunken":
+                    s_cache[brush] = _new_sector(
+                        sectors, cell_theme, sector_wall_tex,
+                        floor_h=room.floor_h - 16, ceil_h=room.ceil_h,
+                        floor_tex=theme.hazard_flat, ceil_tex=ceil_t,
+                        light=min(248, room.light + 8), special=theme.hazard_special, role="hazard",
+                        room_id=room.room_id, theme_name=room.theme_name, wall_tex=theme.trim_lower,
+                    )
+                elif brush == "light":
+                    s_cache[brush] = _new_sector(
+                        sectors, cell_theme, sector_wall_tex,
+                        floor_h=room.floor_h, ceil_h=room.ceil_h + 16,
+                        floor_tex=floor_t, ceil_tex=theme.light_flat,
+                        light=min(248, room.light + 40), role="room",
+                        room_id=room.room_id, theme_name=room.theme_name, wall_tex=wall_t,
+                    )
+                elif brush == "console":
+                    s_cache[brush] = _new_sector(
+                        sectors, cell_theme, sector_wall_tex,
+                        floor_h=room.floor_h + 36, ceil_h=room.ceil_h,
+                        floor_tex=theme.pedestal_floor, ceil_tex=ceil_t,
+                        light=min(248, room.light + 20), role="pedestal",
+                        room_id=room.room_id, theme_name=room.theme_name, wall_tex=theme.console_tex,
+                    )
+            if brush in s_cache:
+                cells[c] = ("full", s_cache[brush])
+                if brush == "sunken":
+                    hset.add(c)
+                elif brush == "console":
+                    pset.add(c)
 
 
 def _stamp_courtyard_parapets(

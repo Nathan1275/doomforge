@@ -191,6 +191,10 @@ class CanvasViewMixin:
             elif key == "t":
                 self._fps_textured = not bool(getattr(self, "_fps_textured", True))
                 self.status_var.set(f"FPS preview rendering: {'Textured (IWAD)' if self._fps_textured else 'Flat theme shaded'}.")
+            elif key == "h":
+                if hasattr(self, "_fps_hud_var"):
+                    self._fps_hud_var.set(not bool(self._fps_hud_var.get()))
+                    self.status_var.set(f"FPS HUD bar: {'Shown' if self._fps_hud_var.get() else 'Hidden'}.")
             self._redraw_map()
 
 
@@ -926,6 +930,7 @@ class CanvasViewMixin:
                 c, md, self._fps_cam,
                 assets=self._get_fps_assets(md),
                 textured=bool(getattr(self, "_fps_textured", True)),
+                show_hud=bool(self._fps_hud_var.get()) if hasattr(self, "_fps_hud_var") else True,
             )
             return
 
@@ -1204,14 +1209,49 @@ class CanvasViewMixin:
                 c.create_oval(sx - r, sy - r, sx + r, sy + r, fill="#f72585", outline="#ffffff", width=1)
                 c.create_rectangle(bx - r, by - r, bx + r, by + r, fill="#b5179e", outline="#ffffff", width=1)
 
+            msw_tags = {
+                sw.get("tag")
+                for mpz in (getattr(md, "multi_switch_puzzles", ()) or ())
+                for sw in mpz.get("switches", ())
+                if sw.get("tag") is not None
+            }
             for rsw in getattr(md, "remote_switch_links", ()) or ():
+                if rsw.get("tag") in msw_tags:
+                    continue
                 sx, sy = self._w2s(*rsw["switch_pos"])
                 vx, vy = self._w2s(*rsw["vault_pos"])
-                curve = sample_quad_bezier((sx, sy), (vx, vy), steps=12, lift=0.18)
+                curve = sample_quad_bezier((sx, sy), (vx, vy), steps=28, lift=0.14)
                 flat = [coord for pt in curve for coord in pt]
                 c.create_line(*flat, fill="#ffd43b", dash=(4, 3), width=1.6, arrow=tk.LAST)
                 r = max(3.5, min(6.5, 14 * self._zoom))
                 c.create_oval(sx - r, sy - r, sx + r, sy + r, fill="#ffd43b", outline="#0b0d12", width=1)
+
+            for mpz in getattr(md, "multi_switch_puzzles", ()) or ():
+                vx, vy = self._w2s(*mpz["vault_pos"])
+                c.create_rectangle(vx - 16, vy - 7, vx + 16, vy + 7, fill="#0b2230", outline="#38d9a9", width=1.4)
+                c.create_text(vx, vy, text=f"LOCK({mpz.get('total', 2)})", fill="#38d9a9", font=(self.mono_font, 6, "bold"))
+                for sw in mpz.get("switches", ()):
+                    sx, sy = self._w2s(*sw["pos"])
+                    curve = sample_quad_bezier((sx, sy), (vx, vy), steps=12, lift=0.22)
+                    c.create_line(*[co for pt in curve for co in pt], fill="#38d9a9", dash=(5, 3), width=1.6, arrow=tk.LAST)
+                    c.create_oval(sx - 7, sy - 7, sx + 7, sy + 7, fill="#38d9a9", outline="#0b0d12", width=1)
+                    c.create_text(sx, sy, text=f"{sw['step']}/{sw['total']}", fill="#0b0d12", font=(self.mono_font, 5, "bold"))
+
+            for dm in getattr(md, "dropoff_markers", ()) or ():
+                fx, fy = self._w2s(*dm["from_pos"])
+                tx, ty = self._w2s(*dm["to_pos"])
+                c.create_line(fx, fy, tx, ty, fill="#ff922b", width=2.2, arrow=tk.LAST, dash=(3, 2))
+                mx, my = (fx + tx) * 0.5, (fy + ty) * 0.5
+                c.create_rectangle(mx - 15, my - 6, mx + 15, my + 6, fill="#2b1908", outline="#ff922b", width=1)
+                c.create_text(mx, my, text="DROP", fill="#ffd8a8", font=(self.mono_font, 5, "bold"))
+
+            for f3d in getattr(md, "udmf_3d_floors", ()) or ():
+                for rx0, ry0, rx1, ry1 in f3d.get("rects", ()):
+                    x0s, y0s = self._w2s(rx0, ry0)
+                    x1s, y1s = self._w2s(rx1, ry1)
+                    c.create_rectangle(x0s, y0s, x1s, y1s, outline="#4ecdc4", width=1.8, dash=(4, 2))
+                    if self._zoom >= 0.14:
+                        c.create_text((x0s + x1s) * 0.5, (y0s + y1s) * 0.5, text="OVERPASS" if f3d.get("is_overpass") else "3DF", fill="#4ecdc4", font=(self.mono_font, 6, "bold"))
 
             for tr in md.trap_markers:
                 tx, ty = self._w2s(*tr["trigger_pos"])
@@ -1253,6 +1293,15 @@ class CanvasViewMixin:
                 if show_mechanics:
                     sx, sy = self._w2s(th.x, th.y)
                     c.create_oval(sx - 3, sy - 3, sx + 3, sy + 3, fill="#00e5ff", outline="#0b0d12")
+                continue
+            if cat == "light":
+                if show_mechanics or show_items:
+                    sx, sy = self._w2s(th.x, th.y)
+                    ua = getattr(th, "udmf_args", ()) or ()
+                    lhex = f"#{ua[0]:02x}{ua[1]:02x}{ua[2]:02x}" if len(ua) >= 3 else "#ffe066"
+                    lr = max(6, min(20, 48 * self._zoom))
+                    c.create_oval(sx - lr, sy - lr, sx + lr, sy + lr, fill=lhex, outline="", stipple="gray25")
+                    c.create_oval(sx - 2.5, sy - 2.5, sx + 2.5, sy + 2.5, fill=lhex, outline="#ffffff", width=0.5)
                 continue
             sx, sy = self._w2s(th.x, th.y)
             rad = max(2.5, min(9, (tdef.radius if tdef else 16) * self._zoom * 0.55))
@@ -1534,8 +1583,16 @@ class CanvasViewMixin:
                 draw.text((mx - 23, my - 6), "TP WING", fill="#00f5d4")
         for sb in md.switch_bar_links:
             draw.line([pt(*sb["switch_pos"]), pt(*sb["bar_pos"])], fill="#f72585", width=2)
+        msw_tags = {
+            sw.get("tag")
+            for mpz in (getattr(md, "multi_switch_puzzles", ()) or ())
+            for sw in mpz.get("switches", ())
+            if sw.get("tag") is not None
+        }
         for rsw in getattr(md, "remote_switch_links", ()) or ():
-            _dashed_poly(sample_quad_bezier(pt(*rsw["switch_pos"]), pt(*rsw["vault_pos"]), steps=12, lift=0.18), "#ffd43b", w_px=2)
+            if rsw.get("tag") in msw_tags:
+                continue
+            _dashed_poly(sample_quad_bezier(pt(*rsw["switch_pos"]), pt(*rsw["vault_pos"]), steps=28, lift=0.14), "#ffd43b", w_px=2)
         for tr in md.trap_markers:
             draw.line([pt(*tr["trigger_pos"]), pt(*tr["closet_pos"])], fill="#ff6b35", width=2)
         for br in md.bridge_links:

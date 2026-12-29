@@ -268,9 +268,37 @@ def _draw_2d_panel(
             draw.text((mx - 23, my - 6), "TP WING", fill="#00f5d4", font=font_small)
     for sb in md.switch_bar_links:
         draw.line([pt(*sb["switch_pos"]), pt(*sb["bar_pos"])], fill="#f72585", width=2)
+    msw_tags = {
+        sw.get("tag")
+        for mpz in (getattr(md, "multi_switch_puzzles", ()) or ())
+        for sw in mpz.get("switches", ())
+        if sw.get("tag") is not None
+    }
     for rsw in getattr(md, "remote_switch_links", ()) or ():
-        curve = sample_quad_bezier(pt(*rsw["switch_pos"]), pt(*rsw["vault_pos"]), steps=12, lift=0.18)
+        if rsw.get("tag") in msw_tags:
+            continue
+        curve = sample_quad_bezier(pt(*rsw["switch_pos"]), pt(*rsw["vault_pos"]), steps=28, lift=0.14)
         _draw_dashed_poly(curve, "#ffd43b", width_px=2)
+    for mpz in getattr(md, "multi_switch_puzzles", ()) or ():
+        vp = pt(*mpz["vault_pos"])
+        draw.rectangle([vp[0] - 14, vp[1] - 7, vp[0] + 14, vp[1] + 7], fill="#0b2230", outline="#38d9a9")
+        draw.text((vp[0] - 11, vp[1] - 5), "LOCK", fill="#38d9a9", font=font_small)
+        for sw in mpz.get("switches", ()):
+            sp = pt(*sw["pos"])
+            curve = sample_quad_bezier(sp, vp, steps=28, lift=0.14)
+            _draw_dashed_poly(curve, "#38d9a9", width_px=2)
+            draw.ellipse([sp[0] - 8, sp[1] - 8, sp[0] + 8, sp[1] + 8], fill="#38d9a9", outline="#0b0d12")
+            draw.text((sp[0] - 4, sp[1] - 5), str(sw["step"]), fill="#0b0d12", font=font_small)
+    for dm in getattr(md, "dropoff_markers", ()) or ():
+        fp, tp = pt(*dm["from_pos"]), pt(*dm["to_pos"])
+        draw.line([fp, tp], fill="#ff922b", width=3)
+        mx, my = (fp[0] + tp[0]) * 0.5, (fp[1] + tp[1]) * 0.5
+        draw.rectangle([mx - 15, my - 7, mx + 15, my + 7], fill="#2b1908", outline="#ff922b")
+        draw.text((mx - 12, my - 5), "DROP", fill="#ffd8a8", font=font_small)
+    for f3d in getattr(md, "udmf_3d_floors", ()) or ():
+        for rx0, ry0, rx1, ry1 in f3d.get("rects", ()):
+            a, b = pt(rx0, ry0), pt(rx1, ry1)
+            draw.rectangle([min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])], outline="#4ecdc4", width=2)
     for tr in md.trap_markers:
         draw.line([pt(*tr["trigger_pos"]), pt(*tr["closet_pos"])], fill="#ff6b35", width=2)
     for br in md.bridge_links:

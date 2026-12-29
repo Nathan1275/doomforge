@@ -333,8 +333,12 @@ class DoomForgeApp(ThemeStyleMixin, TabsBuilderMixin, InspectorPanelMixin, Canva
             "bundle_dehacked": tk.BooleanVar(value=self.config.bundle_dehacked),
             "bundle_music": tk.BooleanVar(value=self.config.bundle_music),
             "include_udmf_3d_floors": tk.BooleanVar(value=self.config.include_udmf_3d_floors),
+            "include_udmf_overpasses": tk.BooleanVar(value=self.config.include_udmf_overpasses),
             "include_udmf_slopes": tk.BooleanVar(value=self.config.include_udmf_slopes),
             "include_udmf_colored_lights": tk.BooleanVar(value=self.config.include_udmf_colored_lights),
+            "include_udmf_dynamic_lights": tk.BooleanVar(value=self.config.include_udmf_dynamic_lights),
+            "include_oneway_shortcuts": tk.BooleanVar(value=self.config.include_oneway_shortcuts),
+            "include_multi_switches": tk.BooleanVar(value=self.config.include_multi_switches),
             "mutator": tk.StringVar(value=self.config.mutator),
         }
 
@@ -566,6 +570,7 @@ class DoomForgeApp(ThemeStyleMixin, TabsBuilderMixin, InspectorPanelMixin, Canva
             activebackground=ACCENT, activeforeground="#ffffff",
         )
         self._file_menu.add_command(label="Open External WAD…", command=self._on_open_external_wad)
+        self._file_menu.add_command(label="Remix Loaded WAD…", command=self._on_remix_external_wad)
         self._file_menu.add_separator()
         self._file_menu.add_command(label="Save Preset…", command=self._on_save_preset)
         self._file_menu.add_command(label="Load Preset…", command=self._on_load_preset)
@@ -573,6 +578,8 @@ class DoomForgeApp(ThemeStyleMixin, TabsBuilderMixin, InspectorPanelMixin, Canva
         self._file_menu.add_command(label="Export WAD…", command=self._on_export_wad)
         self._file_menu.add_command(label="Export 2D/3D PNG…", command=self._on_export_png)
         self._file_menu.add_command(label="Export Map Sheet…", command=self._on_export_sheet)
+        self._file_menu.add_command(label="Export idgames .txt…", command=self._on_export_idgames_txt)
+        self._file_menu.add_command(label="Export HTML Showcase…", command=self._on_export_html_showcase)
         self._file_btn.configure(menu=self._file_menu)
         self._file_btn.pack(side="left", padx=2)
         attach_tooltip(self._file_btn, "file_menu")
@@ -846,7 +853,20 @@ class DoomForgeApp(ThemeStyleMixin, TabsBuilderMixin, InspectorPanelMixin, Canva
         ttk.Label(hover_strip, textvariable=self.hover_var, style="Hover.TLabel").pack(side="left", fill="x", expand=True)
         ttk.Label(hover_strip, textvariable=self.sel_summary_var, style="Hover.TLabel", foreground=GOLD).pack(side="right")
 
+        # Phase 27: Multi-Map Campaign Filmstrip (auto-shown when len(maps) > 1)
+        self._filmstrip_frame = ttk.Frame(center, style="Header.TFrame", height=64)
+        self._filmstrip_canvas = tk.Canvas(
+            self._filmstrip_frame, height=62, bg="#0d1017",
+            highlightthickness=0, borderwidth=0, cursor="hand2",
+        )
+        self._filmstrip_canvas.pack(side="left", fill="x", expand=True)
+        self._filmstrip_canvas.bind("<Button-1>", self._on_filmstrip_click)
+        self._filmstrip_canvas.bind("<Configure>", lambda _e: self._redraw_filmstrip())
+        self._filmstrip_boxes: list[tuple[int, int, int]] = []  # (x0, x1, map_idx)
+        self._filmstrip_visible = False
+
         # Interactive Canvas
+        self._fps_hud_var = tk.BooleanVar(value=True)
         self.canvas = tk.Canvas(center, bg=BG_CANVAS, highlightthickness=0, borderwidth=0, cursor="crosshair", takefocus=1)
         self.canvas.pack(side="top", fill="both", expand=True)
         self.canvas.bind("<Configure>", lambda _e: self._redraw_map())
@@ -865,6 +885,7 @@ class DoomForgeApp(ThemeStyleMixin, TabsBuilderMixin, InspectorPanelMixin, Canva
         self.canvas.bind("<Key-a>", lambda _e: self._on_viewport_key("a"))
         self.canvas.bind("<Key-d>", lambda _e: self._on_viewport_key("d"))
         self.canvas.bind("<Key-t>", lambda _e: self._on_viewport_key("t"))
+        self.canvas.bind("<Key-h>", lambda _e: self._on_viewport_key("h"))
         self.canvas.bind("<Up>", lambda _e: self._on_viewport_key("w"))
         self.canvas.bind("<Down>", lambda _e: self._on_viewport_key("s"))
         self.canvas.bind("<Left>", lambda _e: self._on_viewport_key("q"))
@@ -1708,6 +1729,109 @@ class DoomForgeApp(ThemeStyleMixin, TabsBuilderMixin, InspectorPanelMixin, Canva
             messagebox.showerror("Open WAD Failed", str(exc))
 
 
+    def remix_current_wad(self, *, output_path: str | Path | None = None) -> Any:
+        """Remix currently loaded WAD with active mutator & packaging toggles."""
+        from .wad_loader import remix_external_wad
+
+        if self.current_wad is None or not self.current_wad.wad_bytes:
+            raise RuntimeError("No WAD is currently loaded.")
+        cfg = self._read_config_from_vars()
+        gen = remix_external_wad(
+            self.current_wad.wad_bytes,
+            mutator=cfg.mutator,
+            bundle_skies=cfg.bundle_skies,
+            bundle_dehacked=cfg.bundle_dehacked,
+            bundle_music=cfg.bundle_music,
+            bundle_title_graphics=cfg.bundle_title_graphics,
+            wad_title=cfg.wad_title or self.current_wad.config.wad_title,
+            seed=cfg.seed,
+        )
+        if output_path is not None:
+            Path(output_path).write_bytes(gen.wad_bytes)
+        from .themes import get_all_theme_flats, get_all_theme_textures
+        from .wad import parse_wad_texture_pack
+        a_tex = set(get_all_theme_textures(include_external=True))
+        a_flats = set(get_all_theme_flats(include_external=True))
+        for src_cand in (self.current_wad.wad_bytes, getattr(self, "_loaded_external_path", None)):
+            if src_cand:
+                try:
+                    sp = parse_wad_texture_pack(src_cand)
+                    a_tex.update(sp.get("all_textures", ()))
+                    a_flats.update(sp.get("all_flats", ()))
+                except Exception:
+                    pass
+        self.current_wad = gen
+        self.current_report = validate_wad(
+            gen.wad_bytes,
+            game=gen.config.game,
+            map_format=gen.config.map_format,
+            allowed_textures=a_tex,
+            allowed_flats=a_flats,
+        )
+        self.active_map_index = 0
+        self._fps_cam = None
+        self._rebuild_map_switcher()
+        self._update_status_badge()
+        self._populate_inspector()
+        self.fit_view()
+        self.status_var.set(f"Remixed WAD ({cfg.mutator}) — {len(gen.wad_bytes):,} bytes")
+        return gen
+
+
+    def _on_remix_external_wad(self) -> None:
+        if self.current_wad is None:
+            messagebox.showwarning("Remix WAD", "Open or generate a WAD first.")
+            return
+        out = filedialog.asksaveasfilename(
+            title="Save Remixed PWAD (Cancel to preview in studio only)",
+            defaultextension=".wad",
+            filetypes=[("Doom PWAD", "*.wad"), ("All files", "*.*")],
+        )
+        try:
+            self.remix_current_wad(output_path=out or None)
+        except Exception as exc:
+            messagebox.showerror("Remix Failed", str(exc))
+
+
+    def _on_export_idgames_txt(self) -> None:
+        if self.current_wad is None:
+            return
+        from .release_pack import generate_idgames_txt
+
+        path = filedialog.asksaveasfilename(
+            title="Export idgames Release .txt",
+            defaultextension=".txt",
+            filetypes=[("Text File", "*.txt"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            p = Path(path)
+            p.write_text(generate_idgames_txt(self.current_wad, wad_filename=p.with_suffix(".wad").name), encoding="utf-8")
+            self.status_var.set(f"Exported idgames release sheet: {p.name}")
+        except Exception as exc:
+            messagebox.showerror("Export .txt Failed", str(exc))
+
+
+    def _on_export_html_showcase(self) -> None:
+        if self.current_wad is None:
+            return
+        from .release_pack import export_html_showcase
+
+        path = filedialog.asksaveasfilename(
+            title="Export HTML5 Showcase Gallery",
+            defaultextension=".html",
+            filetypes=[("HTML File", "*.html"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            out = export_html_showcase(self.current_wad, path, include_engine_shots=False)
+            self.status_var.set(f"Exported HTML5 showcase: {out.name}")
+        except Exception as exc:
+            messagebox.showerror("Export Showcase Failed", str(exc))
+
+
     def trigger_generate(self, immediate: bool = False) -> None:
         if self._debounce_id is not None:
             self.root.after_cancel(self._debounce_id)
@@ -1782,10 +1906,68 @@ class DoomForgeApp(ThemeStyleMixin, TabsBuilderMixin, InspectorPanelMixin, Canva
         self.root.after(40, self._poll_results)
 
 
+    def _redraw_filmstrip(self) -> None:
+        if not hasattr(self, "_filmstrip_frame") or not hasattr(self, "_filmstrip_canvas"):
+            return
+        maps = self.current_wad.maps if self.current_wad else []
+        if len(maps) <= 1:
+            if self._filmstrip_visible:
+                self._filmstrip_frame.pack_forget()
+                self._filmstrip_visible = False
+            self._filmstrip_boxes = []
+            return
+        if not self._filmstrip_visible:
+            self._filmstrip_frame.pack(side="bottom", fill="x", before=self.canvas)
+            self._filmstrip_visible = True
+        fc = self._filmstrip_canvas
+        fc.delete("all")
+        self._filmstrip_boxes = []
+        card_w, card_h, gap = 92, 54, 6
+        max_mon = max((gm.map_data.stats.monsters_medium if gm.map_data.stats else 0) for gm in maps) or 1
+        x = 6
+        for idx, gm in enumerate(maps):
+            md = gm.map_data
+            is_act = idx == self.active_map_index
+            bg = "#1e2636" if is_act else "#141822"
+            ol = GOLD if is_act else "#2c3342"
+            fc.create_rectangle(x, 4, x + card_w, 4 + card_h, fill=bg, outline=ol, width=2 if is_act else 1)
+            bx0, by0, bx1, by1 = md.bounds
+            bw = max(1.0, float(bx1 - bx0))
+            bh = max(1.0, float(by1 - by0))
+            sc = min((card_w - 14) / bw, (card_h - 24) / bh)
+            cx_card = x + card_w * 0.5
+            cy_card = 4 + 26
+            t_col = get_theme(md.theme if md.theme != "mixed" else "techbase").preview_floor
+            for rm in md.rooms[:28]:
+                rx0 = cx_card + ((rm.x0 + rm.x1) * 0.5 - (bx0 + bx1) * 0.5) * sc - max(1.5, (rm.x1 - rm.x0) * sc * 0.5)
+                rx1 = cx_card + ((rm.x0 + rm.x1) * 0.5 - (bx0 + bx1) * 0.5) * sc + max(1.5, (rm.x1 - rm.x0) * sc * 0.5)
+                ry0 = cy_card - ((rm.y0 + rm.y1) * 0.5 - (by0 + by1) * 0.5) * sc - max(1.5, (rm.y1 - rm.y0) * sc * 0.5)
+                ry1 = cy_card - ((rm.y0 + rm.y1) * 0.5 - (by0 + by1) * 0.5) * sc + max(1.5, (rm.y1 - rm.y0) * sc * 0.5)
+                fc.create_rectangle(rx0, ry0, rx1, ry1, fill=t_col, outline="")
+            grade = str(((md.diagnostics or {}).get("summary") or {}).get("grade", "-"))
+            fc.create_text(x + 5, 11, text=md.slot, anchor="w", fill="#f8fafc", font=(self.mono_font, 6, "bold"))
+            fc.create_text(x + card_w - 5, 11, text=grade, anchor="e", fill=GOLD if grade == "A" else "#94a3b8", font=(self.mono_font, 6, "bold"))
+            m_cnt = md.stats.monsters_medium if md.stats else 0
+            bar_w = int((card_w - 8) * min(1.0, m_cnt / max_mon))
+            fc.create_rectangle(x + 4, 4 + card_h - 6, x + card_w - 4, 4 + card_h - 3, fill="#222736", outline="")
+            if bar_w > 0:
+                fc.create_rectangle(x + 4, 4 + card_h - 6, x + 4 + bar_w, 4 + card_h - 3, fill=ACCENT, outline="")
+            self._filmstrip_boxes.append((x, x + card_w, idx))
+            x += card_w + gap
+
+
+    def _on_filmstrip_click(self, event: Any) -> None:
+        for x0, x1, idx in self._filmstrip_boxes:
+            if x0 <= event.x <= x1:
+                self._select_map(idx)
+                return
+
+
     def _rebuild_map_switcher(self) -> None:
         for child in self.switcher_frame.winfo_children():
             child.destroy()
         if not self.current_wad:
+            self._redraw_filmstrip()
             return
         maps = self.current_wad.maps
         if len(maps) == 1:
@@ -1795,6 +1977,7 @@ class DoomForgeApp(ThemeStyleMixin, TabsBuilderMixin, InspectorPanelMixin, Canva
                 style="Header.TLabel",
                 font=(self.mono_font, 9, "bold"),
             ).pack(side="left", padx=(0, 4))
+            self._redraw_filmstrip()
             return
         shown = maps[:8]
         for idx, gm in enumerate(shown):
@@ -1815,6 +1998,7 @@ class DoomForgeApp(ThemeStyleMixin, TabsBuilderMixin, InspectorPanelMixin, Canva
             cb.current(self.active_map_index)
             cb.bind("<<ComboboxSelected>>", lambda e: self._select_map(cb.current()))
             cb.pack(side="left", padx=(4, 0))
+        self._redraw_filmstrip()
 
 
     def _select_map(self, idx: int) -> None:

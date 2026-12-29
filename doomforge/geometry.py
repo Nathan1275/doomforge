@@ -44,6 +44,7 @@ from .geom.mechanics import (
     _stamp_exit_alcove,
     _stamp_secret_exit_alcove,
     _stamp_remote_switch_vault,
+    _stamp_multi_switch_vault,
     _stamp_raising_bridge,
     _stamp_room_entry_traps,
     _apply_dynamic_lighting,
@@ -127,6 +128,8 @@ def build_geometry(
     teleporter_links: list[dict[str, Any]] = []
     switch_bar_links: list[dict[str, Any]] = []
     remote_switch_links: list[dict[str, Any]] = []
+    dropoff_markers: list[dict[str, Any]] = []
+    multi_switch_puzzles: list[dict[str, Any]] = []
     trap_markers: list[dict[str, Any]] = []
     bridge_links: list[dict[str, Any]] = []
     crusher_markers: list[dict[str, Any]] = []
@@ -140,6 +143,7 @@ def build_geometry(
     shaped_room_count = 0
     overlook_count = 0
     boss_arena_count = 0
+    udmf_overpass_count = 0
 
     base_light, outdoor_light = LIGHT_MOOD_OFFSETS[config.lighting]
     rooms_by_id = {r.room_id: r for r in plan.rooms}
@@ -403,10 +407,12 @@ def build_geometry(
                 floor_t, ceil_t, wall_t, config, rng,
             )
 
-        if pf is not None and pf.features and r.role not in ("start", "exit", "key_shrine", "secret"):
+        if pf is not None and (pf.features or getattr(pf, "grid_cells", None)) and r.role not in ("start", "exit", "key_shrine", "secret"):
             _stamp_prefab_features(
                 r, pf.features, cells, sectors, cell_theme, sector_wall_tex,
                 wall_t, floor_t, ceil_t, pillar_cells, hazard_cells,
+                grid_cells=getattr(pf, "grid_cells", None),
+                portal_cells=portal_cells_by_room[r.room_id],
             )
 
         if config.include_parapets and r.is_outdoor:
@@ -757,6 +763,139 @@ def build_geometry(
             crusher_markers.append({"x": cx_cr, "y": cy_cr, "tag": crusher_tag})
             crushers_placed += 1
 
+    # 2b. Phase 24: One-way dropoff loop shortcuts (elevated high ledge dropping >=48u to lower wing)
+    if config.include_oneway_shortcuts:
+        drop_placed = 0
+        for st in corridors:
+            if drop_placed >= 2:
+                break
+            if not st.edge.is_loop or st.is_secret or st.edge.key_color is not None or st.edge.switch_bar_id is not None:
+                continue
+            if st.bar_indices or st.lift_slices or len(st.footprints) < 2:
+                continue
+            # Skip locked doors (unlocked doors on loop chute are converted to open dropoff)
+            if any(v is not None for v in st.door_indices.values()):
+                continue
+            ra = rooms_by_id[st.room_a_id]
+            rb = rooms_by_id[st.room_b_id]
+            if ra.zone != rb.zone or ra.role == "secret" or rb.role == "secret":
+                continue
+            valid_slices = []
+            for sl in st.footprints:
+                if not sl or any(c not in cells for c in sl):
+                    valid_slices = []
+                    break
+                if any(sectors[cells[c][-1]].role in ("bar", "lift", "crusher", "crusher_trig") for c in sl):
+                    valid_slices = []
+                    break
+                valid_slices.append(sl)
+            n_sl = len(valid_slices)
+            if n_sl < 2:
+                continue
+            # Ensure dropoff chute isn't overwriting a keyed door sector
+            if any(sectors[cells[c][-1]].role == "door" and cells[c][-1] in doors and doors[cells[c][-1]].key_color for sl in valid_slices for c in sl):
+                continue
+            target_low = rb.floor_h
+            theme_name = ra.theme_name
+            theme = get_theme(theme_name)
+            reverse_drop = False
+            if n_sl == 2:
+                # 2-slice dropoff: strictly one-way in Doom physics (>24u climb limit)
+                if ra.floor_h - target_low >= 32:
+                    apex_fl = ra.floor_h
+                    last_fl = target_low
+                    s_info_list = [(0, apex_fl, "dropoff"), (1, last_fl, "dropoff")]
+                elif target_low - ra.floor_h >= 32:
+                    # Drop from B down to A if B is higher
+                    reverse_drop = True
+                    apex_fl = target_low
+                    last_fl = ra.floor_h
+                    s_info_list = [(0, last_fl, "dropoff"), (1, apex_fl, "dropoff")]
+                else:
+                    # Flat/gentle pair: raise higher side +24u, lower lower side -24u => >=32u strictly one-way drop
+                    if rb.floor_h > ra.floor_h:
+                        reverse_drop = True
+                        apex_fl = rb.floor_h + 24
+                        last_fl = ra.floor_h - 24
+                        if apex_fl - last_fl < 32:
+                            continue
+                        s_info_list = [(0, last_fl, "dropoff"), (1, apex_fl, "dropoff")]
+                    else:
+                        apex_fl = ra.floor_h + 24
+                        last_fl = target_low - 24
+                        if apex_fl - last_fl < 32:
+                            continue
+                        s_info_list = [(0, apex_fl, "dropoff"), (1, last_fl, "dropoff")]
+                if (
+                    abs(s_info_list[0][1] - ra.floor_h) > 24
+                    or abs(s_info_list[1][1] - rb.floor_h) > 24
+                    or abs(s_info_list[0][1] - s_info_list[1][1]) < 32
+                ):
+                    continue
+                min_drop_req = 32
+            else:
+                reverse_drop = rb.floor_h > ra.floor_h
+                hi_fl = max(ra.floor_h, rb.floor_h)
+                lo_fl = min(ra.floor_h, rb.floor_h)
+                apex_fl = hi_fl if (hi_fl - lo_fl >= 48) else (hi_fl + 48)
+                step1_fl = hi_fl + 24 if (hi_fl < apex_fl) else hi_fl
+                drop_idx = n_sl - 2
+                raw_slices: list[tuple[int, int, str]] = (
+                    [(0, step1_fl, "dropoff"), (1, apex_fl, "dropoff")]
+                    if apex_fl > hi_fl
+                    else []
+                )
+                for k in range(len(raw_slices), drop_idx + 1):
+                    raw_slices.append((k, apex_fl, "dropoff"))
+                last_fl = lo_fl
+                raw_slices.append((n_sl - 1, last_fl, "dropoff"))
+                s_info_list = (
+                    [(n_sl - 1 - k, sfl, srole) for k, sfl, srole in raw_slices]
+                    if reverse_drop
+                    else raw_slices
+                )
+                min_drop_req = 48
+                # Verify entry step from the higher room is <= 24u and drop >= 48u
+                entry_fl = s_info_list[-1][1] if reverse_drop else s_info_list[0][1]
+                if abs(entry_fl - hi_fl) > 24 or (apex_fl - last_fl) < min_drop_req:
+                    continue
+            drop_ceil = max(ra.ceil_h, rb.ceil_h, apex_fl + 96)
+            for si, sfl, srole in s_info_list:
+                sl = valid_slices[si]
+                # Remove any unlocked DoorInfo overwritten by this dropoff slice
+                for c in sl:
+                    old_sid = cells[c][-1]
+                    if old_sid in doors and not doors[old_sid].key_color:
+                        doors.pop(old_sid, None)
+                nsid = _new_sector(
+                    sectors, cell_theme, sector_wall_tex,
+                    floor_h=sfl,
+                    ceil_h=drop_ceil,
+                    floor_tex=theme.pedestal_floor if sfl == apex_fl else theme.corridor_floor[0],
+                    ceil_tex=theme.corridor_ceil[0],
+                    light=min(224, ra.light + 16),
+                    role=srole,
+                    room_id=ra.room_id,
+                    theme_name=theme_name,
+                    wall_tex=theme.support_tex if sfl == apex_fl else room_wall_tex[ra.room_id],
+                )
+                for c in sl:
+                    cells[c] = ("full", nsid)
+            p_from = valid_slices[-1] if reverse_drop else valid_slices[0]
+            p_to = valid_slices[0] if reverse_drop else valid_slices[-1]
+            fx = int(sum((c[0] + 0.5) * MICRO_CELL for c in p_from) / len(p_from))
+            fy = int(sum((c[1] + 0.5) * MICRO_CELL for c in p_from) / len(p_from))
+            tx = int(sum((c[0] + 0.5) * MICRO_CELL for c in p_to) / len(p_to))
+            ty = int(sum((c[1] + 0.5) * MICRO_CELL for c in p_to) / len(p_to))
+            ek = f"{min(ra.room_id, rb.room_id)}-{max(ra.room_id, rb.room_id)}"
+            dropoff_markers.append({
+                "from_pos": (fx, fy),
+                "to_pos": (tx, ty),
+                "drop_u": int(apex_fl - last_fl),
+                "edge_key": ek,
+            })
+            drop_placed += 1
+
     # 3. Stamp lookout windows
     for w in windows:
         ra = rooms_by_id[w.room_a_id]
@@ -928,6 +1067,50 @@ def build_geometry(
             used_rem_rooms.add(target_r.room_id)
             used_rem_rooms.add(sw_r.room_id)
             rem_placed += 1
+
+    # 5a-ii. Phase 24: Multi-switch sequence lock vault (2-3 separate S1 103 switches across wings)
+    if config.include_multi_switches and len(plan.rooms) >= 4:
+        ms_target_cands = [
+            r for r in plan.rooms
+            if r.role not in ("start", "exit", "secret")
+            and r.width_cells >= 10 and r.height_cells >= 10
+        ]
+        # Prefer Hub / arena / higher-zone rooms as the multi-switch target
+        ms_target_cands.sort(key=lambda r: (1 if r.room_id == 0 else 0, r.zone, r.width_cells * r.height_cells), reverse=True)
+        for target_r in ms_target_cands:
+            sw_cands = [
+                r for r in plan.rooms
+                if r.room_id != target_r.room_id
+                and r.zone <= target_r.zone
+                and r.role not in ("secret", "exit")
+            ]
+            # Prefer distinct wings (spread across zones/coordinates)
+            sw_cands.sort(key=lambda r: (r.zone == target_r.zone, abs(r.cx - target_r.cx) + abs(r.cy - target_r.cy)), reverse=True)
+            want_n = 3 if (config.size in ("large", "huge") and len(sw_cands) >= 3) else 2
+            res_ms = _stamp_multi_switch_vault(
+                target_r,
+                sw_cands[: max(want_n, 2)],
+                tags,
+                cells,
+                sectors,
+                cell_theme,
+                sector_wall_tex,
+                portal_cells_by_room,
+                room_wall_tex[target_r.room_id],
+            )
+            if res_ms is None:
+                continue
+            ms_infos, ms_puzzle = res_ms
+            for rs_info in ms_infos:
+                remote_switches[rs_info.door_sid] = rs_info
+                remote_doors[rs_info.door_sid] = rs_info
+                remote_switch_links.append({
+                    "switch_pos": rs_info.switch_pos,
+                    "vault_pos": rs_info.vault_pos,
+                    "tag": rs_info.tag,
+                })
+            multi_switch_puzzles.append(ms_puzzle)
+            break
 
     # 5b. Stamp switch-raised hazard bridges (S1 20)
     if config.include_bridges and config.include_hazards:
@@ -1396,7 +1579,8 @@ def build_geometry(
                         sec.fade_color = "#101824"
                     udmf_colored_count += 1
 
-        # 9b. True Room-Over-Room 3D Floors (Sector_Set3dFloor, action 160)
+        # 9b. True Room-Over-Room 3D Floors & Multi-Story Overpasses (Sector_Set3dFloor, action 160)
+        udmf_overpass_count = 0
         if config.include_udmf_3d_floors:
             max_gx = max(c[0] for c in cells) + 16
             by_cur = min(c[1] for c in cells)
@@ -1407,6 +1591,8 @@ def build_geometry(
                 and (sectors[room_main_sector[r.room_id]].ceil_h - sectors[room_main_sector[r.room_id]].floor_h) >= 128
                 and r.width_cells >= 10 and r.height_cells >= 10
             ]
+            # Prefer larger rooms first so True Overpasses get dramatic headroom
+            f3d_cands.sort(key=lambda r: r.width_cells * r.height_cells, reverse=True)
             f3d_placed = 0
             for fr in f3d_cands:
                 if f3d_placed >= 2:
@@ -1416,6 +1602,7 @@ def build_geometry(
                 portals = portal_cells_by_room.get(fr.room_id, set())
                 my = (fr.gy0 + fr.gy1) // 2
                 best_strip: list[tuple[int, int]] = []
+                best_y = my
                 for y_base in (my - 1, my - 3, my + 1, fr.gy0 + 2, fr.gy1 - 4):
                     if y_base < fr.gy0 + 1 or y_base + 1 >= fr.gy1 - 1:
                         continue
@@ -1433,12 +1620,22 @@ def build_geometry(
                                 cand_strip = [(rx, ry) for rx in cur_run for ry in (y_base, y_base + 1)]
                                 if len(cand_strip) > len(best_strip):
                                     best_strip = cand_strip
+                                    best_y = y_base
                         else:
                             cur_run = []
                     if best_strip:
                         break
                 if not best_strip:
                     continue
+                is_overpass = (
+                    config.include_udmf_overpasses
+                    and udmf_overpass_count == 0
+                    and fr.width_cells >= 12
+                    and fr.height_cells >= 12
+                )
+                if is_overpass:
+                    # Ensure dramatic clearance underneath (72u) AND above overpass deck (>=104u)
+                    f_sec.ceil_h = max(f_sec.ceil_h, f_sec.floor_h + 192)
                 t_3d = tags.next_tag()
                 s_theme = get_theme(fr.theme_name)
                 target_sid = _new_sector(
@@ -1459,6 +1656,32 @@ def build_geometry(
                 for c in best_strip:
                     cells[c] = ("full", target_sid)
 
+                if is_overpass:
+                    # Optional 3-step approach stairs along one flank of the overpass strip
+                    strip_xs = sorted({c[0] for c in best_strip})
+                    for st_dy in (2, -1):
+                        if not (fr.gy0 + 2 <= best_y + st_dy < fr.gy1 - 2):
+                            continue
+                        st_cells = [(strip_xs[0] + ox, best_y + st_dy) for ox in range(min(3, len(strip_xs)))]
+                        if all(cells.get(sc) == ("full", main_sid) and sc not in portals for sc in st_cells):
+                            for step_i, sc in enumerate(st_cells):
+                                st_sid = _new_sector(
+                                    sectors, cell_theme, sector_wall_tex,
+                                    floor_h=f_sec.floor_h + (step_i + 1) * 24,
+                                    ceil_h=f_sec.ceil_h,
+                                    floor_tex=s_theme.pedestal_floor,
+                                    ceil_tex=f_sec.ceil_tex,
+                                    light=min(240, f_sec.light + 8),
+                                    role="stair",
+                                    room_id=fr.room_id,
+                                    theme_name=fr.theme_name,
+                                    wall_tex=s_theme.support_tex,
+                                )
+                                cells[sc] = ("full", st_sid)
+                                stair_sector_count += 1
+                            break
+                    udmf_overpass_count += 1
+
                 ctrl_sid = _new_sector(
                     sectors, cell_theme, sector_wall_tex,
                     floor_h=f_sec.floor_h + 72,
@@ -1477,13 +1700,22 @@ def build_geometry(
                 boom_control_lines[((max_gx, by_cur), (max_gx, by_cur + 1))] = (160, t_3d, "udmf_3d_floor")
                 boom_control_lines[((max_gx, by_cur + 1), (max_gx, by_cur + 2))] = (160, t_3d, "udmf_3d_floor")
                 edge_world = ((max_gx * MICRO_CELL, by_cur * MICRO_CELL), (max_gx * MICRO_CELL, (by_cur + 2) * MICRO_CELL))
+                xs_b = [c[0] for c in best_strip]
+                ys_b = [c[1] for c in best_strip]
+                rect_w = (min(xs_b) * MICRO_CELL, min(ys_b) * MICRO_CELL, (max(xs_b) + 1) * MICRO_CELL, (max(ys_b) + 1) * MICRO_CELL)
                 udmf_3d_floors.append({
                     "target_tag": t_3d,
                     "edge": edge_world,
                     "floor_z": f_sec.floor_h + 72,
                     "ceil_z": f_sec.floor_h + 88,
+                    "base_floor_z": f_sec.floor_h,
+                    "rects": [rect_w],
+                    "floor_tex": s_theme.pedestal_floor,
+                    "ceil_tex": s_theme.lift_floor,
+                    "wall_tex": s_theme.support_tex,
                     "alpha": 255,
                     "room_id": fr.room_id,
+                    "is_overpass": is_overpass,
                 })
                 by_cur += 6
                 f3d_placed += 1
@@ -1579,4 +1811,7 @@ def build_geometry(
         udmf_3d_floors=udmf_3d_floors,
         udmf_slope_lines=udmf_slope_lines,
         udmf_colored_count=udmf_colored_count,
+        udmf_overpass_count=udmf_overpass_count,
+        dropoff_markers=dropoff_markers,
+        multi_switch_puzzles=multi_switch_puzzles,
     )

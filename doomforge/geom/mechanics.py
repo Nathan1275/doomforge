@@ -721,6 +721,198 @@ def _stamp_remote_switch_vault(
     )
 
 
+def _stamp_multi_switch_vault(
+    target_r: RoomMeta,
+    switch_rooms: list[RoomMeta],
+    tags: TagAllocator,
+    cells: dict[tuple[int, int], CellEntry],
+    sectors: list[Sector],
+    cell_theme: dict[int, str],
+    sector_wall_tex: dict[int, str],
+    portal_cells_by_room: dict[int, set[tuple[int, int]]],
+    target_wall_tex: str,
+) -> tuple[list[RemoteSwitchInfo], dict[str, Any]] | None:
+    """Stamp a nested 2- or 3-shutter reward vault unlocked by separate S1 103 switches in different wings."""
+    if len(switch_rooms) < 2:
+        return None
+    n_sw = min(3, len(switch_rooms))
+    # Try depth for 3 shutters (8 cells), then 2 shutters (6 cells)
+    niche = None
+    if n_sw == 3:
+        niche = _find_exterior_wall_niche(target_r, cells, portal_cells_by_room[target_r.room_id], width=3, depth=8)
+        if niche is None:
+            n_sw = 2
+    if niche is None:
+        niche = _find_exterior_wall_niche(target_r, cells, portal_cells_by_room[target_r.room_id], width=3, depth=6)
+    if niche is None:
+        return None
+
+    t_side, all_cells, _t_ang = niche
+    switch_rooms = switch_rooms[:n_sw]
+
+    def _depth_slice(d: int) -> list[tuple[int, int]]:
+        if t_side == "N":
+            return sorted((c for c in all_cells if c[1] == target_r.gy1 + d), key=lambda c: c[0])
+        if t_side == "S":
+            return sorted((c for c in all_cells if c[1] == target_r.gy0 - 1 - d), key=lambda c: c[0])
+        if t_side == "E":
+            return sorted((c for c in all_cells if c[0] == target_r.gx1 + d), key=lambda c: c[1])
+        return sorted((c for c in all_cells if c[0] == target_r.gx0 - 1 - d), key=lambda c: c[1])
+
+    # Reserve target niche cells before hunting switch alcoves
+    reserved: list[tuple[int, int]] = []
+    for c in all_cells:
+        if c not in cells:
+            cells[c] = ("full", 0)
+            reserved.append(c)
+
+    sw_placements: list[tuple[RoomMeta, int, list[tuple[int, int]], tuple[int, int]]] = []
+    sw_reserved: list[tuple[int, int]] = []
+    sw_created_sids: list[int] = []
+    for sw_r in switch_rooms:
+        sw_portals = portal_cells_by_room[sw_r.room_id]
+        sw_niche = _find_exterior_wall_niche(sw_r, cells, sw_portals, width=2, depth=1)
+        if sw_niche is None:
+            # Roll back reserved cells on failure
+            for c in sw_reserved:
+                cells.pop(c, None)
+            for c in reserved:
+                cells.pop(c, None)
+            for _ in sw_created_sids:
+                sid_p = len(sectors) - 1
+                sectors.pop()
+                cell_theme.pop(sid_p, None)
+                sector_wall_tex.pop(sid_p, None)
+            return None
+        s_side, s_alc, _ang = sw_niche
+        sw_theme = get_theme(sw_r.theme_name)
+        sw_sid = _new_sector(
+            sectors, cell_theme, sector_wall_tex,
+            floor_h=sw_r.floor_h,
+            ceil_h=max(sw_r.floor_h + 112, min(sw_r.ceil_h, sw_r.floor_h + 128)),
+            floor_tex=sw_theme.pedestal_floor,
+            ceil_tex=sw_theme.light_flat,
+            light=232,
+            role="switch_alcove",
+            room_id=sw_r.room_id,
+            theme_name=sw_r.theme_name,
+            wall_tex=sw_theme.support_tex,
+        )
+        sw_created_sids.append(sw_sid)
+        for c in s_alc:
+            cells[c] = ("full", sw_sid)
+            sw_reserved.append(c)
+        xs = sorted({c[0] for c in s_alc})
+        ys = sorted({c[1] for c in s_alc})
+        x0, x1 = xs[0], xs[-1] + 1
+        y0, y1 = ys[0], ys[-1] + 1
+        if s_side == "N":
+            back_edges = [((x0, y1), (x1, y1))]
+        elif s_side == "S":
+            back_edges = [((x1, y0), (x0, y0))]
+        elif s_side == "E":
+            back_edges = [((x1, y1), (x1, y0))]
+        else:
+            back_edges = [((x0, y0), (x0, y1))]
+        sw_pos = (((x0 + x1) * MICRO_CELL) // 2, ((y0 + y1) * MICRO_CELL) // 2)
+        sw_placements.append((sw_r, sw_sid, back_edges, sw_pos))
+
+    theme = get_theme(target_r.theme_name)
+    target_r.ceil_h = max(target_r.ceil_h, target_r.floor_h + 128)
+    door_sids: list[int] = []
+    door_tags: list[int] = []
+    for k in range(n_sw):
+        d_tag = tags.next_tag()
+        d_sid = _new_sector(
+            sectors, cell_theme, sector_wall_tex,
+            floor_h=target_r.floor_h,
+            ceil_h=target_r.floor_h,
+            floor_tex=theme.corridor_floor[0],
+            ceil_tex=theme.corridor_ceil[0],
+            light=target_r.light,
+            tag=d_tag,
+            role="remote_door",
+            room_id=target_r.room_id,
+            theme_name=target_r.theme_name,
+            wall_tex=target_wall_tex,
+        )
+        for c in _depth_slice(k * 2):
+            cells[c] = ("full", d_sid)
+        door_sids.append(d_sid)
+        door_tags.append(d_tag)
+        if k < n_sw - 1:
+            vest_sid = _new_sector(
+                sectors, cell_theme, sector_wall_tex,
+                floor_h=target_r.floor_h,
+                ceil_h=max(target_r.floor_h + 104, target_r.ceil_h - 16),
+                floor_tex=theme.floor_secondary[0],
+                ceil_tex=theme.corridor_ceil[0],
+                light=184,
+                special=SECTOR_NORMAL,
+                role="remote_vault",
+                room_id=target_r.room_id,
+                theme_name=target_r.theme_name,
+                wall_tex=theme.support_tex,
+            )
+            for c in _depth_slice(k * 2 + 1):
+                cells[c] = ("full", vest_sid)
+
+    # Master vault interior starts after the final shutter
+    vault_depth_start = n_sw * 2 - 1
+    depth_total = 8 if n_sw == 3 else 6
+    master_cells: list[tuple[int, int]] = []
+    for d in range(vault_depth_start, depth_total):
+        master_cells.extend(_depth_slice(d))
+    master_sid = _new_sector(
+        sectors, cell_theme, sector_wall_tex,
+        floor_h=target_r.floor_h,
+        ceil_h=max(target_r.floor_h + 112, target_r.ceil_h - 16),
+        floor_tex=theme.pedestal_floor,
+        ceil_tex=theme.corridor_ceil[0],
+        light=228,
+        special=SECTOR_NORMAL,
+        role="remote_vault",
+        room_id=target_r.room_id,
+        theme_name=target_r.theme_name,
+        wall_tex=theme.support_tex,
+    )
+    for c in master_cells:
+        cells[c] = ("full", master_sid)
+    vx = int(sum((c[0] + 0.5) * MICRO_CELL for c in master_cells) / max(1, len(master_cells)))
+    vy = int(sum((c[1] + 0.5) * MICRO_CELL for c in master_cells) / max(1, len(master_cells)))
+
+    infos: list[RemoteSwitchInfo] = []
+    sw_entries: list[dict[str, Any]] = []
+    for idx_s, (sw_r, sw_sid, back_edges, sw_pos) in enumerate(sw_placements):
+        v_cells = master_cells if idx_s == n_sw - 1 else []
+        infos.append(RemoteSwitchInfo(
+            tag=door_tags[idx_s],
+            door_sid=door_sids[idx_s],
+            vault_sid=master_sid,
+            vault_cells=v_cells,
+            switch_room_id=sw_r.room_id,
+            switch_sector_id=sw_sid,
+            switch_back_edges=back_edges,
+            switch_pos=sw_pos,
+            vault_pos=(vx, vy),
+            wall_tex=target_wall_tex,
+        ))
+        sw_entries.append({
+            "step": idx_s + 1,
+            "total": n_sw,
+            "pos": sw_pos,
+            "room_id": sw_r.room_id,
+            "tag": door_tags[idx_s],
+        })
+    puzzle = {
+        "vault_pos": (vx, vy),
+        "target_room_id": target_r.room_id,
+        "total": n_sw,
+        "switches": sw_entries,
+    }
+    return infos, puzzle
+
+
 def _stamp_raising_bridge(
     room: RoomMeta,
     main_sid: int,

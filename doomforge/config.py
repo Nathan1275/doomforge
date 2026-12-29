@@ -73,6 +73,7 @@ LAYOUT_STYLES: tuple[str, ...] = (
     "concentric_citadel",
     "cross_bridge_fortress",
     "dense_compound",
+    "hub_quest",
 )
 LAYOUT_LABELS: dict[str, str] = {
     "dungeon": "Dungeon",
@@ -84,6 +85,7 @@ LAYOUT_LABELS: dict[str, str] = {
     "concentric_citadel": "Concentric Citadel",
     "cross_bridge_fortress": "Cross-Bridge Fortress",
     "dense_compound": "Dense Compound",
+    "hub_quest": "Hub Quest (Non-Linear)",
 }
 
 CORRIDOR_WIDTHS: tuple[int, ...] = (64, 128, 192)
@@ -404,6 +406,10 @@ class MapConfig:
     include_udmf_3d_floors: bool = True
     include_udmf_slopes: bool = True
     include_udmf_colored_lights: bool = True
+    include_udmf_dynamic_lights: bool = True
+    include_udmf_overpasses: bool = True
+    include_oneway_shortcuts: bool = False
+    include_multi_switches: bool = False
     bundle_title_graphics: bool = False
     bundle_skies: bool = False
     bundle_dehacked: bool = False
@@ -792,6 +798,10 @@ class MapConfig:
         self.include_boom_translucent = bool(self.include_boom_translucent)
         self.include_boom_silent_tp = bool(self.include_boom_silent_tp)
         self.include_boom_voodoo = bool(self.include_boom_voodoo)
+        self.include_udmf_dynamic_lights = bool(self.include_udmf_dynamic_lights)
+        self.include_udmf_overpasses = bool(self.include_udmf_overpasses)
+        self.include_oneway_shortcuts = bool(self.include_oneway_shortcuts)
+        self.include_multi_switches = bool(self.include_multi_switches)
         self.bundle_title_graphics = bool(self.bundle_title_graphics)
         self.bundle_music = bool(self.bundle_music)
         self.bundle_external_textures = bool(self.bundle_external_textures)
@@ -1521,5 +1531,38 @@ PRESETS: dict[str, MapConfig] = {
         health_balance="generous",
         include_barrels=True,
         wad_title="Tyson Brawl",
+    ),
+    "Hub Quest Citadel": MapConfig(
+        game="doom2",
+        map_format="vanilla",
+        map_count=1,
+        seed=2401,
+        size="large",
+        theme="fortress",
+        layout="hub_quest",
+        loop_factor=0.35,
+        corridor_width=128,
+        room_detail="rich",
+        verticality="high",
+        door_frequency="medium",
+        lighting="moody",
+        include_outdoor=True,
+        include_hazards=True,
+        include_windows=True,
+        include_pillars=True,
+        include_octagons=True,
+        include_switch_bars=True,
+        include_remote_switches=True,
+        include_oneway_shortcuts=True,
+        include_multi_switches=True,
+        decoration_density="medium",
+        key_count=3,
+        secret_count=2,
+        monster_density="medium",
+        monster_tier="balanced",
+        ammo_balance="standard",
+        health_balance="standard",
+        include_barrels=True,
+        wad_title="Hub Quest Citadel",
     ),
 }

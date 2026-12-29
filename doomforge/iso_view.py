@@ -604,14 +604,63 @@ def draw_iso_canvas(
             canvas.create_rectangle(mx - 26, my - 7, mx + 26, my + 7, fill="#0b2326", outline="#00f5d4", width=1)
             canvas.create_text(mx, my, text="TP WING", fill="#00f5d4", font=(mono_font, 6, "bold"))
 
+    msw_tags = {
+        sw.get("tag")
+        for mpz in (getattr(map_data, "multi_switch_puzzles", ()) or ())
+        for sw in mpz.get("switches", ())
+        if sw.get("tag") is not None
+    }
     for rsw in map_data.remote_switch_links:
+        if rsw.get("tag") in msw_tags:
+            continue
         sx_w, sy_w = rsw["switch_pos"]
         vx_w, vy_w = rsw["vault_pos"]
         sp0 = proj(sx_w, sy_w, _floor_at(sx_w, sy_w) + 36)
         vp1 = proj(vx_w, vy_w, _floor_at(vx_w, vy_w) + 36)
-        curve = sample_quad_bezier((sp0[0], sp0[1]), (vp1[0], vp1[1]), steps=12, lift=0.18)
+        curve = sample_quad_bezier((sp0[0], sp0[1]), (vp1[0], vp1[1]), steps=28, lift=0.14)
         flat = [coord for pt in curve for coord in pt]
         canvas.create_line(*flat, fill="#ffd43b", dash=(4, 3), width=1.6, arrow=tk.LAST)
+
+    # Phase 25: Elevated UDMF 3D floors / multi-story overpass bridges
+    for f3d in getattr(map_data, "udmf_3d_floors", ()):
+        fz_lo = int(f3d.get("floor_z", 72))
+        fz_hi = int(f3d.get("ceil_z", fz_lo + 16))
+        base_fz = int(f3d.get("base_floor_z", fz_lo - 72))
+        is_ov = bool(f3d.get("is_overpass"))
+        top_fill = "#4ecdc4" if is_ov else "#64dfdf"
+        side_fill = "#2a6f7c"
+        for rx0, ry0, rx1, ry1 in f3d.get("rects", ()):
+            corners = [(rx0, ry0), (rx1, ry0), (rx1, ry1), (rx0, ry1)]
+            # Support struts down to base floor
+            for cx_p, cy_p in corners:
+                pb = proj(cx_p, cy_p, base_fz)
+                pt = proj(cx_p, cy_p, fz_lo)
+                canvas.create_line(pb[0], pb[1], pt[0], pt[1], fill="#1b4353", width=2)
+            bot_p = [proj(cx_p, cy_p, fz_lo) for cx_p, cy_p in corners]
+            top_p = [proj(cx_p, cy_p, fz_hi) for cx_p, cy_p in corners]
+            for i in range(4):
+                j = (i + 1) % 4
+                canvas.create_polygon(
+                    top_p[i][0], top_p[i][1], top_p[j][0], top_p[j][1],
+                    bot_p[j][0], bot_p[j][1], bot_p[i][0], bot_p[i][1],
+                    fill=side_fill, outline="#0b1f27", width=1,
+                )
+            canvas.create_polygon(
+                *[c for p in top_p for c in (p[0], p[1])],
+                fill=top_fill, outline="#c7f9cc", width=1.4, stipple="gray75",
+            )
+            mx = sum(p[0] for p in top_p) * 0.25
+            my = sum(p[1] for p in top_p) * 0.25
+            lbl = "OVERPASS" if is_ov else "3DF"
+            pw = 28 if is_ov else 15
+            canvas.create_rectangle(mx - pw, my - 7, mx + pw, my + 7, fill="#081418", outline="#4ecdc4", width=1)
+            canvas.create_text(mx, my, text=lbl, fill="#c7f9cc", font=(mono_font, 6, "bold"))
+
+    # Phase 24: One-way dropoff arrows
+    for dm in getattr(map_data, "dropoff_markers", ()):
+        fp = proj(dm["from_pos"][0], dm["from_pos"][1], _floor_at(*dm["from_pos"]) + 48)
+        tp = proj(dm["to_pos"][0], dm["to_pos"][1], _floor_at(*dm["to_pos"]) + 24)
+        canvas.create_line(fp[0], fp[1], tp[0], tp[1], fill="#ff922b", width=2.2, arrow=tk.LAST, dash=(3, 2))
 
     # Room labels for selected / pinned / key rooms
     for rm in map_data.rooms:
@@ -783,12 +832,52 @@ def render_iso_png(
         col = "#00f5d4" if tp.get("satellite_link") else "#00e5ff"
         for i in range(0, len(curve) - 1, 2):
             draw.line([curve[i], curve[i + 1]], fill=col, width=2)
+    msw_tags = {
+        sw.get("tag")
+        for mpz in (getattr(map_data, "multi_switch_puzzles", ()) or ())
+        for sw in mpz.get("switches", ())
+        if sw.get("tag") is not None
+    }
     for rsw in map_data.remote_switch_links:
+        if rsw.get("tag") in msw_tags:
+            continue
         p0 = proj(rsw["switch_pos"][0], rsw["switch_pos"][1], _floor_at_png(*rsw["switch_pos"]) + 36)
         p1 = proj(rsw["vault_pos"][0], rsw["vault_pos"][1], _floor_at_png(*rsw["vault_pos"]) + 36)
-        curve = sample_quad_bezier((p0[0], p0[1]), (p1[0], p1[1]), steps=12, lift=0.18)
+        curve = sample_quad_bezier((p0[0], p0[1]), (p1[0], p1[1]), steps=28, lift=0.14)
         for i in range(0, len(curve) - 1, 2):
             draw.line([curve[i], curve[i + 1]], fill="#ffd43b", width=2)
+    for f3d in getattr(map_data, "udmf_3d_floors", ()):
+        fz_lo = int(f3d.get("floor_z", 72))
+        fz_hi = int(f3d.get("ceil_z", fz_lo + 16))
+        base_fz = int(f3d.get("base_floor_z", fz_lo - 72))
+        is_ov = bool(f3d.get("is_overpass"))
+        top_fill = "#4ecdc4" if is_ov else "#64dfdf"
+        for rx0, ry0, rx1, ry1 in f3d.get("rects", ()):
+            corners = [(rx0, ry0), (rx1, ry0), (rx1, ry1), (rx0, ry1)]
+            for cx_p, cy_p in corners:
+                pb = proj(cx_p, cy_p, base_fz)
+                pt = proj(cx_p, cy_p, fz_lo)
+                draw.line([(pb[0], pb[1]), (pt[0], pt[1])], fill="#1b4353", width=2)
+            bot_p = [proj(cx_p, cy_p, fz_lo) for cx_p, cy_p in corners]
+            top_p = [proj(cx_p, cy_p, fz_hi) for cx_p, cy_p in corners]
+            for i in range(4):
+                j = (i + 1) % 4
+                draw.polygon(
+                    [(top_p[i][0], top_p[i][1]), (top_p[j][0], top_p[j][1]),
+                     (bot_p[j][0], bot_p[j][1]), (bot_p[i][0], bot_p[i][1])],
+                    fill="#2a6f7c", outline="#0b1f27",
+                )
+            draw.polygon([(p[0], p[1]) for p in top_p], fill=top_fill, outline="#c7f9cc")
+            mx = sum(p[0] for p in top_p) * 0.25
+            my = sum(p[1] for p in top_p) * 0.25
+            lbl = "OVERPASS" if is_ov else "3DF"
+            pw = 28 if is_ov else 14
+            draw.rectangle([mx - pw, my - 7, mx + pw, my + 7], fill="#081418", outline="#4ecdc4")
+            draw.text((mx - pw + 4, my - 5), lbl, fill="#c7f9cc")
+    for dm in getattr(map_data, "dropoff_markers", ()):
+        fp = proj(dm["from_pos"][0], dm["from_pos"][1], _floor_at_png(*dm["from_pos"]) + 48)
+        tp = proj(dm["to_pos"][0], dm["to_pos"][1], _floor_at_png(*dm["to_pos"]) + 24)
+        draw.line([(fp[0], fp[1]), (tp[0], tp[1])], fill="#ff922b", width=3)
     if map_data.secret_exit_pos:
         sx_w, sy_w = map_data.secret_exit_pos
         sz = _floor_at_png(sx_w, sy_w)

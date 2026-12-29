@@ -192,6 +192,8 @@ def generate_map(
         bridge_links=geom.bridge_links,
         crusher_markers=geom.crusher_markers,
         remote_switch_links=geom.remote_switch_links,
+        dropoff_markers=list(getattr(geom, "dropoff_markers", ())),
+        multi_switch_puzzles=list(getattr(geom, "multi_switch_puzzles", ())),
         satellite_room_ids=list(plan.satellite_room_ids),
         game_mode=slot_cfg.game_mode,
         progression_flow=compute_progression_flow(plan),
@@ -221,6 +223,7 @@ def generate_map(
     hall_conns = sum(1 for st in corridors if not st.is_secret and st.connection_type in ("corridor", "diagonal"))
     diag_conns = sum(1 for st in corridors if not st.is_secret and st.is_diagonal)
     tp_wings = sum(1 for e in plan.edges if e.is_teleport)
+    udmf_dlt = sum(1 for th in map_data.things if th.type_id in (9800, 9801, 9802))
     map_data.stats = GenerationStats(
         slot=slot,
         seed=slot_cfg.seed,
@@ -273,6 +276,10 @@ def generate_map(
         udmf_3d_floors=len(getattr(geom, "udmf_3d_floors", ())),
         udmf_slopes=len(getattr(geom, "udmf_slope_lines", {})),
         udmf_colored_sectors=getattr(geom, "udmf_colored_count", 0),
+        udmf_dynamic_lights=udmf_dlt,
+        udmf_overpasses=getattr(geom, "udmf_overpass_count", 0),
+        oneway_dropoffs=len(getattr(geom, "dropoff_markers", ())),
+        multi_switch_puzzles=len(getattr(geom, "multi_switch_puzzles", ())),
         mutator=slot_cfg.mutator,
         estimated_minutes=est_minutes,
         warnings=list(plan.edge_warnings.values()),

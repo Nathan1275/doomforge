@@ -2035,6 +2035,199 @@ class TestWadGeneration(unittest.TestCase):
         self.assertEqual(ext_u.maps[0].map_data.map_format, "udmf")
         self.assertTrue(ext_u.maps[0].map_data.iso_polys)
 
+    def test_phase24_hub_quest_oneway_dropoffs_and_multi_switches(self) -> None:
+        from doomforge.validator import verify_walkability
+
+        cfg = PRESETS["Hub Quest Citadel"].copy()
+        gw = generate_wad(cfg)
+        md = gw.maps[0].map_data
+        st = md.stats
+        self.assertTrue(validate_wad(gw.wad_bytes, game=cfg.game, map_format=cfg.map_format).ok)
+        wrep = verify_walkability(gw.wad_bytes, game=cfg.game)
+        self.assertTrue(wrep.ok, wrep.details)
+        self.assertEqual(wrep.keys_reachable, 3)
+        self.assertGreaterEqual(st.oneway_dropoffs, 1)
+        self.assertGreaterEqual(st.multi_switch_puzzles, 1)
+        self.assertGreaterEqual(len(md.dropoff_markers), 1)
+        self.assertGreaterEqual(len(md.multi_switch_puzzles), 1)
+
+        # Non-linear Zone-0 Blue/Yellow keys & deeper Red key
+        key_zones: dict[str, int] = {}
+        for th in md.things:
+            if th.type_id in (5, 40, 6, 39, 13, 38):
+                kcol = {5: "blue", 40: "blue", 6: "yellow", 39: "yellow", 13: "red", 38: "red"}[th.type_id]
+                for rm in md.rooms:
+                    if rm.x0 <= th.x <= rm.x1 and rm.y0 <= th.y <= rm.y1:
+                        key_zones[kcol] = rm.zone
+                        break
+        self.assertEqual(key_zones.get("blue"), 0, key_zones)
+        self.assertEqual(key_zones.get("yellow"), 0, key_zones)
+        self.assertGreaterEqual(key_zones.get("red", 0), 1, key_zones)
+
+        # Doom I compatibility
+        d1_cfg = MapConfig(
+            game="doom1", size="small", layout="hub_quest",
+            include_oneway_shortcuts=True, include_multi_switches=True, seed=2401,
+        )
+        d1_gw = generate_wad(d1_cfg)
+        self.assertTrue(validate_wad(d1_gw.wad_bytes, game="doom1").ok)
+        self.assertTrue(verify_walkability(d1_gw.wad_bytes, game="doom1").ok)
+
+        # Opt-in flags stay False by default
+        def_cfg = MapConfig(seed=42)
+        self.assertFalse(def_cfg.include_oneway_shortcuts)
+        self.assertFalse(def_cfg.include_multi_switches)
+        def_gw = generate_wad(def_cfg)
+        self.assertEqual(def_gw.maps[0].map_data.stats.oneway_dropoffs, 0)
+        self.assertEqual(def_gw.maps[0].map_data.stats.multi_switch_puzzles, 0)
+
+    def test_phase25_udmf_overpasses_dynamic_lights_and_3d_preview(self) -> None:
+        from doomforge.fps_view import init_fps_camera, render_fps_png
+        from doomforge.iso_view import render_iso_png
+        from doomforge.validator import verify_walkability
+        from doomforge.wad_loader import load_external_wad
+
+        cfg = PRESETS["GZDoom UDMF Sanctuary"].copy()
+        gw = generate_wad(cfg)
+        md = gw.maps[0].map_data
+        st = md.stats
+        self.assertTrue(validate_wad(gw.wad_bytes, game=cfg.game, map_format="udmf").ok)
+        self.assertTrue(verify_walkability(gw.wad_bytes, game=cfg.game).ok)
+        self.assertGreaterEqual(st.udmf_overpasses, 1)
+        self.assertGreaterEqual(st.udmf_dynamic_lights, 1)
+        self.assertTrue(any(th.type_id in (9800, 9801, 9802) and len(th.udmf_args) >= 4 for th in md.things))
+        self.assertTrue(any(f.get("is_overpass") and f.get("rects") for f in md.udmf_3d_floors))
+
+        # Reload preserves UDMF 3D floor rects and dynamic light args
+        ext = load_external_wad(gw.wad_bytes, source_name="sanctuary.wad")
+        ext_md = ext.maps[0].map_data
+        self.assertTrue(any(f.get("rects") for f in ext_md.udmf_3d_floors))
+        self.assertTrue(any(th.type_id in (9800, 9801, 9802) and len(th.udmf_args) >= 3 for th in ext_md.things))
+
+        # Render Iso 3D and FPS 3D previews cleanly
+        with tempfile.TemporaryDirectory() as td:
+            iso_out = render_iso_png(md, Path(td) / "iso.png", width=480, height=320)
+            cam = init_fps_camera(md)
+            fps_out = render_fps_png(md, cam, Path(td) / "fps.png", width=320, height=200, textured=True)
+            self.assertTrue(iso_out.is_file() and iso_out.stat().st_size > 1000)
+            self.assertTrue(fps_out.is_file() and fps_out.stat().st_size > 1000)
+
+    def test_phase26_external_wad_remix_idgames_txt_and_html_showcase(self) -> None:
+        from doomforge.release_pack import (
+            capture_dsda_screenshots,
+            export_html_showcase,
+            generate_idgames_txt,
+        )
+        from doomforge.themes import get_all_theme_flats, get_all_theme_textures
+        from doomforge.wad import parse_wad_texture_pack, read_wad_directory
+        from doomforge.wad_loader import remix_external_wad
+
+        # Always remix a generated DoomForge PWAD
+        src_gw = generate_wad(MapConfig(game="doom2", size="small", seed=2601))
+        rmx = remix_external_wad(
+            src_gw.wad_bytes,
+            only_slot="MAP01",
+            mutator="tyson",
+            bundle_skies=True,
+            bundle_dehacked=True,
+            wad_title="Remix Test",
+        )
+        self.assertTrue(validate_wad(rmx.wad_bytes, game="doom2").ok)
+        _id, lumps = read_wad_directory(rmx.wad_bytes)
+        self.assertIn("DEHACKED", dict(lumps))
+        self.assertIn(2023, {th.type_id for th in rmx.maps[0].map_data.things})
+
+        # Also remix real freedoom2.wad MAP01 when available
+        fd2 = Path("/usr/share/games/doom/freedoom2.wad")
+        if fd2.is_file():
+            fd_rmx = remix_external_wad(
+                fd2,
+                only_slot="MAP01",
+                mutator="tyson",
+                bundle_skies=True,
+                bundle_dehacked=True,
+            )
+            self.assertLess(len(fd_rmx.wad_bytes), 500_000)
+            fd_pack = parse_wad_texture_pack(fd2)
+            a_tex = set(get_all_theme_textures(include_external=True)) | set(fd_pack["all_textures"])
+            a_flats = set(get_all_theme_flats(include_external=True)) | set(fd_pack["all_flats"])
+            rep = validate_wad(fd_rmx.wad_bytes, game="doom2", allowed_textures=a_tex, allowed_flats=a_flats)
+            self.assertTrue(rep.ok, rep.errors[:5])
+
+        # idgames .txt release sheet & self-contained HTML5 showcase
+        hq = generate_wad(PRESETS["Hub Quest Citadel"].copy())
+        txt = generate_idgames_txt(hq, wad_filename="citadel.wad")
+        for hdr in ("Title", "Filename", "Author", "Map Roster", "Editor(s) used", "Port / Compatibility"):
+            self.assertIn(hdr, txt)
+
+        with tempfile.TemporaryDirectory() as td:
+            html_path = export_html_showcase(hq, Path(td) / "showcase.html", include_engine_shots=False)
+            html = html_path.read_text(encoding="utf-8")
+            self.assertIn("data:image/png;base64,", html)
+            self.assertIn("MAP01", html)
+
+            # capture_dsda_screenshots skips UDMF gracefully without raising
+            u_gw = generate_wad(PRESETS["GZDoom UDMF Sanctuary"].copy())
+            u_wad = Path(td) / "u.wad"
+            u_wad.write_bytes(u_gw.wad_bytes)
+            shots = capture_dsda_screenshots(u_wad, "doom2", ["MAP01"], Path(td) / "shots", map_format="udmf")
+            self.assertEqual(shots, {})
+
+    def test_phase27_prefab_grid_editor_and_fps_cache(self) -> None:
+        from doomforge.config import RoomOverride
+        from doomforge.fps_view import init_fps_camera, render_fps_rgb
+        from doomforge.prefabs import (
+            CUSTOM_PREFABS,
+            RoomPrefab,
+            prefab_from_dict,
+            prefab_to_dict,
+        )
+        from doomforge.validator import verify_walkability
+
+        pname = "_test_grid_prefab_p27"
+        pf = RoomPrefab(
+            name=pname,
+            display_name="Test Grid Arena",
+            role="standard",
+            min_width_cells=12,
+            min_height_cells=12,
+            grid_cells={"1,1": "pillar", "6,6": "raised", "3,3": "sunken"},
+            grid_things=[{"gx": 2, "gy": 2, "type_id": 2001}, {"gx": 1, "gy": 1, "type_id": 1}],
+        ).normalize()
+        # Thing 1 (Player Start) must be stripped by normalize()
+        self.assertEqual(len(pf.grid_things), 1)
+        self.assertEqual(pf.grid_things[0]["type_id"], 2001)
+
+        rt = prefab_from_dict(prefab_to_dict(pf))
+        self.assertEqual(rt.grid_cells, pf.grid_cells)
+        self.assertEqual(rt.grid_things, pf.grid_things)
+
+        CUSTOM_PREFABS[pname] = rt
+        try:
+            base = generate_wad(MapConfig(game="doom2", size="small", seed=2701))
+            tgt = next(
+                (r for r in base.maps[0].map_data.rooms if r.role not in ("start", "exit", "secret", "key_shrine") and r.width_cells >= 12 and r.height_cells >= 12),
+                None,
+            )
+            self.assertIsNotNone(tgt)
+            cfg = MapConfig(game="doom2", size="small", seed=2701)
+            cfg.set_room_override(0, RoomOverride(room_id=tgt.room_id, prefab_name=pname))
+            gw = generate_wad(cfg)
+            md = gw.maps[0].map_data
+            self.assertTrue(validate_wad(gw.wad_bytes, game="doom2").ok)
+            self.assertTrue(verify_walkability(gw.wad_bytes, game="doom2").ok)
+            self.assertIn(2001, {th.type_id for th in md.things})
+
+            # Verify _fps_line_cache populates and persists across consecutive renders
+            cam = init_fps_camera(md)
+            f1 = render_fps_rgb(md, cam, width=160, height=100, textured=True)
+            f2 = render_fps_rgb(md, cam, width=160, height=100, textured=True)
+            self.assertEqual(len(f1), 160 * 100 * 3)
+            self.assertEqual(f1, f2)
+            self.assertTrue(hasattr(md, "_fps_line_cache"))
+        finally:
+            CUSTOM_PREFABS.pop(pname, None)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -651,6 +651,74 @@ class TestGuiSmoke(unittest.TestCase):
                 root.update()
                 time.sleep(0.3)
                 os.system(f"rm -f '{shot_path}' && scrot -o -u '{shot_path}' 2>/dev/null || scrot -o '{shot_path}'")
+
+            # Phase 24-27 GUI smoke checks
+            app.preset_var.set("Hub Quest Citadel")
+            app._on_preset_selected()
+            self._pump_until_ready(root, app)
+            self.assertIsNotNone(app.current_report)
+            self.assertTrue(app.current_report.ok, app.current_report.errors)
+            hq_st = app.current_wad.maps[0].map_data.stats
+            self.assertGreaterEqual(hq_st.oneway_dropoffs, 1)
+            self.assertGreaterEqual(hq_st.multi_switch_puzzles, 1)
+
+            # Campaign Filmstrip auto-shows on 3-map campaign and hides on 1-map WAD
+            app._vars["map_count"].set("3")
+            app._vars["size"].set("tiny")
+            app.trigger_generate(immediate=True)
+            self._pump_until_ready(root, app)
+            self.assertTrue(app._filmstrip_visible)
+            self.assertTrue(app._filmstrip_frame.winfo_ismapped())
+            if len(app._filmstrip_boxes) >= 2:
+                fx0, fx1, _mi = app._filmstrip_boxes[1]
+                class _Evt:
+                    x = (fx0 + fx1) // 2
+                app._on_filmstrip_click(_Evt())
+                root.update_idletasks()
+                self.assertEqual(app.active_map_index, 1)
+
+            app._vars["map_count"].set("1")
+            app.trigger_generate(immediate=True)
+            self._pump_until_ready(root, app)
+            self.assertFalse(app._filmstrip_visible)
+            self.assertFalse(app._filmstrip_frame.winfo_ismapped())
+
+            # PrefabLibraryDialog 8x8 Visual Grid Painter smoke test (isolated temp JSON)
+            from doomforge.prefab_library import PrefabLibraryDialog
+            from doomforge.prefabs import CUSTOM_PREFABS
+            before_cp = set(CUSTOM_PREFABS.keys())
+            with tempfile.TemporaryDirectory() as ptd:
+                dlg = PrefabLibraryDialog(root, prefabs_path=Path(ptd) / "prefabs.json")
+                try:
+                    root.update_idletasks()
+                    root.update()
+                    dlg._on_clone()
+                    dlg.paint_grid_cell(1, 1, "pillar")
+                    self.assertTrue(dlg._on_save_prefab())
+                    self.assertTrue((Path(ptd) / "prefabs.json").is_file())
+                finally:
+                    dlg.destroy()
+                    for k in list(CUSTOM_PREFABS.keys()):
+                        if k not in before_cp:
+                            CUSTOM_PREFABS.pop(k, None)
+
+            # FPS H key toggles HUD status bar cleanly
+            app.set_view_mode("fps")
+            root.update_idletasks()
+            root.update()
+            hud_before = bool(app._fps_hud_var.get())
+            app._on_viewport_key("h")
+            self.assertEqual(bool(app._fps_hud_var.get()), not hud_before)
+            app._on_viewport_key("h")
+            self.assertEqual(bool(app._fps_hud_var.get()), hud_before)
+            app.set_view_mode("2d")
+
+            # Remix currently loaded WAD
+            app.remix_current_wad()
+            root.update_idletasks()
+            self.assertIsNotNone(app.current_report)
+            self.assertTrue(app.current_report.ok, app.current_report.errors)
+            self.assertIn("Remixed", app.status_var.get())
         finally:
             root.destroy()
 

@@ -6,7 +6,7 @@ import json
 import os
 import re
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -22,6 +22,9 @@ PREFAB_FEATURE_TYPES: tuple[str, ...] = (
     "console_cluster",
     "sky_atrium",
 )
+
+PREFAB_GRID_SIZE = 8
+PREFAB_GRID_BRUSHES: tuple[str, ...] = ("floor", "pillar", "raised", "sunken", "light", "console")
 
 _ALLOWED_ROLES: tuple[str, ...] = (
     "standard",
@@ -66,6 +69,8 @@ class RoomPrefab:
     is_octagon: bool = False
     has_hazard: bool = False
     features: tuple[str, ...] = ()
+    grid_cells: dict[str, str] = field(default_factory=dict)
+    grid_things: list[dict[str, Any]] = field(default_factory=list)
     builtin: bool = False
 
     def normalize(self) -> "RoomPrefab":
@@ -98,6 +103,35 @@ class RoomPrefab:
         self.features = tuple(
             dict.fromkeys(str(f).strip().lower() for f in raw_feats if str(f).strip().lower() in PREFAB_FEATURE_TYPES)
         )
+        norm_grid: dict[str, str] = {}
+        if isinstance(self.grid_cells, dict):
+            valid_b = set(PREFAB_GRID_BRUSHES) - {"floor"}
+            for k, v in self.grid_cells.items():
+                vs = str(v).strip().lower()
+                if vs not in valid_b or "," not in str(k):
+                    continue
+                px_s, py_s = str(k).split(",", 1)
+                try:
+                    gx, gy = int(px_s), int(py_s)
+                except ValueError:
+                    continue
+                if 0 <= gx < PREFAB_GRID_SIZE and 0 <= gy < PREFAB_GRID_SIZE:
+                    norm_grid[f"{gx},{gy}"] = vs
+        self.grid_cells = norm_grid
+        norm_things: list[dict[str, Any]] = []
+        if isinstance(self.grid_things, list):
+            for it in self.grid_things:
+                if not isinstance(it, dict):
+                    continue
+                try:
+                    gx = int(it["gx"])
+                    gy = int(it["gy"])
+                    tid = int(it["type_id"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if 0 <= gx < PREFAB_GRID_SIZE and 0 <= gy < PREFAB_GRID_SIZE and tid != 1:
+                    norm_things.append({"gx": gx, "gy": gy, "type_id": tid})
+        self.grid_things = norm_things
         self.builtin = bool(self.builtin)
         return self
 
@@ -211,6 +245,8 @@ def prefab_from_dict(data: dict[str, Any]) -> RoomPrefab:
         is_octagon=bool(data.get("is_octagon", False)),
         has_hazard=bool(data.get("has_hazard", False)),
         features=tuple(feats) if isinstance(feats, (list, tuple)) else (),
+        grid_cells=dict(data.get("grid_cells") or {}) if isinstance(data.get("grid_cells"), dict) else {},
+        grid_things=list(data.get("grid_things") or []) if isinstance(data.get("grid_things"), list) else [],
         builtin=False,
     ).normalize()
 

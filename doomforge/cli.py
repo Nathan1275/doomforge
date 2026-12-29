@@ -90,8 +90,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-boom-silent-tp", action="store_true", help="Disable Boom 208 silent teleporters.")
     p.add_argument("--no-boom-voodoo", action="store_true", help="Disable Boom/MBF21 voodoo-doll scripted encounters.")
     p.add_argument("--no-udmf-3d-floors", action="store_true", help="Disable UDMF room-over-room 3D floors.")
+    p.add_argument("--no-udmf-overpasses", action="store_true", help="Disable UDMF multi-story overpass bridges.")
     p.add_argument("--no-udmf-slopes", action="store_true", help="Disable UDMF sloped ramps (Plane_Align).")
     p.add_argument("--no-udmf-colors", action="store_true", help="Disable UDMF colored lighting and fog.")
+    p.add_argument("--no-udmf-lights", action="store_true", help="Disable UDMF dynamic point light Things (9800-9802).")
+    p.add_argument("--oneway-shortcuts", action="store_true", help="Enable one-way dropoff loop shortcuts.")
+    p.add_argument("--multi-switches", action="store_true", help="Enable multi-switch sequence lock reward vaults.")
     from .config import MUTATORS
     p.add_argument("--mutator", choices=MUTATORS, help="Gameplay challenge mutator (standard, pistol_start, tyson, speedrun, survival, slaughter).")
     p.add_argument("--bundle-graphics", action="store_true", help="Embed custom TITLEPIC, INTERPIC, M_DOOM, CREDIT, and CWILV/WILV level name graphics.")
@@ -100,6 +104,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--bundle-music", action="store_true", help="Embed adaptive procedural Doom-style looping MIDI music lumps.")
     p.add_argument("--inspect", metavar="WAD_PATH", help="Inspect an existing external Doom I/II or UDMF WAD file.")
     p.add_argument("--map-slot", metavar="SLOT", help="Optional map slot filter when using --inspect (e.g. MAP01 or E1M1).")
+    p.add_argument("--remix-out", metavar="WAD_PATH", help="Remix an inspected external WAD with mutator & packaging flags and save to WAD_PATH.")
+    p.add_argument("--export-txt", metavar="TXT_PATH", help="Export an idgames-formatted .txt release sheet.")
+    p.add_argument("--export-showcase", metavar="HTML_PATH", help="Export a self-contained HTML5 showcase gallery.")
+    p.add_argument("--capture-engine-shots", action="store_true", help="Capture live dsda-doom screenshots for --export-showcase (when available).")
     p.add_argument("--no-barrels", action="store_true", help="Disable explosive barrels.")
     p.add_argument("--allow-boss", action="store_true", help="Allow Cyberdemons & Spider Masterminds.")
     p.add_argument("--campaign", action="store_true", help="Enable campaign progression with UMAPINFO & MAPINFO lumps.")
@@ -119,9 +127,25 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.inspect:
-        from .wad_loader import load_external_wad
-        gen = load_external_wad(args.inspect, only_slot=args.map_slot)
-        print(f"Inspected {args.inspect} ({len(gen.wad_bytes):,} bytes) — {gen.config.game.upper()} [{gen.config.map_format.upper()}], {len(gen.maps)} map(s)")
+        from .wad_loader import load_external_wad, remix_external_wad
+        if args.remix_out:
+            gen = remix_external_wad(
+                args.inspect,
+                mutator=args.mutator or "standard",
+                bundle_skies=bool(args.bundle_skies),
+                bundle_dehacked=bool(args.bundle_dehacked),
+                bundle_music=bool(args.bundle_music),
+                bundle_title_graphics=bool(args.bundle_graphics),
+                wad_title=args.wad_title or "",
+                only_slot=args.map_slot,
+                seed=parse_seed(args.seed) if args.seed is not None else 1337,
+            )
+            r_out = Path(args.remix_out)
+            r_out.write_bytes(gen.wad_bytes)
+            print(f"Remixed {args.inspect} -> {r_out} ({len(gen.wad_bytes):,} bytes) — {gen.config.game.upper()} [{gen.config.map_format.upper()}] Mut:{gen.config.mutator}")
+        else:
+            gen = load_external_wad(args.inspect, only_slot=args.map_slot)
+            print(f"Inspected {args.inspect} ({len(gen.wad_bytes):,} bytes) — {gen.config.game.upper()} [{gen.config.map_format.upper()}], {len(gen.maps)} map(s)")
         for gm in gen.maps:
             st = gm.map_data.stats
             summ = (gm.map_data.diagnostics or {}).get("summary") or {}
@@ -133,9 +157,37 @@ def main(argv: list[str] | None = None) -> int:
             from .map_sheet import render_map_sheet_png
             sheet_path = render_map_sheet_png(gen.maps[0].map_data, args.sheet)
             print(f"Exported map sheet PNG: {sheet_path}")
+        if args.export_txt:
+            from .release_pack import generate_idgames_txt
+            t_path = Path(args.export_txt)
+            t_path.parent.mkdir(parents=True, exist_ok=True)
+            t_path.write_text(generate_idgames_txt(gen, wad_filename=Path(args.remix_out or args.inspect).name), encoding="utf-8")
+            print(f"Exported idgames release txt: {t_path}")
+        if args.export_showcase:
+            from .release_pack import export_html_showcase
+            s_path = export_html_showcase(gen, args.export_showcase, include_engine_shots=bool(args.capture_engine_shots))
+            print(f"Exported HTML showcase: {s_path}")
         if args.validate:
-            report = validate_wad(gen.wad_bytes, game=gen.config.game, map_format=gen.config.map_format)
+            from .themes import get_all_theme_flats, get_all_theme_textures
+            from .wad import parse_wad_texture_pack
+            a_tex = set(get_all_theme_textures(include_external=True))
+            a_flats = set(get_all_theme_flats(include_external=True))
+            try:
+                src_pack = parse_wad_texture_pack(args.inspect)
+                a_tex.update(src_pack.get("all_textures", ()))
+                a_flats.update(src_pack.get("all_flats", ()))
+            except Exception:
+                pass
+            report = validate_wad(
+                gen.wad_bytes,
+                game=gen.config.game,
+                map_format=gen.config.map_format,
+                allowed_textures=a_tex,
+                allowed_flats=a_flats,
+            )
             print(f"Validation: {report.summary()}")
+            if not report.ok:
+                return 1
         if args.verify_walkability:
             wrep = verify_walkability(gen.wad_bytes, game=gen.config.game)
             print(f"Walkability: {wrep.summary()}")
@@ -219,10 +271,18 @@ def main(argv: list[str] | None = None) -> int:
         cfg.include_boom_voodoo = False
     if args.no_udmf_3d_floors:
         cfg.include_udmf_3d_floors = False
+    if args.no_udmf_overpasses:
+        cfg.include_udmf_overpasses = False
     if args.no_udmf_slopes:
         cfg.include_udmf_slopes = False
     if args.no_udmf_colors:
         cfg.include_udmf_colored_lights = False
+    if args.no_udmf_lights:
+        cfg.include_udmf_dynamic_lights = False
+    if args.oneway_shortcuts:
+        cfg.include_oneway_shortcuts = True
+    if args.multi_switches:
+        cfg.include_multi_switches = True
     if args.bundle_graphics:
         cfg.bundle_title_graphics = True
     if args.bundle_skies:
@@ -259,6 +319,18 @@ def main(argv: list[str] | None = None) -> int:
         from .map_sheet import render_map_sheet_png
         sheet_path = render_map_sheet_png(gen.maps[0].map_data, args.sheet)
         print(f"Exported map sheet PNG: {sheet_path}")
+
+    if args.export_txt:
+        from .release_pack import generate_idgames_txt
+        t_path = Path(args.export_txt)
+        t_path.parent.mkdir(parents=True, exist_ok=True)
+        t_path.write_text(generate_idgames_txt(gen, wad_filename=out_path.name), encoding="utf-8")
+        print(f"Exported idgames release txt: {t_path}")
+
+    if args.export_showcase:
+        from .release_pack import export_html_showcase
+        s_path = export_html_showcase(gen, args.export_showcase, include_engine_shots=bool(args.capture_engine_shots))
+        print(f"Exported HTML showcase: {s_path}")
 
     if args.validate:
         report = validate_wad(gen.wad_bytes, game=cfg.game, map_format=cfg.map_format)

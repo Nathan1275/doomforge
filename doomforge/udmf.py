@@ -248,6 +248,13 @@ def serialize_udmf_textmap(map_data: MapData) -> str:
             f"angle = {int(th.angle) % 360};",
             f"type = {int(th.type_id)};",
         ]
+        zh = int(getattr(th, "z_height", 0) or 0)
+        if zh:
+            tp.append(f"height = {float(zh):.1f};")
+        targs = getattr(th, "udmf_args", ()) or ()
+        for ai, av in enumerate(targs[:5]):
+            if av:
+                tp.append(f"arg{ai} = {int(av)};")
         if th.flags & MTF_EASY:
             tp.append("skill1 = true; skill2 = true;")
         if th.flags & MTF_MEDIUM:

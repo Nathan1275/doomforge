@@ -415,11 +415,61 @@ def _build_map_from_udmf(slot: str, textmap_bytes: bytes, game: str) -> Generate
                 m_m += 1
             if fl & MTF_HARD:
                 m_h += 1
-        things.append(Thing(x=tx, y=ty, angle=int(t.get("angle", 0)) % 360, type_id=tid, flags=fl or 7))
+        zh = int(round(float(t.get("height", 0) or 0)))
+        u_args = tuple(int(t.get(f"arg{ai}", 0) or 0) for ai in range(5))
+        if not any(u_args):
+            u_args = ()
+        things.append(Thing(x=tx, y=ty, angle=int(t.get("angle", 0)) % 360, type_id=tid, flags=fl or 7, z_height=zh, udmf_args=u_args))
 
     for si, sec in enumerate(sectors):
         sec.role = _guess_sector_role(sec, si, exit_sids, door_sids)
     rooms = _synthesize_rooms_from_sectors(sectors, sdefs, lds, verts, things)
+
+    # Reconstruct 3D floors (160) and slopes (181) so external UDMF WADs render them in Iso & FPS
+    sec_by_tag: dict[int, list[int]] = defaultdict(list)
+    for si, sec in enumerate(sectors):
+        if sec.tag:
+            sec_by_tag[sec.tag].append(si)
+    sec_bbox: dict[int, tuple[int, int, int, int]] = {}
+    for ld in lds:
+        v1, v2 = verts[ld.v1], verts[ld.v2]
+        for sdi in (ld.front_side, ld.back_side):
+            if 0 <= sdi < len(sdefs):
+                sid = sdefs[sdi].sector_id
+                bx = sec_bbox.get(sid)
+                if bx is None:
+                    sec_bbox[sid] = (min(v1.x, v2.x), min(v1.y, v2.y), max(v1.x, v2.x), max(v1.y, v2.y))
+                else:
+                    sec_bbox[sid] = (min(bx[0], v1.x, v2.x), min(bx[1], v1.y, v2.y), max(bx[2], v1.x, v2.x), max(bx[3], v1.y, v2.y))
+    rebuilt_3df: list[dict[str, Any]] = []
+    seen_3df_tags: set[int] = set()
+    rebuilt_slopes: dict[tuple[tuple[int, int], tuple[int, int]], tuple[int, int]] = {}
+    for raw_ld, ld in zip(data["linedefs"], lds):
+        spec = int(raw_ld.get("special", 0) or 0)
+        if spec == 160 and 0 <= ld.front_side < len(sdefs):
+            ttag = int(raw_ld.get("arg0", 0) or 0)
+            if ttag and ttag not in seen_3df_tags and ttag in sec_by_tag:
+                seen_3df_tags.add(ttag)
+                ctrl_s = sectors[sdefs[ld.front_side].sector_id]
+                rects = [sec_bbox[si] for si in sec_by_tag[ttag] if si in sec_bbox]
+                if rects:
+                    base_fl = min(sectors[si].floor_h for si in sec_by_tag[ttag])
+                    rebuilt_3df.append({
+                        "target_tag": ttag,
+                        "floor_z": int(ctrl_s.floor_h),
+                        "ceil_z": int(ctrl_s.ceil_h),
+                        "base_floor_z": int(base_fl),
+                        "rects": rects,
+                        "floor_tex": ctrl_s.floor_tex,
+                        "ceil_tex": ctrl_s.ceil_tex,
+                        "alpha": int(raw_ld.get("arg3", 255) or 255),
+                        "is_overpass": True,
+                    })
+        elif spec == 181:
+            p1 = (verts[ld.v1].x, verts[ld.v1].y)
+            p2 = (verts[ld.v2].x, verts[ld.v2].y)
+            rebuilt_slopes[(p1, p2)] = (int(raw_ld.get("arg0", 1) or 0), int(raw_ld.get("arg1", 0) or 0))
+
     md = MapData(
         slot=slot.upper(),
         seed=0,
@@ -436,6 +486,8 @@ def _build_map_from_udmf(slot: str, textmap_bytes: bytes, game: str) -> Generate
         map_title=slot.upper(),
         start_pos=start_pos,
         map_format="udmf",
+        udmf_3d_floors=rebuilt_3df,
+        udmf_slope_lines=rebuilt_slopes,
     )
     md.recompute_bounds()
     md.stats = GenerationStats(
@@ -520,3 +572,262 @@ def load_external_wad(
         wad_title=Path(label).stem,
     )
     return GeneratedWad(config=cfg, maps=maps, wad_bytes=raw)
+
+
+def _apply_mutator_to_things_list(
+    things: list[Thing],
+    mutator: str,
+    game: str,
+    rng_seed: int,
+) -> list[Thing]:
+    """Rewrite a map's Things list for an external WAD mutator (radius-safe, preserves voodoo dolls)."""
+    import random
+    from .things_catalog import DOOM2_ONLY_IDS
+
+    mut = (mutator or "standard").strip().lower()
+    if mut == "standard":
+        return list(things)
+    rng = random.Random(rng_seed)
+    base_fl = MTF_EASY | MTF_MEDIUM | MTF_HARD
+
+    # Find real Player 1 start (LAST Thing 1)
+    p1 = next((t for t in reversed(things) if t.type_id == 1), None)
+    px, py = (p1.x, p1.y) if p1 else (0, 0)
+    out = list(things)
+
+    def _add(tid: int, ox: int, oy: int) -> None:
+        if game == "doom1" and tid in DOOM2_ONLY_IDS:
+            return
+        out.append(Thing(px + ox, py + oy, 0, tid, base_fl))
+
+    if mut == "tyson":
+        out = [t for t in out if t.type_id not in (2003, 2004, 2006, 2010, 2046, 2047, 17)]
+        for idx, t in enumerate(out):
+            if t.type_id in (65, 67, 68, 64, 71):
+                td = get_thing_def(t.type_id)
+                orig_r = td.radius if td else 20
+                rep = 3002 if (orig_r >= 30 and idx % 2 == 0) else 3001
+                out[idx] = Thing(t.x, t.y, t.angle, rep, t.flags, t.z_height, t.udmf_args)
+        _add(2023, 24, 0)   # Berserk
+        _add(2005, -24, 0)  # Chainsaw
+        _add(2018, 0, 24)   # Green Armor
+    elif mut == "pistol_start":
+        _add(2001, 24, 0)
+        _add(2008, -24, 0)
+        _add(2018, 0, 24)
+    elif mut == "speedrun":
+        _add(82 if game == "doom2" else 2001, 24, 0)
+        _add(2049, -24, 0)
+        _add(2019, 0, 24)
+    elif mut == "survival":
+        kept: list[Thing] = []
+        a_i = h_i = 0
+        for t in out:
+            td = get_thing_def(t.type_id)
+            if t.type_id == 83:
+                kept.append(Thing(t.x, t.y, t.angle, 2012, t.flags, t.z_height, t.udmf_args))
+                continue
+            if td and td.category == "ammo":
+                a_i += 1
+                if a_i % 3 == 0:
+                    continue
+            elif td and td.category == "health":
+                h_i += 1
+                if h_i % 4 == 0:
+                    continue
+            kept.append(t)
+        out = kept
+    elif mut == "slaughter":
+        for tid, (ox, oy) in ((2003, (28, 0)), (2004, (-28, 0)), (2046, (0, 28)), (17, (0, -28)), (2019, (28, 28))):
+            _add(tid, ox, oy)
+        if game == "doom2":
+            _add(82, -28, 28)
+            _add(83, 28, -28)
+        else:
+            _add(2013, 28, -28)
+        # Add safe close-offset monster reinforcements near existing mid/low monsters (same radius)
+        mon_cands = [t for t in list(out) if (td := get_thing_def(t.type_id)) and td.category == "monster" and td.radius <= 24]
+        for mt in mon_cands[: min(16, max(4, len(mon_cands) // 2))]:
+            ang_o = rng.choice(((44, 0), (-44, 0), (0, 44), (0, -44)))
+            out.append(Thing(mt.x + ang_o[0], mt.y + ang_o[1], mt.angle, mt.type_id, base_fl))
+    return out
+
+
+def _serialize_things_binary(things: list[Thing]) -> bytes:
+    buf = bytearray()
+    for t in things:
+        buf.extend(struct.pack("<hhhHH", int(t.x), int(t.y), int(t.angle) % 360, int(t.type_id), int(t.flags)))
+    return bytes(buf)
+
+
+def _rewrite_udmf_things(textmap_bytes: bytes, mutator: str, game: str, seed: int) -> bytes:
+    import re
+    from .udmf import parse_udmf_textmap
+
+    text = textmap_bytes.decode("utf-8", errors="ignore")
+    data = parse_udmf_textmap(text)
+    raw_things = data["things"]
+    parsed: list[Thing] = []
+    for t in raw_things:
+        tid = int(t.get("type", 0))
+        fl = 0
+        if t.get("skill1") or t.get("skill2"):
+            fl |= MTF_EASY
+        if t.get("skill3"):
+            fl |= MTF_MEDIUM
+        if t.get("skill4") or t.get("skill5"):
+            fl |= MTF_HARD
+        if t.get("ambush"):
+            fl |= MTF_AMBUSH
+        parsed.append(Thing(
+            x=int(round(float(t.get("x", 0)))),
+            y=int(round(float(t.get("y", 0)))),
+            angle=int(t.get("angle", 0)) % 360,
+            type_id=tid,
+            flags=fl or 7,
+            z_height=int(round(float(t.get("height", 0) or 0))),
+            udmf_args=tuple(int(t.get(f"arg{ai}", 0) or 0) for ai in range(5)),
+        ))
+    rewritten = _apply_mutator_to_things_list(parsed, mutator, game, seed)
+    # Strip existing thing { ... } blocks and append rewritten ones
+    stripped = re.sub(r"thing\s*\{[^}]*\}\s*", "", text, flags=re.IGNORECASE).rstrip()
+    add_lines = ["", ""]
+    for th in rewritten:
+        parts = [f"x = {float(th.x):.1f};", f"y = {float(th.y):.1f};", f"angle = {int(th.angle) % 360};", f"type = {int(th.type_id)};"]
+        if th.z_height:
+            parts.append(f"height = {float(th.z_height):.1f};")
+        for ai, av in enumerate(th.udmf_args[:5]):
+            if av:
+                parts.append(f"arg{ai} = {int(av)};")
+        if th.flags & MTF_EASY:
+            parts.append("skill1 = true; skill2 = true;")
+        if th.flags & MTF_MEDIUM:
+            parts.append("skill3 = true;")
+        if th.flags & MTF_HARD:
+            parts.append("skill4 = true; skill5 = true;")
+        if th.flags & MTF_AMBUSH:
+            parts.append("ambush = true;")
+        add_lines.append("thing { " + " ".join(parts) + " }")
+    return (stripped + "\n".join(add_lines) + "\n").encode("utf-8")
+
+
+def remix_external_wad(
+    source: bytes | str | Path,
+    *,
+    mutator: str = "standard",
+    bundle_skies: bool = False,
+    bundle_dehacked: bool = False,
+    bundle_music: bool = False,
+    bundle_title_graphics: bool = False,
+    wad_title: str = "",
+    only_slot: str | None = None,
+    seed: int = 1337,
+) -> GeneratedWad:
+    """Remix an external Doom I/II PWAD/IWAD or UDMF WAD into a clean PWAD with mutators & packaging."""
+    from .generator import _music_lump_for_slot
+    from .packaging import (
+        generate_credit_lump,
+        generate_dehacked_lump,
+        generate_doom_midi,
+        generate_interpic_lump,
+        generate_m_doom_lump,
+        generate_sky_lump,
+        generate_titlepic_lump,
+        sky_lump_names_for_game,
+    )
+    from .wad import serialize_pwad
+
+    if isinstance(source, (str, Path)):
+        p = Path(source)
+        raw = p.read_bytes()
+        label = wad_title or f"{p.stem} Remix"
+    else:
+        raw = bytes(source)
+        label = wad_title or "External WAD Remix"
+
+    _ident, lumps = read_wad_directory(raw)
+    want_slot = only_slot.strip().upper() if only_slot else None
+    has_d1 = any(_MAP_HEADER_RE.match(n) and n.startswith("E") for n, _ in lumps)
+    game = "doom1" if has_d1 else "doom2"
+
+    extracted_lumps: list[tuple[str, bytes]] = []
+    slot_names: list[str] = []
+    i = 0
+    while i < len(lumps):
+        name, payload = lumps[i]
+        if _MAP_HEADER_RE.match(name):
+            if i + 1 < len(lumps) and lumps[i + 1][0] == "TEXTMAP":
+                j = i + 2
+                while j < len(lumps) and lumps[j][0] != "ENDMAP":
+                    j += 1
+                if want_slot is None or name.upper() == want_slot:
+                    slot_names.append(name.upper())
+                    extracted_lumps.append((name.upper(), b""))
+                    tm_data = lumps[i + 1][1]
+                    if mutator != "standard":
+                        tm_data = _rewrite_udmf_things(tm_data, mutator, game, seed + len(slot_names))
+                    extracted_lumps.append(("TEXTMAP", tm_data))
+                    for k in range(i + 2, min(j + 1, len(lumps))):
+                        extracted_lumps.append(lumps[k])
+                i = j + 1
+                continue
+            if i + len(MAP_LUMP_ORDER) < len(lumps):
+                seq = lumps[i + 1 : i + 1 + len(MAP_LUMP_ORDER)]
+                if all(seq[k][0] == MAP_LUMP_ORDER[k] for k in range(len(MAP_LUMP_ORDER))):
+                    if want_slot is None or name.upper() == want_slot:
+                        slot_names.append(name.upper())
+                        extracted_lumps.append((name.upper(), b""))
+                        for ln, ld in seq:
+                            if ln == "THINGS" and mutator != "standard":
+                                parsed_t = [
+                                    Thing(x=x, y=y, angle=ang % 360, type_id=tid, flags=fl)
+                                    for x, y, ang, tid, fl in (
+                                        struct.unpack_from("<hhhHH", ld, off)
+                                        for off in range(0, len(ld), 10)
+                                    )
+                                ]
+                                ld = _serialize_things_binary(
+                                    _apply_mutator_to_things_list(parsed_t, mutator, game, seed + len(slot_names))
+                                )
+                            extracted_lumps.append((ln, ld))
+                    i += len(MAP_LUMP_ORDER) + 1
+                    continue
+        i += 1
+
+    if not slot_names:
+        raise ValueError("No readable maps found to remix.")
+
+    extras: list[tuple[str, bytes]] = []
+    if bundle_title_graphics:
+        extras.append(("TITLEPIC", generate_titlepic_lump(label, subtitle=f"REMIX ({mutator.upper()})")))
+        extras.append(("INTERPIC", generate_interpic_lump(label)))
+        extras.append(("M_DOOM", generate_m_doom_lump()))
+        extras.append(("CREDIT", generate_credit_lump(label, subtitle="DOOMFORGE REMIX")))
+    if bundle_skies:
+        sky_themes = ("techbase", "fortress", "hell")
+        for si, sname in enumerate(sky_lump_names_for_game(game)):
+            extras.append((sname, generate_sky_lump(sky_themes[si % len(sky_themes)], seed=seed + si * 31)))
+    if bundle_music:
+        for si, s_name in enumerate(slot_names):
+            mlump = _music_lump_for_slot(s_name, si, None, game)
+            if mlump:
+                m_int = "slaughter" if mutator == "slaughter" else ("survival" if mutator == "survival" else "normal")
+                extras.append((mlump, generate_doom_midi(seed=seed, map_index=si, theme_name="techbase", intensity=m_int)))
+
+    # Build base PWAD then re-load so MapData reflects remixed things & stats
+    pwad_bytes = serialize_pwad([], extra_lumps=extracted_lumps + extras)
+    gw = load_external_wad(pwad_bytes, source_name=f"{label}.wad")
+    gw.config.wad_title = label
+    gw.config.mutator = mutator
+    gw.config.bundle_skies = bundle_skies
+    gw.config.bundle_dehacked = bundle_dehacked
+    gw.config.bundle_music = bundle_music
+    gw.config.bundle_title_graphics = bundle_title_graphics
+    if bundle_dehacked:
+        deh = generate_dehacked_lump(gw.config, gw.maps)
+        extras.append(("DEHACKED", deh))
+        gw.wad_bytes = serialize_pwad([], extra_lumps=extracted_lumps + extras)
+    for gm in gw.maps:
+        if gm.map_data.stats:
+            gm.map_data.stats.mutator = mutator
+    return gw

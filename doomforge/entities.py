@@ -693,6 +693,18 @@ def _place_monsters(
             pf = get_prefab(r.prefab_name)
             if pf is not None:
                 scale = pf.monster_scale
+                if getattr(pf, "grid_things", None):
+                    ox0 = (r.gx0 + r.gx1 - 8) // 2
+                    oy0 = (r.gy0 + r.gy1 - 8) // 2
+                    for gt in pf.grid_things:
+                        tid = int(gt.get("type_id", 0))
+                        if tid in (0, 1) or (config.game == "doom1" and tid in DOOM2_ONLY_IDS):
+                            continue
+                        wx = (ox0 + int(gt["gx"])) * MICRO_CELL + MICRO_CELL // 2
+                        wy = (oy0 + (7 - int(gt["gy"]))) * MICRO_CELL + MICRO_CELL // 2
+                        if r.x0 + 48 <= wx <= r.x1 - 48 and r.y0 + 48 <= wy <= r.y1 - 48:
+                            things.append(Thing(wx, wy, 0, tid, MTF_EASY | MTF_MEDIUM | MTF_HARD))
+                            tracker.register(wx, wy, 16)
         if ov is not None and ov.monster_scale != 1.0:
             scale = ov.monster_scale
         if ov is not None or r.prefab_name:
@@ -1286,7 +1298,7 @@ def _place_setpiece_rewards(
     vault_rewards = [2013, 2019, 8, 17, 2046]  # Soul Sphere, Megaarmor, Backpack, Cell Pack, Rocket Box
     for rs_info in geom.remote_switches.values():
         vx, vy = rs_info.vault_pos
-        if rs_info.vault_cells:
+        if rs_info.vault_cells and len(rs_info.vault_cells) >= 3:
             t_id = vault_rewards[idx % len(vault_rewards)]
             things.append(Thing(vx, vy, 0, t_id, MTF_EASY | MTF_MEDIUM | MTF_HARD))
             tracker.register(vx, vy, 20)
@@ -1633,5 +1645,52 @@ def populate_entities(
                         added += 1
                     _spawn_near(rm, 2046)
                     _spawn_near(rm, 17)
+
+    # Phase 25: Emit GZDoom UDMF dynamic point lights (9800/9801/9802) when map_format == "udmf"
+    if config.map_format == "udmf" and getattr(config, "include_udmf_dynamic_lights", True):
+        base_fl = MTF_EASY | MTF_MEDIUM | MTF_HARD
+        dl_count = 0
+        dl_cap = 24
+        rooms_by_id = {r.room_id: r for r in plan.rooms}
+
+        def _add_dl(lx: int, ly: int, lz: int, tid: int, rgb: tuple[int, int, int], r1: int, r2: int = 0) -> None:
+            nonlocal dl_count
+            if dl_count >= dl_cap:
+                return
+            things.append(Thing(int(lx), int(ly), 0, tid, base_fl, z_height=int(lz), udmf_args=(rgb[0], rgb[1], rgb[2], r1, r2)))
+            dl_count += 1
+
+        # 1. Key pedestals
+        key_colors = {5: (40, 128, 255), 40: (40, 128, 255), 6: (255, 220, 48), 39: (255, 220, 48), 13: (255, 56, 56), 38: (255, 56, 56)}
+        for t in list(things):
+            if t.type_id in key_colors:
+                _add_dl(t.x, t.y, 28, 9801, key_colors[t.type_id], 88, 112)
+        # 2. Teleporter pads
+        for tp in geom.teleporters.values():
+            _add_dl(tp.cx, tp.cy, 24, 9801, (60, 224, 255), 76, 96)
+        # 3. Exit / Secret exit alcoves
+        if geom.exit_info is not None:
+            ex, ey = geom.exit_info.alcove_pos
+            _add_dl(ex, ey, 40, 9801, (255, 64, 48), 96, 120)
+        if geom.secret_exit_info is not None:
+            sx, sy = geom.secret_exit_info.alcove_pos
+            _add_dl(sx, sy, 40, 9801, (212, 96, 255), 96, 120)
+        # 4. Hazard chamber centers
+        for rid, hcells in geom.hazard_cells.items():
+            if not hcells or rid not in rooms_by_id:
+                continue
+            hx = int(sum((c[0] + 0.5) * MICRO_CELL for c in hcells) / len(hcells))
+            hy = int(sum((c[1] + 0.5) * MICRO_CELL for c in hcells) / len(hcells))
+            rm_h = rooms_by_id[rid]
+            t_l = (rm_h.theme_name or "").lower()
+            h_rgb = (255, 110, 42) if "hell" in t_l else ((220, 48, 56) if "fortress" in t_l else (72, 255, 92))
+            _add_dl(hx, hy, 24, 9800, h_rgb, 112, 0)
+        # 5. Torches / lamps / firesticks (flickering amber glow)
+        lamp_ids = {2028: (255, 224, 140), 85: (255, 228, 156), 86: (255, 212, 128), 35: (255, 184, 80), 44: (80, 156, 255), 45: (96, 255, 128), 46: (255, 80, 72)}
+        for t in list(things):
+            if dl_count >= dl_cap:
+                break
+            if t.type_id in lamp_ids:
+                _add_dl(t.x, t.y, 44, 9802, lamp_ids[t.type_id], 72, 92)
 
     return things, start_pos, c_easy, c_med, c_hard, mp_extra_monsters

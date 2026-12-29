@@ -132,6 +132,8 @@ class Thing:
     angle: int
     type_id: int
     flags: int = MTF_EASY | MTF_MEDIUM | MTF_HARD
+    z_height: int = 0
+    udmf_args: tuple[int, ...] = ()
 
 
 @dataclass
@@ -257,6 +259,10 @@ class GenerationStats:
     udmf_3d_floors: int = 0
     udmf_slopes: int = 0
     udmf_colored_sectors: int = 0
+    udmf_dynamic_lights: int = 0
+    udmf_overpasses: int = 0
+    oneway_dropoffs: int = 0
+    multi_switch_puzzles: int = 0
     mutator: str = "standard"
     estimated_minutes: float = 0.0
     warnings: list[str] = field(default_factory=list)
@@ -288,6 +294,10 @@ class GenerationStats:
             mech_parts.append(f"SecEx:{self.secret_exits}")
         if self.remote_switches:
             mech_parts.append(f"RemSw:{self.remote_switches}")
+        if self.oneway_dropoffs:
+            mech_parts.append(f"Drop:{self.oneway_dropoffs}")
+        if self.multi_switch_puzzles:
+            mech_parts.append(f"MSw:{self.multi_switch_puzzles}")
         if self.diagonal_corridors:
             mech_parts.append(f"Diag:{self.diagonal_corridors}")
         if self.mp_extra_monsters:
@@ -302,10 +312,14 @@ class GenerationStats:
             mech_parts.append(f"Voodoo:{self.boom_voodoo_scripts}({self.boom_voodoo_waves or 1}w)")
         if self.udmf_3d_floors:
             mech_parts.append(f"3DF:{self.udmf_3d_floors}")
+        if self.udmf_overpasses:
+            mech_parts.append(f"Ovp:{self.udmf_overpasses}")
         if self.udmf_slopes:
             mech_parts.append(f"Slp:{self.udmf_slopes}")
         if self.udmf_colored_sectors:
             mech_parts.append(f"Col:{self.udmf_colored_sectors}")
+        if self.udmf_dynamic_lights:
+            mech_parts.append(f"DLt:{self.udmf_dynamic_lights}")
         mech_str = f" | {' '.join(mech_parts)}" if mech_parts else ""
         conn_str = f" | Arch:{self.direct_connections} Hall:{self.corridor_connections}" if (self.direct_connections or self.corridor_connections) else ""
         return (
@@ -338,6 +352,8 @@ class MapData:
     bridge_links: list[dict[str, Any]] = field(default_factory=list)
     crusher_markers: list[dict[str, Any]] = field(default_factory=list)
     remote_switch_links: list[dict[str, Any]] = field(default_factory=list)
+    dropoff_markers: list[dict[str, Any]] = field(default_factory=list)
+    multi_switch_puzzles: list[dict[str, Any]] = field(default_factory=list)
     satellite_room_ids: list[int] = field(default_factory=list)
     game_mode: str = "singleplayer"
     map_format: str = "vanilla"

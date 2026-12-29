@@ -399,8 +399,10 @@ class TabsBuilderMixin:
         cr = self._add_check(c0, "Silent Teleporters (208)", "include_boom_silent_tp", cr)
         cr = self._add_check(c0, "Voodoo-Doll Multi-Wave Ambushes", "include_boom_voodoo", cr)
         cr = self._add_check(c0, "UDMF 3D Floors / Bridges (160)", "include_udmf_3d_floors", cr)
+        cr = self._add_check(c0, "UDMF Multi-Story Overpasses", "include_udmf_overpasses", cr)
         cr = self._add_check(c0, "UDMF Sloped Ramps (181)", "include_udmf_slopes", cr)
         cr = self._add_check(c0, "UDMF Colored Lighting & Fog", "include_udmf_colored_lights", cr)
+        cr = self._add_check(c0, "UDMF Dynamic Point Lights (9800)", "include_udmf_dynamic_lights", cr)
 
         c1, r = self._make_card(f, "Traversal & Locks", r)
         cr = 1
@@ -409,6 +411,8 @@ class TabsBuilderMixin:
         cr = self._add_check(c1, "Switch-Operated Security Bars", "include_switch_bars", cr)
         cr = self._add_check(c1, "Hazard Bridges (S1 20)", "include_bridges", cr)
         cr = self._add_check(c1, "Remote Switch Vaults (S1 103)", "include_remote_switches", cr)
+        cr = self._add_check(c1, "One-Way Dropoff Shortcuts", "include_oneway_shortcuts", cr)
+        cr = self._add_check(c1, "Multi-Switch Sequence Locks", "include_multi_switches", cr)
         cr = self._add_check(c1, "Secret Exit Switch (S1 51)", "include_secret_exits", cr)
 
         c2, r = self._make_card(f, "Hazards, Traps & Setpieces", r)

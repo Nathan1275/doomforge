@@ -896,6 +896,102 @@ def _place_dense_compound(config: MapConfig, rng: random.Random) -> _MacroPlacem
     return mp
 
 
+def _place_hub_quest_macro(config: MapConfig, rng: random.Random) -> _MacroPlacement:
+    """Monumental Central Hub radiating West/East key wings and a gated North Sanctum finale."""
+    target = SIZE_ROOM_COUNTS[config.size]
+    mp = _MacroPlacement(rooms=[])
+    rooms = mp.rooms
+
+    hub_sz = 22 if config.size in ("tiny", "small") else 24
+    hx0, hy0 = -(hub_sz // 2), -(hub_sz // 2)
+    hub = RoomMeta(
+        room_id=0, name="Central Hub", role="concentric_ring", zone=0,
+        gx0=hx0, gy0=hy0, gx1=hx0 + hub_sz, gy1=hy0 + hub_sz,
+    )
+    rooms.append(hub)
+    hub_role = "concentric_ring" if config.size != "tiny" else "grand_plaza"
+    mp.preset_roles[0] = (hub_role, "Central Hub")
+    mp.anchor_room_ids.add(0)
+
+    # Room 1: South Entry Porch directly attached at 1-cell shared wall
+    sw, sh = (12, 10) if config.size in ("tiny", "small") else (14, 10)
+    sx0 = -sw // 2
+    sy0 = hy0 - sh - 1
+    rooms.append(RoomMeta(room_id=1, name="Entry Gatehouse", role="start", zone=0, gx0=sx0, gy0=sy0, gx1=sx0 + sw, gy1=sy0 + sh))
+    mp.preferred_mst_edges.append((1, 0, {"prefer_lift": False, "is_teleport": False, "prefer_diagonal": False}))
+
+    # North Sanctum spine (3 rooms on medium+, 2 on tiny/small) leading to Exit Sanctum
+    n_count = 3 if target >= 12 else 2
+    n_prev = 0
+    ny_cur = hy0 + hub_sz
+    for ni in range(n_count):
+        rid = len(rooms)
+        nw, nh = (14, 12) if ni < n_count - 1 else (16, 12)
+        if ni == 0:
+            gap = 1
+        else:
+            gap = 1 if ni % 2 == 1 else 2
+        nx0 = -nw // 2
+        ny0 = ny_cur + gap
+        rname = "Sanctum Exit" if ni == n_count - 1 else ("North Vestibule" if ni == 0 else "Inner Sanctum")
+        rrole = "standard" if ni < n_count - 1 else "exit"
+        rooms.append(RoomMeta(room_id=rid, name=rname, role=rrole, zone=0, gx0=nx0, gy0=ny0, gx1=nx0 + nw, gy1=ny0 + nh))
+        mp.preferred_mst_edges.append((n_prev, rid, {"prefer_lift": False, "is_teleport": False, "prefer_diagonal": False}))
+        if ni == n_count - 1:
+            mp.anchor_room_ids.add(rid)
+        n_prev = rid
+        ny_cur = ny0 + nh
+
+    # West & East radiating key wings (balanced symmetry around Hub)
+    wing_len = 1 if target <= 7 else (2 if target <= 12 else (3 if target <= 18 else 4))
+    for side_sign, side_name in ((-1, "West"), (1, "East")):
+        prev_id = 0
+        wx_edge = hx0 if side_sign < 0 else hx0 + hub_sz
+        wy_mid = 0
+        wing_ids: list[int] = []
+        for wi in range(wing_len):
+            if len(rooms) >= target:
+                break
+            rid = len(rooms)
+            ww = rng.choice((12, 14)) if wi < wing_len - 1 else rng.choice((14, 16))
+            wh = rng.choice((12, 14)) if wi < wing_len - 1 else 14
+            gap = 1 if wi % 2 == 0 else 4
+            if side_sign < 0:
+                rx1 = wx_edge - gap
+                rx0 = rx1 - ww
+                wx_edge = rx0
+            else:
+                rx0 = wx_edge + gap
+                rx1 = rx0 + ww
+                wx_edge = rx1
+            ry0 = wy_mid - wh // 2 + (0 if wi == 0 else rng.choice((-2, 0, 2)))
+            ry1 = ry0 + wh
+            if any(_rooms_overlap(rx0, ry0, rx1, ry1, o.gx0, o.gy0, o.gx1, o.gy1, 1) for o in rooms):
+                break
+            wname = f"{side_name} Vault" if wi == wing_len - 1 else f"{side_name} Wing {wi + 1}"
+            wrole = "arena" if wi == wing_len - 1 else "standard"
+            rooms.append(RoomMeta(room_id=rid, name=wname, role=wrole, zone=0, gx0=rx0, gy0=ry0, gx1=rx1, gy1=ry1))
+            mp.preset_roles[rid] = (wrole, wname)
+            mp.preferred_mst_edges.append((prev_id, rid, {"prefer_lift": False, "is_teleport": False, "prefer_diagonal": False}))
+            wing_ids.append(rid)
+            prev_id = rid
+            wy_mid = (ry0 + ry1) // 2
+
+        # Add a side loop-back gallery flanking Entry Gatehouse 1 at gap=3 so loop bridges route cleanly
+        if len(wing_ids) >= 1 and len(rooms) < target:
+            rid = len(rooms)
+            lw, lh = 12, sh
+            lx0 = (sx0 - 3 - lw) if side_sign < 0 else (sx0 + sw + 3)
+            ly0 = sy0
+            if not any(_rooms_overlap(lx0, ly0, lx0 + lw, ly0 + lh, o.gx0, o.gy0, o.gx1, o.gy1, 1) for o in rooms):
+                rooms.append(RoomMeta(room_id=rid, name=f"{side_name} Return Gallery", role="standard", zone=0, gx0=lx0, gy0=ly0, gx1=lx0 + lw, gy1=ly0 + lh))
+                mp.preferred_mst_edges.append((wing_ids[0], rid, {"prefer_lift": False, "is_teleport": False, "prefer_diagonal": False}))
+                mp.blueprint_loop_edges.append((rid, 1, {"prefer_lift": False, "is_teleport": False, "prefer_diagonal": False}))
+
+    _expand_organic_rooms(rooms, target, config, rng, mp, allow_diag_jumps=True)
+    return mp
+
+
 def _place_rooms_macro(config: MapConfig, rng: random.Random) -> _MacroPlacement:
     if config.layout == "grand_courtyard":
         return _place_grand_courtyard(config, rng)
@@ -905,6 +1001,8 @@ def _place_rooms_macro(config: MapConfig, rng: random.Random) -> _MacroPlacement
         return _place_cross_bridge_fortress(config, rng)
     if config.layout == "dense_compound":
         return _place_dense_compound(config, rng)
+    if config.layout == "hub_quest":
+        return _place_hub_quest_macro(config, rng)
     return _MacroPlacement(rooms=_place_rooms(config, rng))
 
 
@@ -1128,6 +1226,86 @@ def _assign_start_exit_and_zones(
         edge_lookup[(e.a, e.b)] = e
         edge_lookup[(e.b, e.a)] = e
 
+    # Non-linear Hub Quest: place Blue & Yellow keys in separate open Zone-0 wings radiating from Hub 0
+    if (
+        config.layout == "hub_quest"
+        and config.game_mode != "deathmatch"
+        and 0 in rooms_by_id
+        and 1 in rooms_by_id
+        and eff_keys == 3
+    ):
+        hub_id = 0
+        hub_r = rooms_by_id[hub_id]
+        hub_half_w = max(128, (hub_r.x1 - hub_r.x0) // 2)
+        n_roots = [
+            nid for nid in adj.get(hub_id, ())
+            if nid != 1 and nid not in sat
+            and rooms_by_id[nid].gy0 >= hub_r.gy1 - 1
+            and abs(rooms_by_id[nid].cx - hub_r.cx) <= hub_half_w
+        ]
+        north_cands: list[int] = []
+        if n_roots:
+            # BFS strictly inside the North subtree (do not cross back through hub_id)
+            n_vis = {hub_id, n_roots[0]}
+            nq = deque([n_roots[0]])
+            north_cands.append(n_roots[0])
+            while nq:
+                u = nq.popleft()
+                for v in adj.get(u, ()):
+                    if v not in n_vis and v not in sat:
+                        n_vis.add(v)
+                        nq.append(v)
+                        north_cands.append(v)
+        ds_hq = _dist_map(hub_id)
+        if north_cands:
+            hq_exit = max(north_cands, key=lambda rid: (ds_hq.get(rid, 0), rooms_by_id[rid].gy1))
+            hq_spine = _bfs_path(adj, hub_id, hq_exit)
+            hq_edges = [
+                idx for idx in range(len(hq_spine) - 1)
+                if not edge_lookup[(hq_spine[idx], hq_spine[idx + 1])].is_teleport
+            ]
+            if len(hq_edges) >= 3:
+                # Clear any prior key marks on edges
+                for e in mst_edges:
+                    e.key_color = None
+                e_blue = edge_lookup[(hq_spine[hq_edges[0]], hq_spine[hq_edges[0] + 1])]
+                e_yel = edge_lookup[(hq_spine[hq_edges[1]], hq_spine[hq_edges[1] + 1])]
+                e_red = edge_lookup[(hq_spine[hq_edges[-1]], hq_spine[hq_edges[-1] + 1])]
+                e_blue.key_color = "blue"
+                e_yel.key_color = "yellow"
+                e_red.key_color = "red"
+                bp = {
+                    frozenset((e_blue.a, e_blue.b)),
+                    frozenset((e_yel.a, e_yel.b)),
+                    frozenset((e_red.a, e_red.b)),
+                }
+                zmap_hq: dict[int, int] = {1: 0}
+                q_hq = deque([1])
+                while q_hq:
+                    u = q_hq.popleft()
+                    for v in adj[u]:
+                        if v in zmap_hq:
+                            continue
+                        zmap_hq[v] = zmap_hq[u] + (1 if frozenset((u, v)) in bp else 0)
+                        q_hq.append(v)
+                z0_west = [r for r in rooms if zmap_hq.get(r.room_id, -1) == 0 and r.room_id not in (1, hub_id) and r.cx < rooms_by_id[hub_id].cx]
+                z0_east = [r for r in rooms if zmap_hq.get(r.room_id, -1) == 0 and r.room_id not in (1, hub_id) and r.cx > rooms_by_id[hub_id].cx]
+                z2_red = [r for r in rooms if zmap_hq.get(r.room_id, -1) == 2 and r.room_id != hq_exit]
+                if z0_west and z0_east and z2_red:
+                    for r in rooms:
+                        r.zone = zmap_hq.get(r.room_id, 0)
+                        r.key_color = None
+                    w_pick = min(z0_west, key=lambda r: (r.cx, r.room_id))
+                    e_pick = max(z0_east, key=lambda r: (r.cx, -r.room_id))
+                    r_pick = z2_red[0]
+                    w_pick.key_color = "blue"
+                    e_pick.key_color = "yellow"
+                    r_pick.key_color = "red"
+                    return 1, hq_exit, {"blue": w_pick.room_id, "yellow": e_pick.room_id, "red": r_pick.room_id}, 3
+                # Fallback cleanup
+                for e in mst_edges:
+                    e.key_color = None
+
     # Pick K evenly-spaced non-teleport bridge edges along the spine from start to exit
     spine_edge_count = len(spine) - 1
     eligible_spine = [
@@ -1283,6 +1461,7 @@ def _assign_switch_bars(
     candidates = [
         e for e in mst_edges
         if e.key_color is None and not e.is_secret and not e.is_teleport and e.switch_bar_id is None
+        and not (config.layout == "hub_quest" and {e.a, e.b} == {0, 1})
     ]
     # Prefer unlocked spine edges or edges connected to key/exit rooms for dramatic bar gates
     candidates.sort(
@@ -1460,6 +1639,23 @@ def _add_same_zone_loops(
             edges.append(LayoutEdge(a=rid_i, b=rid_j, is_mst=False, is_loop=True))
             existing.add(frozenset((rid_i, rid_j)))
             added += 1
+    if getattr(config, "include_oneway_shortcuts", False) and candidates:
+        def _is_direct_pair(rid_a: int, rid_b: int) -> bool:
+            if rid_a not in rooms_by_id or rid_b not in rooms_by_id:
+                return False
+            ra, rb = rooms_by_id[rid_a], rooms_by_id[rid_b]
+            if ra.role == "secret" or rb.role == "secret":
+                return False
+            g, ov_m = _shared_wall_metrics(ra, rb)
+            return g <= 3 and ov_m >= 6
+
+        has_direct_loop = any(e.is_loop and _is_direct_pair(e.a, e.b) for e in edges)
+        if not has_direct_loop:
+            tier0 = [c for c in candidates if c[0] == 0 and _is_direct_pair(c[2], c[3])]
+            if tier0:
+                _t, _d, rid_i, rid_j = tier0[0]
+                edges.append(LayoutEdge(a=rid_i, b=rid_j, is_mst=False, is_loop=True))
+                existing.add(frozenset((rid_i, rid_j)))
 
 
 def _assign_room_roles(

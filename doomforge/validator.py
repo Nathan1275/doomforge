@@ -518,6 +518,7 @@ def validate_wad(
 
     known_tex = set(allowed_textures) if allowed_textures is not None else set(get_all_theme_textures(include_external=True))
     known_flats = set(allowed_flats) if allowed_flats is not None else set(get_all_theme_flats(include_external=True))
+    known_flats.add("F_SKY1")
 
     # Auto-merge embedded textures/flats carried inside this PWAD
     lump_names = {nm for nm, _p in lumps}

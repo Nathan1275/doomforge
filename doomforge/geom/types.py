@@ -213,6 +213,9 @@ class BuiltGeometry:
     udmf_3d_floors: list[dict[str, Any]] = field(default_factory=list)
     udmf_slope_lines: dict[tuple[tuple[int, int], tuple[int, int]], tuple[int, int]] = field(default_factory=dict)
     udmf_colored_count: int = 0
+    udmf_overpass_count: int = 0
+    dropoff_markers: list[dict[str, Any]] = field(default_factory=list)
+    multi_switch_puzzles: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _new_sector(
