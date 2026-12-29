@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import multiprocessing
 import sys
 
 
@@ -12,9 +13,29 @@ def main() -> int:
             args = [a for a in args if a != "--cli"]
         from doomforge.cli import main as cli_main
         return cli_main(args)
-    from doomforge.gui import launch_gui
-    return launch_gui()
+    try:
+        from doomforge.gui import launch_gui
+        return launch_gui()
+    except Exception as exc:
+        if getattr(sys, "frozen", False):
+            try:
+                import traceback
+                import tkinter as tk
+                from tkinter import messagebox
+
+                root = tk.Tk()
+                root.withdraw()
+                messagebox.showerror(
+                    "DoomForge Startup Error",
+                    f"DoomForge failed to start:\n\n{exc}\n\n{traceback.format_exc(limit=6)}",
+                )
+                root.destroy()
+            except Exception:
+                pass
+            return 1
+        raise
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     raise SystemExit(main())

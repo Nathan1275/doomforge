@@ -9,6 +9,7 @@ import gc
 import math
 import queue
 import random
+import sys
 import tempfile
 import threading
 import tkinter as tk
@@ -128,6 +129,8 @@ class DoomForgeApp(ThemeStyleMixin, TabsBuilderMixin, InspectorPanelMixin, Canva
         self.root.geometry("1440x860")
         self.root.minsize(1200, 720)
         self.root.configure(bg=BG_ROOT)
+        self._app_icon_photo: tk.PhotoImage | None = None
+        self._apply_window_icon()
 
         load_custom_themes()
         load_custom_prefabs()
@@ -273,6 +276,20 @@ class DoomForgeApp(ThemeStyleMixin, TabsBuilderMixin, InspectorPanelMixin, Canva
 
         if auto_generate:
             self.trigger_generate(immediate=True)
+
+
+    def _apply_window_icon(self) -> None:
+        try:
+            base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+            ico_path = base / "assets" / "doomforge.ico"
+            png_path = base / "assets" / "doomforge.png"
+            if sys.platform.startswith("win") and ico_path.is_file():
+                self.root.iconbitmap(str(ico_path))
+            if png_path.is_file():
+                self._app_icon_photo = tk.PhotoImage(file=str(png_path))
+                self.root.iconphoto(True, self._app_icon_photo)
+        except Exception:
+            pass
 
 
     def _init_config_vars(self) -> None:
