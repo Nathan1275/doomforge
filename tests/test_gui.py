@@ -719,6 +719,85 @@ class TestGuiSmoke(unittest.TestCase):
             self.assertIsNotNone(app.current_report)
             self.assertTrue(app.current_report.ok, app.current_report.errors)
             self.assertIn("Remixed", app.status_var.get())
+
+            # Phase 28-31 GUI smoke checks
+            app.preset_var.set("Romero's Sanctuary")
+            app._on_preset_selected()
+            self._pump_until_ready(root, app)
+            self.assertTrue(app.current_report.ok, app.current_report.errors)
+            rst = app.current_wad.maps[0].map_data.stats
+            self.assertGreaterEqual(rst.key_door_frames, 1)
+            self.assertGreaterEqual(rst.monster_cages, 1)
+            self.assertGreaterEqual(rst.teleport_waves, 1)
+            wrep = app._on_verify_walkability()
+            self.assertTrue(wrep.ok and wrep.uv_max_ok, wrep.summary())
+            self.assertIn("UV-Max: OK", app._walkability_var.get())
+
+            # Share code round-trip
+            sc = app.get_share_code()
+            self.assertTrue(sc.startswith("DF1-"))
+            app.apply_share_code(sc)
+            self._pump_until_ready(root, app)
+            self.assertTrue(app.current_report.ok)
+
+            # Skill tier filter redraw in 2D & Iso
+            for sk in ("Easy", "Med", "Hard", "All"):
+                app._skill_filter_var.set(sk)
+                app._redraw_map()
+            app.set_view_mode("iso")
+            app._skill_filter_var.set("Easy")
+            app._redraw_map()
+            app._skill_filter_var.set("All")
+            app.set_view_mode("2d")
+
+            # FPS Space (door toggle) & N (fly/noclip) keys
+            app.set_view_mode("fps")
+            root.update_idletasks()
+            app._on_viewport_key("n")
+            self.assertTrue(app._fps_cam.noclip)
+            app._on_viewport_key("n")
+            self.assertFalse(app._fps_cam.noclip)
+            app._on_viewport_key("space")
+            app.set_view_mode("2d")
+
+            # Combine WAD files into megawad
+            with tempfile.TemporaryDirectory() as ctd:
+                w1 = Path(ctd) / "a.wad"
+                w2 = Path(ctd) / "b.wad"
+                w1.write_bytes(app.current_wad.wad_bytes)
+                w2.write_bytes(app.current_wad.wad_bytes)
+                comb = app.combine_wad_files([w1, w2])
+                self.assertEqual(len(comb.maps), 2)
+                self.assertTrue(app.current_report.ok)
+
+            # PrefabLibraryDialog Thing Brush painting (isolated temp JSON)
+            before_cp2 = set(CUSTOM_PREFABS.keys())
+            with tempfile.TemporaryDirectory() as ptd2:
+                dlg2 = PrefabLibraryDialog(root, prefabs_path=Path(ptd2) / "prefabs.json")
+                try:
+                    root.update_idletasks()
+                    dlg2._on_clone()
+                    dlg2.paint_grid_thing(2, 2, 2001)
+                    self.assertTrue(any(gt["type_id"] == 2001 for gt in dlg2._grid_things))
+                    dlg2.paint_grid_thing(2, 2, 1)  # Thing 1 blocked
+                    self.assertFalse(any(gt["type_id"] == 1 for gt in dlg2._grid_things))
+                    self.assertTrue(dlg2._on_save_prefab())
+                finally:
+                    dlg2.destroy()
+                    for k in list(CUSTOM_PREFABS.keys()):
+                        if k not in before_cp2:
+                            CUSTOM_PREFABS.pop(k, None)
+
+            # CampaignEditorDialog MIDI WAV preview
+            from doomforge.campaign_editor import CampaignEditorDialog
+            cdlg = CampaignEditorDialog(root, app.config)
+            try:
+                root.update_idletasks()
+                wav_b = cdlg._on_preview_midi()
+                self.assertEqual(wav_b[:4], b"RIFF")
+                self.assertEqual(wav_b[8:12], b"WAVE")
+            finally:
+                cdlg.destroy()
         finally:
             root.destroy()
 

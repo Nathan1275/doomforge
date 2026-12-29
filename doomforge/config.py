@@ -410,6 +410,11 @@ class MapConfig:
     include_udmf_overpasses: bool = True
     include_oneway_shortcuts: bool = False
     include_multi_switches: bool = False
+    include_key_door_framing: bool = False
+    include_monster_cages: bool = False
+    include_vignettes: bool = False
+    include_teleport_waves: bool = False
+    include_udmf_water_pools: bool = True
     bundle_title_graphics: bool = False
     bundle_skies: bool = False
     bundle_dehacked: bool = False
@@ -802,6 +807,11 @@ class MapConfig:
         self.include_udmf_overpasses = bool(self.include_udmf_overpasses)
         self.include_oneway_shortcuts = bool(self.include_oneway_shortcuts)
         self.include_multi_switches = bool(self.include_multi_switches)
+        self.include_key_door_framing = bool(self.include_key_door_framing)
+        self.include_monster_cages = bool(self.include_monster_cages)
+        self.include_vignettes = bool(self.include_vignettes)
+        self.include_teleport_waves = bool(self.include_teleport_waves)
+        self.include_udmf_water_pools = bool(self.include_udmf_water_pools)
         self.bundle_title_graphics = bool(self.bundle_title_graphics)
         self.bundle_music = bool(self.bundle_music)
         self.bundle_external_textures = bool(self.bundle_external_textures)
@@ -1565,4 +1575,86 @@ PRESETS: dict[str, MapConfig] = {
         include_barrels=True,
         wad_title="Hub Quest Citadel",
     ),
+    "Romero's Sanctuary": MapConfig(
+        game="doom2",
+        seed=2801,
+        size="large",
+        theme="fortress",
+        layout="concentric_citadel",
+        loop_factor=0.35,
+        corridor_width=128,
+        room_detail="rich",
+        verticality="high",
+        door_frequency="medium",
+        lighting="moody",
+        include_outdoor=True,
+        include_hazards=True,
+        include_windows=True,
+        include_pillars=True,
+        include_octagons=True,
+        include_switch_bars=True,
+        include_remote_switches=True,
+        include_oneway_shortcuts=True,
+        include_multi_switches=True,
+        include_key_door_framing=True,
+        include_monster_cages=True,
+        include_vignettes=True,
+        include_teleport_waves=True,
+        decoration_density="medium",
+        key_count=3,
+        secret_count=2,
+        monster_density="medium",
+        monster_tier="balanced",
+        ammo_balance="standard",
+        health_balance="standard",
+        include_barrels=True,
+        wad_title="Romero's Sanctuary",
+    ),
 }
+
+
+def encode_share_code(cfg: MapConfig) -> str:
+    """Encode a MapConfig into a compact copy/pasteable 'DF1-...' share code."""
+    import base64
+    import zlib
+
+    defaults = MapConfig().to_dict()
+    cur = cfg.to_dict()
+    diff: dict[str, Any] = {}
+    for k, v in cur.items():
+        if defaults.get(k) != v:
+            diff[k] = v
+    raw = json.dumps(diff, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    comp = zlib.compress(raw, level=9)
+    b64 = base64.urlsafe_b64encode(comp).decode("ascii").rstrip("=")
+    return f"DF1-{b64}"
+
+
+def decode_share_code(code: str) -> MapConfig:
+    """Decode a 'DF1-...' share code back into a validated MapConfig."""
+    import base64
+    import zlib
+
+    s = str(code or "").strip()
+    if not s.startswith("DF1-"):
+        raise ValueError("Share code must start with 'DF1-'.")
+    b64 = s[4:].strip()
+    if not b64:
+        raise ValueError("Share code payload is empty.")
+    pad = "=" * ((4 - len(b64) % 4) % 4)
+    try:
+        comp = base64.urlsafe_b64decode((b64 + pad).encode("ascii"))
+        decomp = zlib.decompress(comp)
+    except Exception as exc:
+        raise ValueError(f"Invalid share code encoding: {exc}") from exc
+    if len(decomp) > 262144:
+        raise ValueError("Decoded share code payload exceeds 256 KB safety limit.")
+    try:
+        diff = json.loads(decomp.decode("utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Invalid share code JSON: {exc}") from exc
+    if not isinstance(diff, dict):
+        raise ValueError("Share code payload must decode to a JSON object.")
+    merged = MapConfig().to_dict()
+    merged.update(diff)
+    return MapConfig.from_dict(merged)

@@ -35,7 +35,7 @@ from .map_data import (
     SPECIAL_WR_TELEPORT,
 )
 from .themes import SKY_FLAT, get_all_theme_flats, get_all_theme_textures
-from .things_catalog import DOOM2_ONLY_IDS
+from .things_catalog import DOOM2_ONLY_IDS, THINGS_BY_ID
 from .wad import MAP_LUMP_ORDER, parse_wad_texture_pack, read_wad_directory
 
 BOOM_ONLY_SPECIALS: frozenset[int] = frozenset({
@@ -572,7 +572,7 @@ def validate_wad(
                 _validate_map(name, lump_map, game, report, known_tex, known_flats, map_format=map_format)
             i += len(MAP_LUMP_ORDER) + 1
         else:
-            if name in ("UMAPINFO", "MAPINFO"):
+            if name in ("UMAPINFO", "MAPINFO", "ZMAPINFO"):
                 info_lumps.append((name, payload))
             i += 1
 
@@ -597,21 +597,30 @@ class WalkabilityReport:
     exit_reachable: bool = True
     keys_total: int = 0
     keys_reachable: int = 0
+    monsters_total: int = 0
+    monsters_reachable: int = 0
+    secrets_total: int = 0
+    secrets_reachable: int = 0
+    uv_max_ok: bool = True
     details: list[str] = field(default_factory=list)
     per_map: list[dict[str, Any]] = field(default_factory=list)
 
     def summary(self) -> str:
+        uv_part = ""
+        if self.monsters_total or self.secrets_total:
+            uv_lbl = "OK" if self.uv_max_ok else "FAIL"
+            uv_part = f", UV-Max: {uv_lbl} (kills {self.monsters_reachable}/{self.monsters_total}, secrets {self.secrets_reachable}/{self.secrets_total})"
         if self.ok:
             return (
                 f"WALKABLE ({self.maps_checked} map(s), "
                 f"{self.reachable_pct:.1f}% sectors, "
-                f"keys {self.keys_reachable}/{self.keys_total}, exit OK)"
+                f"keys {self.keys_reachable}/{self.keys_total}, exit OK{uv_part})"
             )
         return (
             f"UNREACHABLE ({self.maps_checked} map(s), "
             f"{self.reachable_pct:.1f}% sectors, "
             f"keys {self.keys_reachable}/{self.keys_total}, "
-            f"exit {'OK' if self.exit_reachable else 'NO'}): "
+            f"exit {'OK' if self.exit_reachable else 'NO'}{uv_part}): "
             f"{'; '.join(self.details[:3])}"
         )
 
@@ -982,6 +991,53 @@ def _verify_map_walkability(slot: str, lump_map: dict[str, bytes]) -> dict[str, 
     else:
         reach_pct = 100.0
 
+    # UV-Max reachability: 100% secrets (special == 9) & 100% monsters (direct, sight window >=16u, or TP exit)
+    secret_sids = [si for si, sec in enumerate(sectors) if sec[5] == 9]
+    secrets_total = len(secret_sids)
+    secrets_reachable = sum(1 for si in secret_sids if si in visited_sectors)
+
+    # Sectors linked to a visited sector via sight-open two-sided linedef (cages/lowered alcoves)
+    sight_adj: set[int] = set(visited_sectors)
+    for _v1, _v2, _fl, _sp, _tg, fs, bs in linedefs:
+        if bs == 0xFFFF or fs >= len(sidedefs) or bs >= len(sidedefs):
+            continue
+        s1, s2 = sidedefs[fs][5], sidedefs[bs][5]
+        f1, c1 = eff_heights(s1)
+        f2, c2 = eff_heights(s2)
+        if min(c1, c2) - max(f1, f2) >= 16:
+            if s1 in visited_sectors:
+                sight_adj.add(s2)
+            if s2 in visited_sectors:
+                sight_adj.add(s1)
+    # Also include teleport ambush closets whose WR 97 / 208 exit lands in a visited sector
+    tp_exit_secs: set[int] = set()
+    for _v1, _v2, _fl, sp, tg, fs, bs in linedefs:
+        if sp in (SPECIAL_WR_TELEPORT, SPECIAL_BOOM_SILENT_TELEPORT) and tg:
+            if any(ts in visited_sectors for ts in tag_to_sectors.get(tg, ())):
+                if fs < len(sidedefs):
+                    tp_exit_secs.add(sidedefs[fs][5])
+                if bs != 0xFFFF and bs < len(sidedefs):
+                    tp_exit_secs.add(sidedefs[bs][5])
+    # Expand 1-2 hops inside TP closet sectors
+    tp_reach: set[int] = set(tp_exit_secs)
+    for _hop in range(2):
+        add_s: set[int] = set()
+        for ts in tp_reach:
+            for nb in sector_adj[ts]:
+                add_s.add(nb)
+        tp_reach |= add_s
+    monster_ok_secs = sight_adj | tp_reach
+
+    monsters_total = 0
+    monsters_reachable = 0
+    for tx, ty, _ang, tid, _mfl in things:
+        tdef = THINGS_BY_ID.get(tid)
+        if tdef is not None and tdef.category == "monster":
+            monsters_total += 1
+            msid = point_sector(tx, ty)
+            if msid in monster_ok_secs:
+                monsters_reachable += 1
+
     keys_total = len(keys_info)
     keys_reached = len(reached_key_indices)
     details: list[str] = []
@@ -992,12 +1048,18 @@ def _verify_map_walkability(slot: str, lump_map: dict[str, bytes]) -> dict[str, 
         details.append(f"[{slot}] Unreachable key(s): {', '.join(missed)}.")
 
     ok = exit_reachable and (keys_reached == keys_total)
+    uv_max_ok = (monsters_reachable == monsters_total) and (secrets_reachable == secrets_total)
     return {
         "slot": slot,
         "ok": ok,
         "exit_reachable": exit_reachable,
         "keys_total": keys_total,
         "keys_reachable": keys_reached,
+        "monsters_total": monsters_total,
+        "monsters_reachable": monsters_reachable,
+        "secrets_total": secrets_total,
+        "secrets_reachable": secrets_reachable,
+        "uv_max_ok": uv_max_ok,
         "reachable_pct": round(reach_pct, 1),
         "details": details,
     }
@@ -1035,6 +1097,12 @@ def verify_walkability(
             rep.maps_checked += 1
             rep.keys_total += mr["keys_total"]
             rep.keys_reachable += mr["keys_reachable"]
+            rep.monsters_total += mr.get("monsters_total", 0)
+            rep.monsters_reachable += mr.get("monsters_reachable", 0)
+            rep.secrets_total += mr.get("secrets_total", 0)
+            rep.secrets_reachable += mr.get("secrets_reachable", 0)
+            if not mr.get("uv_max_ok", True):
+                rep.uv_max_ok = False
             pct_sum += mr["reachable_pct"]
             if not mr["exit_reachable"]:
                 rep.exit_reachable = False
@@ -1056,6 +1124,12 @@ def verify_walkability(
                 rep.maps_checked += 1
                 rep.keys_total += mr["keys_total"]
                 rep.keys_reachable += mr["keys_reachable"]
+                rep.monsters_total += mr.get("monsters_total", 0)
+                rep.monsters_reachable += mr.get("monsters_reachable", 0)
+                rep.secrets_total += mr.get("secrets_total", 0)
+                rep.secrets_reachable += mr.get("secrets_reachable", 0)
+                if not mr.get("uv_max_ok", True):
+                    rep.uv_max_ok = False
                 pct_sum += mr["reachable_pct"]
                 if not mr["exit_reachable"]:
                     rep.exit_reachable = False
@@ -1309,9 +1383,38 @@ def _verify_udmf_map_walkability(slot: str, textmap_bytes: bytes) -> dict[str, A
 
     exit_ok = any(es in visited for es in sec_exits)
     keys_reached = sum(1 for ks, _kc in key_secs if ks in visited)
-    # Exclude off-map dummy 3D-floor control sectors from percentage denominator
-    playable = max(1, len(secs) - sum(1 for s in secs if not any(e[0] != -1 for e in [])))
-    del playable
+    secret_sids = [si for si, s in enumerate(secs) if int(s.get("special", 0) or 0) == 9]
+    secrets_total = len(secret_sids)
+    secrets_reachable = sum(1 for si in secret_sids if si in visited)
+    sight_ok: set[int] = set(visited)
+    for u_s in list(visited):
+        fu = float(secs[u_s].get("heightfloor", 0))
+        cu = float(secs[u_s].get("heightceiling", 0))
+        for v_s, ld in adj[u_s]:
+            fv = float(secs[v_s].get("heightfloor", 0))
+            cv = float(secs[v_s].get("heightceiling", 0))
+            if ld.get("is_tp") or min(cu, cv) - max(fu, fv) >= 16.0:
+                sight_ok.add(v_s)
+    for ld in lds:
+        spec = int(ld.get("special", 0) or 0)
+        arg1 = int(ld.get("arg1", 0) or 0)
+        if spec in (70, 71) and arg1:
+            if any(ds in visited for ds in tp_dests.get(arg1, ())):
+                sf = int(ld.get("sidefront", -1))
+                sb = int(ld.get("sideback", -1))
+                if 0 <= sf < len(sdefs):
+                    sight_ok.add(int(sdefs[sf]["sector"]))
+                if 0 <= sb < len(sdefs):
+                    sight_ok.add(int(sdefs[sb]["sector"]))
+    monsters_total = 0
+    monsters_reachable = 0
+    for t in things:
+        tdef = THINGS_BY_ID.get(int(t.get("type", 0)))
+        if tdef is not None and tdef.category == "monster":
+            monsters_total += 1
+            if _find_sec(float(t.get("x", 0)), float(t.get("y", 0))) in sight_ok:
+                monsters_reachable += 1
+
     reach_pct = (len(visited) / max(1, len(secs))) * 100.0
     details: list[str] = []
     if not exit_ok:
@@ -1324,6 +1427,11 @@ def _verify_udmf_map_walkability(slot: str, textmap_bytes: bytes) -> dict[str, A
         "exit_reachable": exit_ok,
         "keys_total": len(key_secs),
         "keys_reachable": keys_reached,
+        "monsters_total": monsters_total,
+        "monsters_reachable": monsters_reachable,
+        "secrets_total": secrets_total,
+        "secrets_reachable": secrets_reachable,
+        "uv_max_ok": (monsters_reachable == monsters_total) and (secrets_reachable == secrets_total),
         "reachable_pct": round(reach_pct, 1),
         "details": details,
     }

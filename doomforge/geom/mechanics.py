@@ -1203,4 +1203,437 @@ def _apply_dynamic_lighting(
             if s.role in ("light", "pedestal") and rng.random() < 0.65:
                 s.special = rng.choice((SECTOR_LIGHT_FLICKER, SECTOR_LIGHT_OSCILLATE))
                 animated += 1
+    if getattr(config, "include_vignettes", False) and getattr(config, "include_dynamic_lights", False):
+        flickered = 0
+        for s in sectors:
+            if flickered >= 2:
+                break
+            if s.special == SECTOR_NORMAL and s.role in ("corridor", "foyer") and s.light <= 176:
+                s.special = SECTOR_LIGHT_BLINK_RAND if s.theme_name in ("techbase", "industrial") else SECTOR_LIGHT_FLICKER
+                animated += 1
+                flickered += 1
     return animated
+
+
+def _stamp_monster_cages_and_details(
+    plan: LayoutPlan,
+    cells: dict[tuple[int, int], CellEntry],
+    sectors: list[Sector],
+    cell_theme: dict[int, str],
+    sector_wall_tex: dict[int, str],
+    room_main_sector: dict[int, int],
+    room_wall_tex: dict[int, str],
+    portal_cells_by_room: dict[int, set[tuple[int, int]]],
+    config: MapConfig,
+    rng: random.Random,
+) -> tuple[int, int, list[tuple[int, int, int, int]]]:
+    """Stamp windowed MIDBARS3 monster cages, recessed wall consoles, and animated liquid cascades."""
+    del config
+    cands = [
+        r for r in plan.rooms
+        if r.room_id in room_main_sector
+        and r.role not in ("start", "exit", "secret")
+        and r.width_cells >= 12
+        and r.height_cells >= 12
+    ]
+    rng.shuffle(cands)
+
+    def _find_wall_pocket(
+        r: RoomMeta,
+        width: int,
+        depth: int,
+    ) -> tuple[list[tuple[int, int]], int, tuple[int, int]] | None:
+        portals = portal_cells_by_room.get(r.room_id, set())
+        main_sid = room_main_sector[r.room_id]
+        sides = [("N", 0, 1), ("S", 0, -1), ("E", 1, 0), ("W", -1, 0)]
+        rng.shuffle(sides)
+        for side, dx, dy in sides:
+            if side in ("N", "S"):
+                span = r.gx1 - r.gx0 - width - 2
+                if span < 0:
+                    continue
+                offsets = list(range(r.gx0 + 2, r.gx1 - width - 1))
+                rng.shuffle(offsets)
+                wy = r.gy1 if side == "N" else (r.gy0 - depth)
+                in_y = r.gy1 - 1 if side == "N" else r.gy0
+                for ox in offsets[:6]:
+                    inner = [(ox + i, in_y) for i in range(width)]
+                    if any(cells.get(c) != ("full", main_sid) for c in inner):
+                        continue
+                    if any(abs(ix - px) <= 1 and abs(iy - py) <= 1 for ix, iy in inner for px, py in portals):
+                        continue
+                    pocket = [(ox + i, wy + j) for i in range(width) for j in range(depth)]
+                    halo = [
+                        (ox + i, wy + j)
+                        for i in range(-1, width + 1)
+                        for j in range(-1, depth + 1)
+                        if (ox + i, wy + j) not in pocket
+                        and not (side == "N" and j == -1)
+                        and not (side == "S" and j == depth)
+                    ]
+                    if any(c in cells for c in pocket) or any(c in cells for c in halo):
+                        continue
+                    ang = 270 if side == "N" else 90
+                    return pocket, ang, (dx, dy)
+            else:
+                span = r.gy1 - r.gy0 - width - 2
+                if span < 0:
+                    continue
+                offsets = list(range(r.gy0 + 2, r.gy1 - width - 1))
+                rng.shuffle(offsets)
+                wx = r.gx1 if side == "E" else (r.gx0 - depth)
+                in_x = r.gx1 - 1 if side == "E" else r.gx0
+                for oy in offsets[:6]:
+                    inner = [(in_x, oy + i) for i in range(width)]
+                    if any(cells.get(c) != ("full", main_sid) for c in inner):
+                        continue
+                    if any(abs(ix - px) <= 1 and abs(iy - py) <= 1 for ix, iy in inner for px, py in portals):
+                        continue
+                    pocket = [(wx + j, oy + i) for i in range(width) for j in range(depth)]
+                    halo = [
+                        (wx + j, oy + i)
+                        for i in range(-1, width + 1)
+                        for j in range(-1, depth + 1)
+                        if (wx + j, oy + i) not in pocket
+                        and not (side == "E" and j == -1)
+                        and not (side == "W" and j == depth)
+                    ]
+                    if any(c in cells for c in pocket) or any(c in cells for c in halo):
+                        continue
+                    ang = 180 if side == "E" else 0
+                    return pocket, ang, (dx, dy)
+        return None
+
+    cage_count = 0
+    detail_count = 0
+    cage_spawns: list[tuple[int, int, int, int]] = []
+
+    # 1. Stamp 1-2 windowed monster cages (4x2 void pocket, floor +32u, MIDBARS3 front)
+    for r in cands:
+        if cage_count >= 2:
+            break
+        hit = _find_wall_pocket(r, width=4, depth=2)
+        if hit is None:
+            continue
+        pocket, ang, _dir = hit
+        theme = get_theme(r.theme_name)
+        csid = _new_sector(
+            sectors, cell_theme, sector_wall_tex,
+            floor_h=r.floor_h + 32,
+            ceil_h=max(r.floor_h + 120, r.floor_h + 112),
+            floor_tex=theme.floor_secondary[0],
+            ceil_tex=theme.ceil_secondary[0],
+            light=min(240, r.light + 24),
+            role="monster_cage",
+            room_id=r.room_id,
+            theme_name=r.theme_name,
+            wall_tex=theme.support_tex,
+        )
+        for c in pocket:
+            cells[c] = ("full", csid)
+        xs = [c[0] for c in pocket]
+        ys = [c[1] for c in pocket]
+        if (max(xs) - min(xs)) >= (max(ys) - min(ys)):
+            mid_y = int((min(ys) + max(ys) + 1) * 0.5 * MICRO_CELL)
+            cage_spawns.append((int((min(xs) + 1.0) * MICRO_CELL), mid_y, ang, r.room_id))
+            cage_spawns.append((int((max(xs) + 0.0) * MICRO_CELL), mid_y, ang, r.room_id))
+        else:
+            mid_x = int((min(xs) + max(xs) + 1) * 0.5 * MICRO_CELL)
+            cage_spawns.append((mid_x, int((min(ys) + 1.0) * MICRO_CELL), ang, r.room_id))
+            cage_spawns.append((mid_x, int((max(ys) + 0.0) * MICRO_CELL), ang, r.room_id))
+        cage_count += 1
+
+    # 2. Stamp 1-2 recessed wall consoles (2x1 void pocket)
+    consoles = 0
+    for r in cands:
+        if consoles >= 2:
+            break
+        hit = _find_wall_pocket(r, width=2, depth=1)
+        if hit is None:
+            continue
+        pocket, _ang, _dir = hit
+        theme = get_theme(r.theme_name)
+        con_tex = "COMPSTA2" if r.theme_name in ("techbase", "industrial") else "COMPUTE1"
+        csid = _new_sector(
+            sectors, cell_theme, sector_wall_tex,
+            floor_h=r.floor_h + 16,
+            ceil_h=max(r.floor_h + 96, r.ceil_h - 32),
+            floor_tex=theme.pedestal_floor,
+            ceil_tex=theme.light_flat,
+            light=min(240, r.light + 32),
+            role="wall_console",
+            room_id=r.room_id,
+            theme_name=r.theme_name,
+            wall_tex=con_tex,
+        )
+        for c in pocket:
+            cells[c] = ("full", csid)
+        consoles += 1
+        detail_count += 1
+
+    # 3. Stamp 1-2 animated liquid cascades (2x1 void pocket)
+    falls = 0
+    for r in cands:
+        if falls >= 2:
+            break
+        hit = _find_wall_pocket(r, width=2, depth=1)
+        if hit is None:
+            continue
+        pocket, _ang, _dir = hit
+        t_l = (r.theme_name or "").lower()
+        if "hell" in t_l or "fortress" in t_l:
+            f_flat, f_wall = "BLOOD1", "BFALL1"
+        elif "industrial" in t_l or "slime" in t_l or "tech" in t_l:
+            f_flat, f_wall = "NUKAGE1", "SFALL1"
+        else:
+            f_flat, f_wall = "FWATER1", "WFALL1"
+        lsid = _new_sector(
+            sectors, cell_theme, sector_wall_tex,
+            floor_h=r.floor_h - 8,
+            ceil_h=r.ceil_h,
+            floor_tex=f_flat,
+            ceil_tex=get_theme(r.theme_name).ceil_primary[0],
+            light=min(232, r.light + 20),
+            role="liquid_fall",
+            room_id=r.room_id,
+            theme_name=r.theme_name,
+            wall_tex=f_wall,
+        )
+        for c in pocket:
+            cells[c] = ("full", lsid)
+        falls += 1
+        detail_count += 1
+
+    return cage_count, detail_count, cage_spawns
+
+
+def _stamp_vanilla_teleport_waves(
+    plan: LayoutPlan,
+    tags: TagAllocator,
+    cells: dict[tuple[int, int], CellEntry],
+    sectors: list[Sector],
+    cell_theme: dict[int, str],
+    sector_wall_tex: dict[int, str],
+    room_main_sector: dict[int, int],
+    room_wall_tex: dict[int, str],
+    pillar_cells: dict[int, set[tuple[int, int]]],
+    portal_cells_by_room: dict[int, set[tuple[int, int]]],
+    config: MapConfig,
+    rng: random.Random,
+) -> tuple[list[dict[str, Any]], dict[int, int]]:
+    """Stamp 1-2 Vanilla-compatible sound-tunnel teleport ambush closets (W1 38 + WR 97)."""
+    if config.monster_density == "none":
+        return [], {}
+    cands = [
+        r for r in plan.rooms
+        if r.room_id in room_main_sector
+        and r.role not in ("start", "exit", "secret")
+        and r.width_cells >= 12
+        and r.height_cells >= 12
+    ]
+    # Prefer mid/late rooms for memorable reinforcement waves
+    cands.sort(key=lambda r: (-r.progress, -r.width_cells * r.height_cells))
+    target_waves = 2 if config.size in ("large", "huge") else 1
+    waves: list[dict[str, Any]] = []
+    tp_wave_line_tags: dict[int, int] = {}
+
+    for r in cands:
+        if len(waves) >= target_waves:
+            break
+        main_sid = room_main_sector[r.room_id]
+        theme = get_theme(r.theme_name)
+        portals = portal_cells_by_room.get(r.room_id, set())
+        pset = pillar_cells.get(r.room_id, set())
+
+        # Find a clear 2x2 interior landing pad
+        dest_cells: list[tuple[int, int]] | None = None
+        for ox in (r.gx0 + 3, r.gx1 - 5, (r.gx0 + r.gx1) // 2 - 1):
+            for oy in (r.gy0 + 3, r.gy1 - 5, (r.gy0 + r.gy1) // 2 - 1):
+                cand_d = [(ox + i, oy + j) for i in (0, 1) for j in (0, 1)]
+                if all(cells.get(c) == ("full", main_sid) and c not in pset for c in cand_d) and not any(
+                    abs(cx - px) <= 1 and abs(cy - py) <= 1 for cx, cy in cand_d for px, py in portals
+                ):
+                    dest_cells = cand_d
+                    break
+            if dest_cells is not None:
+                break
+        if dest_cells is None:
+            continue
+
+        # Find a clear 2x2 interior walkover trigger pad separated from dest_cells
+        trig_cells: list[tuple[int, int]] | None = None
+        for ox in ((r.gx0 + r.gx1) // 2 - 1, r.gx0 + 2, r.gx1 - 4):
+            for oy in ((r.gy0 + r.gy1) // 2 - 1, r.gy0 + 2, r.gy1 - 4):
+                cand_t = [(ox + i, oy + j) for i in (0, 1) for j in (0, 1)]
+                if any(c in dest_cells for c in cand_t):
+                    continue
+                if all(cells.get(c) == ("full", main_sid) and c not in pset for c in cand_t) and not any(
+                    abs(cx - px) <= 1 and abs(cy - py) <= 1 for cx, cy in cand_t for px, py in portals
+                ):
+                    trig_cells = cand_t
+                    break
+            if trig_cells is not None:
+                break
+        if trig_cells is None:
+            continue
+
+        # Find a clear 4x4 exterior void pocket perpendicular to a straight room wall
+        placed_pocket = False
+        sides = [("N", 0, 1), ("S", 0, -1), ("E", 1, 0), ("W", -1, 0)]
+        rng.shuffle(sides)
+        for side, _dx, _dy in sides:
+            width, depth = 4, 4
+            if side in ("N", "S"):
+                if r.gx1 - r.gx0 < width + 4:
+                    continue
+                for ox in range(r.gx0 + 2, r.gx1 - width - 1):
+                    in_y = r.gy1 - 1 if side == "N" else r.gy0
+                    inner = [(ox + i, in_y) for i in range(width)]
+                    if any(cells.get(c) != ("full", main_sid) for c in inner):
+                        continue
+                    if any(abs(ix - px) <= 1 and abs(iy - py) <= 1 for ix, iy in inner for px, py in portals):
+                        continue
+                    rows = [
+                        [(ox + i, (r.gy1 + d) if side == "N" else (r.gy0 - 1 - d)) for i in range(width)]
+                        for d in range(depth)
+                    ]
+                    all_p = [c for row in rows for c in row]
+                    halo = [
+                        (cx + hx, cy + hy)
+                        for cx, cy in all_p
+                        for hx in (-1, 0, 1)
+                        for hy in (-1, 0, 1)
+                        if (cx + hx, cy + hy) not in all_p and (cx + hx, cy + hy) not in inner
+                    ]
+                    if any(c in cells for c in all_p) or any(c in cells for c in halo):
+                        continue
+                    spawn_ang = 270 if side == "N" else 90
+                    placed_pocket = True
+                    break
+            else:
+                if r.gy1 - r.gy0 < width + 4:
+                    continue
+                for oy in range(r.gy0 + 2, r.gy1 - width - 1):
+                    in_x = r.gx1 - 1 if side == "E" else r.gx0
+                    inner = [(in_x, oy + i) for i in range(width)]
+                    if any(cells.get(c) != ("full", main_sid) for c in inner):
+                        continue
+                    if any(abs(ix - px) <= 1 and abs(iy - py) <= 1 for ix, iy in inner for px, py in portals):
+                        continue
+                    rows = [
+                        [((r.gx1 + d) if side == "E" else (r.gx0 - 1 - d), oy + i) for i in range(width)]
+                        for d in range(depth)
+                    ]
+                    all_p = [c for row in rows for c in row]
+                    halo = [
+                        (cx + hx, cy + hy)
+                        for cx, cy in all_p
+                        for hx in (-1, 0, 1)
+                        for hy in (-1, 0, 1)
+                        if (cx + hx, cy + hy) not in all_p and (cx + hx, cy + hy) not in inner
+                    ]
+                    if any(c in cells for c in all_p) or any(c in cells for c in halo):
+                        continue
+                    spawn_ang = 180 if side == "E" else 0
+                    placed_pocket = True
+                    break
+            if not placed_pocket:
+                continue
+
+            rel_tag = tags.next_tag()
+            dest_tag = tags.next_tag()
+            wtex = room_wall_tex[r.room_id]
+
+            # Interior destination pad (Thing 14 lands here)
+            d_sid = _new_sector(
+                sectors, cell_theme, sector_wall_tex,
+                floor_h=r.floor_h, ceil_h=sectors[main_sid].ceil_h,
+                floor_tex=theme.teleporter_flat, ceil_tex=sectors[main_sid].ceil_tex,
+                light=min(240, r.light + 32), role="tp_wave_dest", room_id=r.room_id,
+                theme_name=r.theme_name, wall_tex=wtex, tag=dest_tag,
+            )
+            for c in dest_cells:
+                cells[c] = ("full", d_sid)
+
+            # Walkover trigger pad (W1 38 lowers barrier flush to r.floor_h; keep sector tag=0 so validator targets only barrier!)
+            t_sid = _new_sector(
+                sectors, cell_theme, sector_wall_tex,
+                floor_h=r.floor_h, ceil_h=sectors[main_sid].ceil_h,
+                floor_tex=theme.pedestal_floor, ceil_tex=sectors[main_sid].ceil_tex,
+                light=min(232, r.light + 16), role="tp_wave_trigger", room_id=r.room_id,
+                theme_name=r.theme_name, wall_tex=wtex, tag=0,
+            )
+            for c in trig_cells:
+                cells[c] = ("full", t_sid)
+            tp_wave_line_tags[t_sid] = rel_tag
+
+            # Row 0: lowering barrier with 8u top sound slit for Vanilla gunfire wakeup
+            bar_sid = _new_sector(
+                sectors, cell_theme, sector_wall_tex,
+                floor_h=r.floor_h + 96, ceil_h=r.floor_h + 104,
+                floor_tex=theme.floor_primary[0], ceil_tex=theme.ceil_primary[0],
+                light=r.light, role="tp_wave_barrier", room_id=r.room_id,
+                theme_name=r.theme_name, wall_tex=wtex, tag=rel_tag,
+            )
+            for c in rows[0]:
+                cells[c] = ("full", bar_sid)
+
+            # Row 1: teleport threshold sector (WR 97 line sits between Row 2 and Row 1)
+            line_sid = _new_sector(
+                sectors, cell_theme, sector_wall_tex,
+                floor_h=r.floor_h, ceil_h=r.floor_h + 104,
+                floor_tex=theme.teleporter_flat, ceil_tex=theme.ceil_primary[0],
+                light=min(224, r.light + 16), role="tp_wave_line", room_id=r.room_id,
+                theme_name=r.theme_name, wall_tex=wtex,
+            )
+            for c in rows[1]:
+                cells[c] = ("full", line_sid)
+            tp_wave_line_tags[line_sid] = dest_tag
+
+            # Rows 2-3: monster holding chamber
+            closet_cells = rows[2] + rows[3]
+            closet_sid = _new_sector(
+                sectors, cell_theme, sector_wall_tex,
+                floor_h=r.floor_h, ceil_h=r.floor_h + 104,
+                floor_tex=theme.floor_secondary[0], ceil_tex=theme.ceil_secondary[0],
+                light=r.light, role="tp_wave_closet", room_id=r.room_id,
+                theme_name=r.theme_name, wall_tex=wtex,
+            )
+            for c in closet_cells:
+                cells[c] = ("full", closet_sid)
+
+            dest_x = int(sum((c[0] + 0.5) * MICRO_CELL for c in dest_cells) / len(dest_cells))
+            dest_y = int(sum((c[1] + 0.5) * MICRO_CELL for c in dest_cells) / len(dest_cells))
+            trig_x = int(sum((c[0] + 0.5) * MICRO_CELL for c in trig_cells) / len(trig_cells))
+            trig_y = int(sum((c[1] + 0.5) * MICRO_CELL for c in trig_cells) / len(trig_cells))
+            closet_x = int(sum((c[0] + 0.5) * MICRO_CELL for c in closet_cells) / len(closet_cells))
+            closet_y = int(sum((c[1] + 0.5) * MICRO_CELL for c in closet_cells) / len(closet_cells))
+
+            # Center 2 well-spaced spawns inside rows[2]+rows[3] (>=32u wall clearance, >=64u apart)
+            cxs = [c[0] for c in closet_cells]
+            cys = [c[1] for c in closet_cells]
+            if (max(cxs) - min(cxs)) >= (max(cys) - min(cys)):
+                mid_y = int((min(cys) + max(cys) + 1) * 0.5 * MICRO_CELL)
+                spawns = [
+                    (int((min(cxs) + 1.0) * MICRO_CELL), mid_y, spawn_ang),
+                    (int((max(cxs) + 0.0) * MICRO_CELL), mid_y, spawn_ang),
+                ]
+            else:
+                mid_x = int((min(cxs) + max(cxs) + 1) * 0.5 * MICRO_CELL)
+                spawns = [
+                    (mid_x, int((min(cys) + 1.0) * MICRO_CELL), spawn_ang),
+                    (mid_x, int((max(cys) + 0.0) * MICRO_CELL), spawn_ang),
+                ]
+            waves.append({
+                "trigger_pos": (trig_x, trig_y),
+                "closet_pos": (closet_x, closet_y),
+                "dest_pos": (dest_x, dest_y),
+                "dest_tag": dest_tag,
+                "rel_tag": rel_tag,
+                "room_id": r.room_id,
+                "spawn_positions": spawns,
+            })
+            break
+
+    return waves, tp_wave_line_tags
+

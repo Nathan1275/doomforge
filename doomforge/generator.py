@@ -194,6 +194,9 @@ def generate_map(
         remote_switch_links=geom.remote_switch_links,
         dropoff_markers=list(getattr(geom, "dropoff_markers", ())),
         multi_switch_puzzles=list(getattr(geom, "multi_switch_puzzles", ())),
+        cage_monster_positions=list(getattr(geom, "cage_monster_positions", ())),
+        teleport_wave_links=list(getattr(geom, "teleport_wave_links", ())),
+        key_door_beacons=list(getattr(geom, "key_door_beacons", ())),
         satellite_room_ids=list(plan.satellite_room_ids),
         game_mode=slot_cfg.game_mode,
         progression_flow=compute_progression_flow(plan),
@@ -224,6 +227,7 @@ def generate_map(
     diag_conns = sum(1 for st in corridors if not st.is_secret and st.is_diagonal)
     tp_wings = sum(1 for e in plan.edges if e.is_teleport)
     udmf_dlt = sum(1 for th in map_data.things if th.type_id in (9800, 9801, 9802))
+    vig_cnt = sum(1 for th in map_data.things if th.type_id == 24)
     map_data.stats = GenerationStats(
         slot=slot,
         seed=slot_cfg.seed,
@@ -278,8 +282,14 @@ def generate_map(
         udmf_colored_sectors=getattr(geom, "udmf_colored_count", 0),
         udmf_dynamic_lights=udmf_dlt,
         udmf_overpasses=getattr(geom, "udmf_overpass_count", 0),
+        udmf_water_pools=getattr(geom, "udmf_water_pool_count", 0),
         oneway_dropoffs=len(getattr(geom, "dropoff_markers", ())),
         multi_switch_puzzles=len(getattr(geom, "multi_switch_puzzles", ())),
+        key_door_frames=getattr(geom, "key_door_frame_count", 0),
+        monster_cages=getattr(geom, "monster_cage_count", 0),
+        wall_details=getattr(geom, "wall_detail_count", 0),
+        vignettes=vig_cnt,
+        teleport_waves=len(getattr(geom, "teleport_wave_links", ())),
         mutator=slot_cfg.mutator,
         estimated_minutes=est_minutes,
         warnings=list(plan.edge_warnings.values()),
@@ -422,6 +432,10 @@ def generate_wad(config: MapConfig, output_path: str | Path | None = None) -> Ge
 
     if cfg.bundle_dehacked:
         extra_lumps.append(("DEHACKED", generate_dehacked_lump(cfg, maps, all_slot_plans)))
+
+    if cfg.map_format == "udmf":
+        from .campaign import build_zmapinfo
+        extra_lumps.append(("ZMAPINFO", build_zmapinfo(cfg, maps, all_slot_plans)))
 
     if cfg.bundle_music:
         seen_mus: set[str] = set()

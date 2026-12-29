@@ -76,6 +76,7 @@ def generate_idgames_txt(
         f"Mutator                 : {cfg.mutator}",
         f"Game Mode               : {cfg.game_mode}",
         f"Reproducible Seed       : {cfg.seed}",
+        f"Share Code              : {__import__('doomforge.config', fromlist=['encode_share_code']).encode_share_code(cfg)}",
         "",
         "Description             :",
         f"  {desc}",

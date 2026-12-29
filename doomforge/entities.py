@@ -56,6 +56,9 @@ class PlacementTracker:
                     "remote_door", "remote_vault", "secret_exit",
                     "bridge", "crusher", "crusher_trig", "tripwire",
                     "teleporter", "console", "archway", "foyer", "corridor", "stair",
+                    "monster_cage", "wall_console", "liquid_fall",
+                    "tp_wave_barrier", "tp_wave_line", "tp_wave_closet", "tp_wave_trigger",
+                    "udmf_water_basin",
                 ):
                     return False
                 if sec.role == "window":
@@ -1645,6 +1648,76 @@ def populate_entities(
                         added += 1
                     _spawn_near(rm, 2046)
                     _spawn_near(rm, 17)
+
+    # Phase 28: Romero-style Key Door Framing beacon torches (strict clearance check)
+    base_fl = MTF_EASY | MTF_MEDIUM | MTF_HARD
+    if getattr(geom, "key_door_beacons", ()):
+        beacon_map = {"blue": 44, "yellow": 35, "red": 46}
+        placed_b = 0
+        for bx, by, kcol in geom.key_door_beacons:
+            btid = beacon_map.get(kcol)
+            if btid is None or placed_b >= 12:
+                continue
+            if tracker.is_clear(bx, by, 16):
+                things.append(Thing(int(bx), int(by), 0, btid, base_fl))
+                tracker.register(bx, by, 16)
+                placed_b += 1
+
+    # Phase 28: Windowed MIDBARS3 monster cage defenders (ranged monsters only, pre-centered in cage)
+    if getattr(geom, "cage_monster_positions", ()):
+        ranged_ids = (3001, 9)  # Imp, Shotgun Guy (universal Doom I & II)
+        for cx_c, cy_c, ang_c, _rid_c in geom.cage_monster_positions:
+            tid_c = rng.choice(ranged_ids)
+            if all(abs(cx_c - px) >= 20 + pr + 8 or abs(cy_c - py) >= 20 + pr + 8 for px, py, pr in tracker.placed):
+                things.append(Thing(int(cx_c), int(cy_c), int(ang_c) % 360, tid_c, base_fl))
+                tracker.register(cx_c, cy_c, 20)
+                c_easy += 1
+                c_med += 1
+                c_hard += 1
+
+    # Phase 29: Vanilla-compatible sound-tunnel teleport wave destinations & ambush monsters
+    if getattr(geom, "teleport_wave_links", ()):
+        w_pool = [3001, 9, 3004]
+        if config.game == "doom2":
+            w_pool.append(65)  # Chaingunner
+        for wv in geom.teleport_wave_links:
+            dx_w, dy_w = wv["dest_pos"]
+            things.append(Thing(int(dx_w), int(dy_w), 0, 14, base_fl))
+            for sx_w, sy_w, sang_w in wv.get("spawn_positions", ()):
+                mtid = rng.choice(w_pool)
+                if all(abs(sx_w - px) >= 20 + pr + 8 or abs(sy_w - py) >= 20 + pr + 8 for px, py, pr in tracker.placed):
+                    things.append(Thing(int(sx_w), int(sy_w), int(sang_w) % 360, mtid, base_fl))
+                    tracker.register(sx_w, sy_w, 20)
+                    c_easy += 1
+                    c_med += 1
+                    c_hard += 1
+
+    # Phase 28: Environmental storytelling vignettes (Dead Player + Blood Pool + supply warning)
+    vig_count = 0
+    if getattr(config, "include_vignettes", False):
+        vig_rooms = [
+            rm for rm in plan.rooms
+            if rm.role not in ("start", "exit", "secret")
+            and rm.width_cells >= 10
+            and rm.height_cells >= 10
+        ]
+        vig_rooms.sort(key=lambda rm: -rm.progress)
+        target_vig = min(4, max(2, len(vig_rooms) // 3))
+        for rm in vig_rooms:
+            if vig_count >= target_vig:
+                break
+            pos = _random_spot_in_room(rm, tracker, 20, rng, attempts=18)
+            if pos is None:
+                continue
+            vx, vy = pos
+            # Non-blocking corpse/blood vignette props
+            things.append(Thing(int(vx), int(vy), rng.choice((0, 90, 180, 270)), 24, base_fl))
+            things.append(Thing(int(vx + 12), int(vy + 4), rng.choice((0, 90, 180, 270)), rng.choice((15, 10)), base_fl))
+            # Small warning pickup beside the fallen marine
+            if tracker.is_clear(vx - 18, vy, 12):
+                things.append(Thing(int(vx - 18), int(vy), 0, rng.choice((2011, 2007)), base_fl))
+            tracker.register(vx, vy, 18)
+            vig_count += 1
 
     # Phase 25: Emit GZDoom UDMF dynamic point lights (9800/9801/9802) when map_format == "udmf"
     if config.map_format == "udmf" and getattr(config, "include_udmf_dynamic_lights", True):

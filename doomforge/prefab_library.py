@@ -106,6 +106,7 @@ class PrefabLibraryDialog(tk.Toplevel):
         self._grid_cells: dict[str, str] = {}
         self._grid_things: list[dict[str, Any]] = []
         self._grid_brush_var = tk.StringVar(value="pillar")
+        self._grid_thing_var = tk.StringVar(value="None (Tile Brush)")
         self._grid_sym_var = tk.BooleanVar(value=True)
         self._hint_var = tk.StringVar(value="")
         self._status_var = tk.StringVar(value="Browse built-in prefabs or save your own custom room recipes.")
@@ -338,9 +339,35 @@ class PrefabLibraryDialog(tk.Toplevel):
         ttk.Checkbutton(
             brush_col, text="4-Way Symmetry", variable=self._grid_sym_var, style="Dark.TCheckbutton",
         ).pack(anchor="w", pady=(8, 4))
+
+        ttk.Label(brush_col, text="THING BRUSH", style="Section.TLabel").pack(anchor="w", pady=(6, 2))
+        self._thing_brush_choices = {
+            "None (Tile Brush)": 0,
+            "Shotgun (2001)": 2001,
+            "Medikit (2012)": 2012,
+            "Imp (3001)": 3001,
+            "Cacodemon (3005)": 3005,
+            "Barrel (2035)": 2035,
+            "UDMF Light (9800)": 9800,
+            "Erase Thing": -1,
+        }
+        tb_cb = ttk.Combobox(
+            brush_col,
+            textvariable=self._grid_thing_var,
+            values=list(self._thing_brush_choices.keys()),
+            state="readonly",
+            width=18,
+        )
+        tb_cb.pack(fill="x", pady=(0, 4))
+        attach_tooltip(
+            tb_cb,
+            "When set to a Thing (or Erase Thing), clicking the 8×8 grid places or removes entity markers with optional 4-way symmetry. Player Start (Thing 1) is blocked.",
+            title="Thing Brush",
+        )
+
         b_clr = ttk.Button(brush_col, text="Clear Grid", style="Dark.TButton", command=self._clear_grid)
         b_clr.pack(fill="x", pady=(2, 0))
-        attach_tooltip(b_clr, "Clear all painted cells from the 8×8 prefab layout grid.", title="Clear Grid")
+        attach_tooltip(b_clr, "Clear all painted cells and things from the 8×8 prefab layout grid.", title="Clear Grid")
         self._draw_grid_canvas()
 
     def _brush_color(self, brush: str) -> str:
@@ -351,6 +378,15 @@ class PrefabLibraryDialog(tk.Toplevel):
             "light": "#f2d679",
             "console": "#38bdf8",
         }.get(brush, "#252b38")
+
+    _THING_BADGES: dict[int, tuple[str, str]] = {
+        2001: ("SG", "#f59e0b"),
+        2012: ("MK", "#22c55e"),
+        3001: ("IM", "#ef4444"),
+        3005: ("CA", "#dc2626"),
+        2035: ("BR", "#84cc16"),
+        9800: ("LT", "#fde047"),
+    }
 
     def _draw_grid_canvas(self) -> None:
         if not hasattr(self, "_grid_canvas"):
@@ -366,6 +402,17 @@ class PrefabLibraryDialog(tk.Toplevel):
                     x0, y0, x0 + cell_px, y0 + cell_px,
                     fill=self._brush_color(b), outline="#1a1f2a", width=1,
                 )
+        # Overlay circular thing badges
+        for gt in self._grid_things:
+            gx, gy, tid = int(gt.get("gx", -1)), int(gt.get("gy", -1)), int(gt.get("type_id", 0))
+            if not (0 <= gx < PREFAB_GRID_SIZE and 0 <= gy < PREFAB_GRID_SIZE):
+                continue
+            tag, col = self._THING_BADGES.get(tid, (str(tid)[:2], "#cbd5e1"))
+            cx = gx * cell_px + cell_px * 0.5
+            cy = gy * cell_px + cell_px * 0.5
+            r = cell_px * 0.36
+            gc.create_oval(cx - r, cy - r, cx + r, cy + r, fill=col, outline="#0b0d12", width=1.2)
+            gc.create_text(cx, cy, text=tag, fill="#0b0d12", font=(self._mono_font, 6, "bold"))
         # Subtle center crosshair guides
         mid = (PREFAB_GRID_SIZE * cell_px) // 2
         gc.create_line(mid, 0, mid, 224, fill="#495468", dash=(2, 2))
@@ -389,16 +436,49 @@ class PrefabLibraryDialog(tk.Toplevel):
         self._draw_grid_canvas()
         self._draw_preview()
 
+    def paint_grid_thing(self, gx: int, gy: int, type_id: int | None = None) -> None:
+        """Paint or erase a Thing marker on the 8x8 visual prefab grid (blocks Player Start Thing 1)."""
+        if not (0 <= gx < PREFAB_GRID_SIZE and 0 <= gy < PREFAB_GRID_SIZE):
+            return
+        if type_id is None:
+            choices = getattr(self, "_thing_brush_choices", {})
+            tid = int(choices.get(self._grid_thing_var.get(), 0))
+        else:
+            tid = int(type_id)
+        if tid == 1:
+            return
+        coords = [(gx, gy)]
+        if self._grid_sym_var.get():
+            mx, my = PREFAB_GRID_SIZE - 1 - gx, PREFAB_GRID_SIZE - 1 - gy
+            coords.extend([(mx, gy), (gx, my), (mx, my)])
+        uniq = list(dict.fromkeys(coords))
+        coord_set = set(uniq)
+        # Dedupe per cell before applying update
+        self._grid_things = [
+            gt for gt in self._grid_things
+            if (int(gt.get("gx", -1)), int(gt.get("gy", -1))) not in coord_set
+        ]
+        if tid > 0:
+            for cx, cy in uniq:
+                self._grid_things.append({"gx": cx, "gy": cy, "type_id": tid})
+        self._draw_grid_canvas()
+        self._draw_preview()
+
     def _paint_grid_event(self, event: Any) -> None:
         cell_px = 224 // PREFAB_GRID_SIZE
         gx = int(event.x // cell_px)
         gy = int(event.y // cell_px)
         if _slugify(self._name_var.get()) in BUILTIN_PREFAB_NAMES:
             self._status_var.set("Built-in template is read-only — click 'New / Clone Selected' to paint & save.")
-        self.paint_grid_cell(gx, gy)
+        tid = int(getattr(self, "_thing_brush_choices", {}).get(self._grid_thing_var.get(), 0))
+        if tid != 0:
+            self.paint_grid_thing(gx, gy, tid)
+        else:
+            self.paint_grid_cell(gx, gy)
 
     def _clear_grid(self) -> None:
         self._grid_cells.clear()
+        self._grid_things.clear()
         self._draw_grid_canvas()
         self._draw_preview()
 
@@ -466,7 +546,7 @@ class PrefabLibraryDialog(tk.Toplevel):
         for fk, fvar in self._feat_vars.items():
             fvar.set(fk in pf.features)
         self._grid_cells = dict(getattr(pf, "grid_cells", {}) or {})
-        self._grid_things = list(getattr(pf, "grid_things", []) or [])
+        self._grid_things = [dict(gt) for gt in (getattr(pf, "grid_things", []) or [])]
         self._draw_grid_canvas()
 
         if pf.name in BUILTIN_PREFAB_NAMES:

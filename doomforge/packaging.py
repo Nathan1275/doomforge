@@ -752,9 +752,11 @@ def generate_doom_midi(
     if style is None:
         if any(k in tname for k in ("hell", "lava", "slaughter")) or int_l in ("high", "boss", "slaughter"):
             style = "thrash"
+        elif any(k in tname for k in ("dungeon", "cathedral", "crypt", "gothic")):
+            style = "gothic"
         elif any(k in tname for k in ("cavern", "slime", "nukage", "sewer")) or int_l in ("low", "survival"):
             style = "ambient"
-        elif any(k in tname for k in ("fortress", "castle", "gothic")):
+        elif any(k in tname for k in ("fortress", "castle")):
             style = "orchestral"
         else:
             style = "industrial"
@@ -763,6 +765,10 @@ def generate_doom_midi(
         bpm = 154
         scale = (38, 39, 41, 43, 45, 46, 48, 50)  # D Phrygian
         lead_prog, bass_prog, pad_prog = 30, 34, 49
+    elif style == "gothic":
+        bpm = 104
+        scale = (38, 40, 41, 43, 45, 46, 49, 50)  # D Harmonic Minor baroque
+        lead_prog, bass_prog, pad_prog = 6, 43, 19  # Harpsichord, Contrabass, Church Organ
     elif style == "orchestral":
         bpm = 112
         scale = (38, 40, 41, 43, 45, 46, 49, 50)  # D Harmonic Minor
@@ -819,6 +825,20 @@ def generate_doom_midi(
             add_note(b_start, 240, 9, 41, 88)  # Low floor tom
             if bar % 2 == 1:
                 add_note(b_start + tpb * 2, 240, 9, 43, 74)
+        elif style == "gothic":
+            # Baroque pipe organ chords + harpsichord arpeggio + timpani
+            if bar % 2 == 0:
+                add_note(b_start, bar_ticks * 2 - 40, 2, bass_note + 12, 70)
+                add_note(b_start, bar_ticks * 2 - 40, 2, bass_note + 15, 62)
+                add_note(b_start, bar_ticks * 2 - 40, 2, bass_note + 19, 64)
+            for step in range(8):
+                deg = (riff_motif[step] + chord_deg) % len(sc)
+                add_note(b_start + step * eighth, eighth - 18, 0, sc[deg] + 24, 92 if step % 2 == 0 else 72)
+                if step % 2 == 0:
+                    add_note(b_start + step * eighth, tpb - 24, 1, bass_note + (12 if step == 4 else 0), 86)
+            add_note(b_start, 220, 9, 41, 96)
+            if bar % 2 == 1:
+                add_note(b_start + tpb * 2, 220, 9, 43, 86)
         elif style == "orchestral":
             # Harmonic minor string ostinato + brass fanfare + timpani
             if bar % 2 == 0:
@@ -900,6 +920,134 @@ def generate_doom_midi(
     header = b"MThd" + struct.pack(">IHHH", 6, 0, 1, tpb)
     mtrk = b"MTrk" + struct.pack(">I", len(track)) + bytes(track)
     return header + mtrk
+
+
+def render_midi_preview_wav(
+    midi_bytes: bytes,
+    *,
+    duration_sec: float = 6.0,
+    sample_rate: int = 11025,
+) -> bytes:
+    """Render a short pure-Python 16-bit mono PCM WAV preview of an SMF Type 0 MIDI."""
+    import io
+    import math
+    import wave
+
+    if len(midi_bytes) < 22 or midi_bytes[:4] != b"MThd":
+        raise ValueError("Input is not a valid SMF MIDI file.")
+    _fmt, _ntrks, tpb = struct.unpack_from(">HHH", midi_bytes, 8)
+    tpb = max(24, tpb)
+    pos = 14
+    if midi_bytes[pos : pos + 4] != b"MTrk":
+        raise ValueError("Missing MTrk chunk.")
+    tr_len = struct.unpack_from(">I", midi_bytes, pos + 4)[0]
+    tr_end = min(len(midi_bytes), pos + 8 + tr_len)
+    pos += 8
+
+    def _read_vlq() -> int:
+        nonlocal pos
+        val = 0
+        while pos < tr_end:
+            b = midi_bytes[pos]
+            pos += 1
+            val = (val << 7) | (b & 0x7F)
+            if not (b & 0x80):
+                break
+        return val
+
+    tempo_us = 500_000
+    tick = 0
+    running_status = 0
+    active: dict[tuple[int, int], tuple[float, float]] = {}
+    notes: list[tuple[float, float, int, int, float]] = []
+    cur_sec = 0.0
+
+    while pos < tr_end:
+        dt = _read_vlq()
+        cur_sec += (dt * tempo_us) / (tpb * 1_000_000.0)
+        tick += dt
+        if pos >= tr_end:
+            break
+        sb = midi_bytes[pos]
+        if sb == 0xFF:
+            pos += 1
+            if pos >= tr_end:
+                break
+            mtype = midi_bytes[pos]
+            pos += 1
+            mlen = _read_vlq()
+            mdata = midi_bytes[pos : pos + mlen]
+            pos += mlen
+            if mtype == 0x51 and len(mdata) == 3:
+                tempo_us = int.from_bytes(mdata, "big")
+            elif mtype == 0x2F:
+                break
+            continue
+        if sb & 0x80:
+            running_status = sb
+            pos += 1
+        cmd = running_status & 0xF0
+        ch = running_status & 0x0F
+        if cmd in (0xC0, 0xD0):
+            pos += 1
+            continue
+        if pos + 2 > tr_end:
+            break
+        d1, d2 = midi_bytes[pos], midi_bytes[pos + 1]
+        pos += 2
+        if cur_sec > duration_sec + 1.0:
+            continue
+        if cmd == 0x90 and d2 > 0:
+            if ch != 9:
+                active[(ch, d1)] = (cur_sec, d2 / 127.0)
+            else:
+                notes.append((cur_sec, cur_sec + 0.08, ch, d1, (d2 / 127.0) * 0.45))
+        elif cmd == 0x80 or (cmd == 0x90 and d2 == 0):
+            st = active.pop((ch, d1), None)
+            if st is not None:
+                notes.append((st[0], min(cur_sec, st[0] + 1.5), ch, d1, st[1]))
+
+    for (ch, nn), (t0, amp) in active.items():
+        if t0 < duration_sec:
+            notes.append((t0, min(duration_sec, t0 + 1.0), ch, nn, amp))
+
+    n_samples = max(1, int(duration_sec * sample_rate))
+    buf = [0.0] * n_samples
+    for t0, t1, ch, nn, amp in notes:
+        if t0 >= duration_sec:
+            continue
+        i0 = max(0, int(t0 * sample_rate))
+        i1 = min(n_samples, int(t1 * sample_rate))
+        if i1 <= i0:
+            continue
+        if ch == 9:
+            freq = 65.0 if nn <= 37 else 140.0
+            for i in range(i0, i1):
+                tt = (i - i0) / sample_rate
+                env = math.exp(-tt * 28.0)
+                buf[i] += math.sin(2.0 * math.pi * freq * tt * (1.0 - tt * 3.0)) * amp * env
+        else:
+            freq = 440.0 * (2.0 ** ((nn - 69) / 12.0))
+            gain = 0.22 if ch == 0 else (0.28 if ch == 1 else 0.14)
+            for i in range(i0, i1):
+                tt = (i - i0) / sample_rate
+                dur = max(0.01, t1 - t0)
+                env = min(1.0, tt * 60.0) * math.exp(-tt * (2.0 / max(0.15, dur)))
+                ph = (tt * freq) % 1.0
+                wave_s = (2.0 * ph - 1.0) if ch == 0 else (0.7 * math.sin(2.0 * math.pi * ph) + 0.3 * (1.0 if ph < 0.5 else -1.0))
+                buf[i] += wave_s * amp * gain * env
+
+    out_pcm = bytearray()
+    for s in buf:
+        clamped = max(-1.0, min(1.0, s * 0.65))
+        out_pcm.extend(struct.pack("<h", int(clamped * 32767.0)))
+    bio = io.BytesIO()
+    with wave.open(bio, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(bytes(out_pcm))
+    return bio.getvalue()
 
 
 def _parse_pnames_list(payload: bytes) -> list[str]:

@@ -104,6 +104,10 @@ THING_DEFS: tuple[ThingDef, ...] = (
     ThingDef(54, "Big Brown Tree", "decor", 32, 108, blocking=True, color="#795548"),
     ThingDef(85, "Tall Tech Lamp", "decor", 16, 80, doom2_only=True, blocking=True, color="#fff3bf"),
     ThingDef(86, "Short Tech Lamp", "decor", 16, 60, doom2_only=True, blocking=True, color="#ffe066"),
+    # Universal environmental storytelling vignettes (Doom I & II)
+    ThingDef(10, "Bloody Mess", "decor", 16, 16, blocking=False, color="#c92a2a"),
+    ThingDef(15, "Dead Player", "decor", 16, 16, blocking=False, color="#e03131"),
+    ThingDef(24, "Pool of Blood and Flesh", "decor", 16, 12, blocking=False, color="#a61e4d"),
     # GZDoom / UDMF dynamic point lights (only emitted in map_format="udmf")
     ThingDef(9800, "Point Light (UDMF)", "light", 8, 16, blocking=False, color="#fff3bf"),
     ThingDef(9801, "Pulsing Light (UDMF)", "light", 8, 16, blocking=False, color="#74c0fc"),

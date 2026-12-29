@@ -28,56 +28,96 @@ FG_MUTED = "#909ab0"
 GOLD = "#f2b84b"
 
 
+def _eval_single_seed_worker(cfg_dict: dict[str, Any], seed: int) -> dict[str, Any]:
+    """Top-level picklable worker evaluating a single seed against base_config dict."""
+    cfg = MapConfig.from_dict(cfg_dict)
+    cfg.seed = int(seed)
+    cfg.map_count = 1
+    cfg.variation_seed = 0
+    cfg.room_overrides = {}
+    cfg.edge_overrides = {}
+    cfg.extra_map_overrides = {}
+    cfg.campaign.enabled = False
+    cfg.validate()
+
+    gw = generate_wad(cfg)
+    rep = validate_wad(gw.wad_bytes, game=cfg.game, map_format=cfg.map_format)
+    md = gw.maps[0].map_data
+    st = md.stats
+    summ = (md.diagnostics or {}).get("summary") or {}
+    mech_total = (
+        (st.lifts + st.teleporters + st.traps + st.switch_bars + st.bridges + st.crushers)
+        if st is not None
+        else 0
+    )
+    return {
+        "seed": int(seed),
+        "ok": bool(rep.ok),
+        "grade": str(summ.get("grade", "-")),
+        "score": int(summ.get("score", 0)),
+        "rooms": int(st.rooms) if st else len(md.rooms),
+        "mon_med": int(st.monsters_medium) if st else 0,
+        "mon_hard": int(st.monsters_hard) if st else 0,
+        "ammo_ratio": float(summ.get("ammo_ratio_hard", 0.0)),
+        "heal_1k": float(summ.get("heal_per_1k_hp", 0.0)),
+        "mech_total": mech_total,
+        "wad": gw,
+        "report": rep,
+    }
+
+
 def evaluate_seed_candidates(
     base_config: MapConfig,
     seeds: list[int],
     *,
+    workers: int | None = None,
     progress_cb: Callable[[int, int, dict[str, Any]], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> list[dict[str, Any]]:
     """Generate, validate, and rank candidate single-map seeds against base_config."""
+    import os
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+
     results: list[dict[str, Any]] = []
     total = len(seeds)
-    for idx, seed in enumerate(seeds, start=1):
-        if cancel_event is not None and cancel_event.is_set():
-            break
-        cfg = base_config.copy()
-        cfg.seed = int(seed)
-        cfg.map_count = 1
-        cfg.variation_seed = 0
-        cfg.room_overrides = {}
-        cfg.edge_overrides = {}
-        cfg.extra_map_overrides = {}
-        cfg.campaign.enabled = False
-        cfg.validate()
+    if total == 0:
+        return results
+    cfg_dict = base_config.to_dict()
+    w_cnt = int(workers) if workers is not None else min(4, max(1, (os.cpu_count() or 1)))
+    used_parallel = False
 
-        gw = generate_wad(cfg)
-        rep = validate_wad(gw.wad_bytes, game=cfg.game, map_format=cfg.map_format)
-        md = gw.maps[0].map_data
-        st = md.stats
-        summ = (md.diagnostics or {}).get("summary") or {}
-        mech_total = (
-            (st.lifts + st.teleporters + st.traps + st.switch_bars + st.bridges + st.crushers)
-            if st is not None
-            else 0
-        )
-        entry = {
-            "seed": int(seed),
-            "ok": bool(rep.ok),
-            "grade": str(summ.get("grade", "-")),
-            "score": int(summ.get("score", 0)),
-            "rooms": int(st.rooms) if st else len(md.rooms),
-            "mon_med": int(st.monsters_medium) if st else 0,
-            "mon_hard": int(st.monsters_hard) if st else 0,
-            "ammo_ratio": float(summ.get("ammo_ratio_hard", 0.0)),
-            "heal_1k": float(summ.get("heal_per_1k_hp", 0.0)),
-            "mech_total": mech_total,
-            "wad": gw,
-            "report": rep,
-        }
-        results.append(entry)
-        if progress_cb is not None:
-            progress_cb(idx, total, entry)
+    if w_cnt > 1 and total >= 4:
+        try:
+            with ProcessPoolExecutor(max_workers=w_cnt) as ex:
+                used_parallel = True
+                futs = {ex.submit(_eval_single_seed_worker, cfg_dict, int(s)): int(s) for s in seeds}
+                done = 0
+                for fut in as_completed(futs):
+                    if cancel_event is not None and cancel_event.is_set():
+                        for rem in futs:
+                            rem.cancel()
+                        break
+                    entry = fut.result()
+                    done += 1
+                    results.append(entry)
+                    if progress_cb is not None:
+                        progress_cb(done, total, entry)
+        except Exception:
+            if not used_parallel:
+                results.clear()
+            else:
+                # If pool failed mid-run, fall back cleanly to sequential evaluation for full determinism
+                results.clear()
+                used_parallel = False
+
+    if not used_parallel:
+        for idx, seed in enumerate(seeds, start=1):
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            entry = _eval_single_seed_worker(cfg_dict, int(seed))
+            results.append(entry)
+            if progress_cb is not None:
+                progress_cb(idx, total, entry)
 
     results.sort(key=lambda r: (-int(r["ok"]), -r["score"], -r["mech_total"], r["seed"]))
     return results

@@ -176,10 +176,11 @@ def serialize_udmf_textmap(map_data: MapData) -> str:
         slp = slope_map.get((p1, p2)) or slope_map.get((p2, p1))
         if f3d is not None:
             t_tag = int(f3d.get("target_tag", ld.tag))
+            f_type = int(f3d.get("floor_type", 1))
             alpha = int(f3d.get("alpha", 255))
             parts.append("special = 160;")
             parts.append(f"arg0 = {t_tag};")
-            parts.append("arg1 = 1;")
+            parts.append(f"arg1 = {f_type};")
             parts.append("arg2 = 0;")
             parts.append(f"arg3 = {alpha};")
         elif ld.special == 160:

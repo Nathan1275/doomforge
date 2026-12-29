@@ -156,7 +156,7 @@ TOOLTIPS: dict[str, tuple[str, str]] = {
     "theme_import_pack": ("Import Texture Pack (WAD)", "Read TEXTURE1/TEXTURE2, PNAMES, and 4096-byte flats from any external PWAD or IWAD without leaving DoomForge."),
     "theme_autofill_pack": ("Auto-Fill from Pack", "Populate primary walls, floors, ceilings, and trims using textures imported from the loaded texture pack."),
     # Phase 14-18 controls
-    "view_fps": ("First-Person 3D View", "Switch to interactive 2.5D raycast preview with WASD/Arrows movement, Q/E turning, drag mouselook, and minimap radar."),
+    "view_fps": ("First-Person 3D View", "Switch to interactive 2.5D raycast preview with WASD/Arrows movement, Q/E turning, drag mouselook, Space door toggle, N fly/noclip, T textures, H HUD, and minimap radar."),
     "edit_resize": ("Resize Room Mode", "Drag a room's SE corner handle to resize it (8..30 cells, snapped to 64u grid)."),
     "edit_thing": ("Thing Brush Mode", "Click anywhere in a room to place the selected Thing, drag custom Things to move them, or right-click to delete."),
     "insp_copy_room": ("Copy Room", "Copy this room's shape, dimensions, role, and theme to the Blueprint clipboard (Ctrl+C)."),
@@ -179,9 +179,15 @@ TOOLTIPS: dict[str, tuple[str, str]] = {
     "include_oneway_shortcuts": ("One-Way Dropoff Shortcuts", "Convert eligible loop corridors into elevated one-way dropoff chutes (>=48u drop) connecting back into earlier wings."),
     "include_multi_switches": ("Multi-Switch Sequence Locks", "Stamp a nested 2- or 3-shutter reward vault unlocked by separate remote S1 103 switches spread across different wings."),
     "mutator": ("Gameplay Mutator", "Apply an optional challenge ruleset: standard, pistol_start, tyson (Berserk/Chainsaw), speedrun, survival, or slaughter escalation."),
+    "include_key_door_framing": ("Key Door Framing", "Flank blue, yellow, and red key doors with matching DOORBLU2/DOORYEL2/DOORRED2 wall strips and beacon torches (44/35/46)."),
+    "include_monster_cages": ("Windowed Monster Cages & Consoles", "Carve MIDBARS3 windowed monster cages, recessed COMPSTA2/COMPUTE1 wall consoles, and animated SFALL1/BFALL1/WFALL1 liquid cascades."),
+    "include_vignettes": ("Environmental Vignettes", "Place Doom-style storytelling clusters (dead marine, blood pool, bloody mess) next to warning pickups inside combat rooms."),
+    "include_teleport_waves": ("Vanilla Teleport Ambush Waves", "Build vanilla-compatible sound-tunnel teleport closets (8u top slit + W1 38 lowering barrier + WR 97 teleport) linked to room ambush spots."),
+    "include_udmf_water_pools": ("UDMF Swimmable 3D Water Pools", "Stamp translucent swimmable 3D liquid basins (action 160, floor_type=2, alpha=160) with a walkable rim step inside large rooms in UDMF mode."),
+    "skill_filter": ("Skill Tier Filter", "Filter 2D and Iso 3D entity previews to Easy (1–2), Medium (3), or Hard (4–5) difficulty spawns. Player Start, keys, teleports, and lights always remain visible."),
     "play_here_btn": ("Play-Test From Here", "Launch your source port with Player 1 relocated to this room or current FPS camera plus a progression-appropriate starter kit."),
     "open_wad_btn": ("Open External WAD", "Load any existing Doom I/II binary PWAD/IWAD or UDMF WAD for 2D/Iso/Textured-FPS inspection, Diagnostics, Walkability, and Map Sheet export."),
-    "verify_walk_btn": ("Verify 16u Walkability", "Run strict reachability verification (16u grid, >=12u clearance, <=24u step, >=56u headroom, dynamic keys/switches/lifts/teleporters). Supports binary and UDMF maps."),
+    "verify_walk_btn": ("Verify 16u Walkability", "Run strict reachability verification (16u grid, >=12u clearance, <=24u step, >=56u headroom, dynamic keys/switches/lifts/teleporters) plus UV-Max 100% kills & secrets audit."),
 }
 
 

@@ -207,8 +207,11 @@ class CampaignEditorDialog(tk.Toplevel):
         bde_chk.pack(side="left", padx=(0, 10))
         attach_tooltip(bde_chk, "Embed universal DeHackEd/BEX [STRINGS] lump for Vanilla/Crispy/DSDA automap names.", title="Bundle DeHackEd")
         bm_chk = ttk.Checkbutton(r2, text="Bundle Adaptive MIDI", variable=self._bundle_mus_var, style="Dark.TCheckbutton")
-        bm_chk.pack(side="left", padx=(0, 8))
+        bm_chk.pack(side="left", padx=(0, 6))
         attach_tooltip(bm_chk, "Embed looping 16-bar procedural MIDI music adapted to theme and intensity.", title="Bundle Adaptive MIDI")
+        pm_btn = ttk.Button(r2, text="Preview MIDI", style="Header.TButton", command=self._on_preview_midi)
+        pm_btn.pack(side="left", padx=(0, 6))
+        attach_tooltip(pm_btn, "Synthesize a short WAV preview of the selected slot's adaptive MIDI soundtrack (gothic/industrial/ambient/orchestral/thrash).", title="Preview MIDI")
 
         # Body split: left Treeview, right slot editor
         body = ttk.Frame(self, style="Root.TFrame")
@@ -488,6 +491,53 @@ class CampaignEditorDialog(tk.Toplevel):
             txt.insert("1.0", content)
             txt.configure(state="disabled")
         ttk.Button(win, text="Close", style="Dark.TButton", command=win.destroy).pack(pady=(0, 8))
+
+    def _on_preview_midi(self) -> bytes:
+        import os
+        import shutil
+        import subprocess
+        import tempfile
+        import threading
+        from .packaging import generate_doom_midi, render_midi_preview_wav
+
+        theme = (self._sl_theme_var.get() or self._base_cfg.theme or "techbase").lower()
+        if any(k in theme for k in ("gothic", "castle", "fortress", "cathedral")):
+            style = "gothic"
+        elif any(k in theme for k in ("hell", "lava", "blood")):
+            style = "thrash"
+        elif any(k in theme for k in ("cave", "cavern", "crypt")):
+            style = "ambient"
+        else:
+            style = "industrial"
+        seed = int(self._base_cfg.seed) + max(0, int(self._selected_idx)) * 37
+        midi_bytes = generate_doom_midi(seed=seed, style=style)
+        wav_bytes = render_midi_preview_wav(midi_bytes, duration_sec=4.0)
+        self._last_midi_preview_bytes = len(wav_bytes)
+
+        player = shutil.which("aplay") or shutil.which("paplay") or shutil.which("afplay")
+        if player:
+            self._status_var.set(f"Playing {style} MIDI preview ({len(wav_bytes):,} bytes WAV) via {os.path.basename(player)}…")
+
+            def _play_worker() -> None:
+                tmp_path = ""
+                try:
+                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+                        tf.write(wav_bytes)
+                        tmp_path = tf.name
+                    subprocess.run([player, tmp_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
+                except Exception:
+                    pass
+                finally:
+                    if tmp_path and os.path.exists(tmp_path):
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
+
+            threading.Thread(target=_play_worker, daemon=True).start()
+        else:
+            self._status_var.set(f"Synthesized {style} MIDI preview ({len(wav_bytes):,} bytes WAV; no audio player found).")
+        return wav_bytes
 
     def _on_apply_clicked(self) -> None:
         self._save_selected_slot_from_form()

@@ -48,6 +48,8 @@ from .geom.mechanics import (
     _stamp_raising_bridge,
     _stamp_room_entry_traps,
     _apply_dynamic_lighting,
+    _stamp_monster_cages_and_details,
+    _stamp_vanilla_teleport_waves,
 )
 from .geom.types import (
     CellEntry,
@@ -144,6 +146,14 @@ def build_geometry(
     overlook_count = 0
     boss_arena_count = 0
     udmf_overpass_count = 0
+    udmf_water_pool_count = 0
+    key_door_frame_count = 0
+    monster_cage_count = 0
+    wall_detail_count = 0
+    cage_monster_positions: list[tuple[int, int, int, int]] = []
+    teleport_wave_links: list[dict[str, Any]] = []
+    key_door_beacons: list[tuple[int, int, str]] = []
+    tp_wave_line_tags: dict[int, int] = {}
 
     base_light, outdoor_light = LIGHT_MOOD_OFFSETS[config.lighting]
     rooms_by_id = {r.room_id: r for r in plan.rooms}
@@ -1112,6 +1122,58 @@ def build_geometry(
             multi_switch_puzzles.append(ms_puzzle)
             break
 
+    # 5a-2. Phase 28: Romero-style Key Door Framing beacon markers
+    if config.include_key_door_framing:
+        for _dsid, d_info in doors.items():
+            if not d_info.key_color or not d_info.cells:
+                continue
+            key_door_frame_count += 1
+            xs_d = [c[0] for c in d_info.cells]
+            ys_d = [c[1] for c in d_info.cells]
+            if d_info.axis == "y":
+                # Corridor travels N/S -> door spans X; beacons flank W & E on room side
+                for bx, by in ((min(xs_d) - 1, min(ys_d) - 1), (max(xs_d) + 1, min(ys_d) - 1), (min(xs_d) - 1, max(ys_d) + 1), (max(xs_d) + 1, max(ys_d) + 1)):
+                    ent = cells.get((bx, by))
+                    if ent and ent[0] == "full" and sectors[ent[-1]].role in ("room", "corridor", "foyer", "archway"):
+                        key_door_beacons.append((int((bx + 0.5) * MICRO_CELL), int((by + 0.5) * MICRO_CELL), d_info.key_color))
+            else:
+                for bx, by in ((min(xs_d) - 1, min(ys_d) - 1), (min(xs_d) - 1, max(ys_d) + 1), (max(xs_d) + 1, min(ys_d) - 1), (max(xs_d) + 1, max(ys_d) + 1)):
+                    ent = cells.get((bx, by))
+                    if ent and ent[0] == "full" and sectors[ent[-1]].role in ("room", "corridor", "foyer", "archway"):
+                        key_door_beacons.append((int((bx + 0.5) * MICRO_CELL), int((by + 0.5) * MICRO_CELL), d_info.key_color))
+
+    # 5a-3. Phase 28: Windowed MIDBARS3 monster cages, wall consoles, and liquid cascades
+    if config.include_monster_cages:
+        monster_cage_count, wall_detail_count, cage_monster_positions = _stamp_monster_cages_and_details(
+            plan,
+            cells,
+            sectors,
+            cell_theme,
+            sector_wall_tex,
+            room_main_sector,
+            room_wall_tex,
+            portal_cells_by_room,
+            config,
+            rng,
+        )
+
+    # 5a-4. Phase 29: Vanilla-compatible sound-tunnel teleport ambush waves
+    if config.include_teleport_waves:
+        teleport_wave_links, tp_wave_line_tags = _stamp_vanilla_teleport_waves(
+            plan,
+            tags,
+            cells,
+            sectors,
+            cell_theme,
+            sector_wall_tex,
+            room_main_sector,
+            room_wall_tex,
+            pillar_cells,
+            portal_cells_by_room,
+            config,
+            rng,
+        )
+
     # 5b. Stamp switch-raised hazard bridges (S1 20)
     if config.include_bridges and config.include_hazards:
         bridge_placed = 0
@@ -1720,6 +1782,129 @@ def build_geometry(
                 by_cur += 6
                 f3d_placed += 1
 
+            # 9b-2. Phase 30: Swimmable translucent 3D liquid pool (floor_type=2, alpha=160)
+            if config.include_udmf_water_pools:
+                used_f3d_rooms = {int(e.get("room_id", -1)) for e in udmf_3d_floors}
+                w_cands = [
+                    r for r in plan.rooms
+                    if r.room_id in room_main_sector
+                    and r.room_id not in used_f3d_rooms
+                    and r.role not in ("start", "exit", "secret", "key_shrine")
+                    and r.width_cells >= 10
+                    and r.height_cells >= 10
+                ]
+                w_cands.sort(key=lambda r: -r.width_cells * r.height_cells)
+                for wr in w_cands:
+                    w_main = room_main_sector[wr.room_id]
+                    w_sec = sectors[w_main]
+                    w_theme = get_theme(wr.theme_name)
+                    w_portals = portal_cells_by_room.get(wr.room_id, set())
+                    w_pset = pillar_cells.get(wr.room_id, set())
+                    def _is_pool_cell(cc: tuple[int, int]) -> bool:
+                        ent = cells.get(cc)
+                        if not ent or ent[0] != "full" or cc in w_pset:
+                            return False
+                        sc = sectors[ent[-1]]
+                        return (
+                            sc.room_id == wr.room_id
+                            and sc.floor_h == w_sec.floor_h
+                            and sc.tag == 0
+                            and sc.role in ("room", "light", "light_halo", "beam")
+                        )
+                    basin_outer = None
+                    basin_inner = None
+                    wx0 = wy0 = 0
+                    for cx_o in ((wr.gx0 + wr.gx1) // 2 - 2, wr.gx0 + 2, wr.gx1 - 6):
+                        for cy_o in ((wr.gy0 + wr.gy1) // 2 - 2, wr.gy0 + 2, wr.gy1 - 6):
+                            bo = [(cx_o + ix, cy_o + iy) for ix in range(4) for iy in range(4)]
+                            if not all(_is_pool_cell(c) for c in bo):
+                                continue
+                            if any(abs(cx - px) <= 1 and abs(cy - py) <= 1 for cx, cy in bo for px, py in w_portals):
+                                continue
+                            wx0, wy0 = cx_o, cy_o
+                            basin_outer = bo
+                            basin_inner = [(cx_o + ix, cy_o + iy) for ix in (1, 2) for iy in (1, 2)]
+                            break
+                        if basin_outer is not None:
+                            break
+                    if basin_outer is None or basin_inner is None:
+                        continue
+                    w_tag = tags.next_tag()
+                    base_fl = w_sec.floor_h
+                    # Outer 1-cell rim step at base_fl - 24 ensures player can always walk straight out
+                    rim_sid = _new_sector(
+                        sectors, cell_theme, sector_wall_tex,
+                        floor_h=base_fl - 24,
+                        ceil_h=w_sec.ceil_h,
+                        floor_tex="FWATER1",
+                        ceil_tex=w_sec.ceil_tex,
+                        light=min(224, w_sec.light + 8),
+                        role="udmf_water_basin",
+                        room_id=wr.room_id,
+                        theme_name=wr.theme_name,
+                        wall_tex=w_theme.support_tex,
+                        tag=w_tag,
+                    )
+                    sectors[rim_sid].light_color = "#3898ff"
+                    sectors[rim_sid].fade_color = "#081c3a"
+                    deep_sid = _new_sector(
+                        sectors, cell_theme, sector_wall_tex,
+                        floor_h=base_fl - 48,
+                        ceil_h=w_sec.ceil_h,
+                        floor_tex="FWATER1",
+                        ceil_tex=w_sec.ceil_tex,
+                        light=max(96, w_sec.light - 16),
+                        role="udmf_water_basin",
+                        room_id=wr.room_id,
+                        theme_name=wr.theme_name,
+                        wall_tex=w_theme.support_tex,
+                        tag=w_tag,
+                    )
+                    sectors[deep_sid].light_color = "#228be6"
+                    sectors[deep_sid].fade_color = "#061630"
+                    for c in basin_outer:
+                        cells[c] = ("full", deep_sid if c in basin_inner else rim_sid)
+                    ctrl_sid = _new_sector(
+                        sectors, cell_theme, sector_wall_tex,
+                        floor_h=base_fl - 48,
+                        ceil_h=base_fl - 8,
+                        floor_tex="FWATER1",
+                        ceil_tex="FWATER1",
+                        light=176,
+                        role="udmf_control",
+                        room_id=wr.room_id,
+                        theme_name=wr.theme_name,
+                        wall_tex="WFALL1",
+                    )
+                    sectors[ctrl_sid].light_color = "#3898ff"
+                    sectors[ctrl_sid].fade_color = "#081c3a"
+                    for ix in (0, 1):
+                        for iy in (0, 1):
+                            cells[(max_gx + ix, by_cur + iy)] = ("full", ctrl_sid)
+                    boom_control_lines[((max_gx, by_cur), (max_gx, by_cur + 1))] = (160, w_tag, "udmf_3d_floor")
+                    boom_control_lines[((max_gx, by_cur + 1), (max_gx, by_cur + 2))] = (160, w_tag, "udmf_3d_floor")
+                    edge_world = ((max_gx * MICRO_CELL, by_cur * MICRO_CELL), (max_gx * MICRO_CELL, (by_cur + 2) * MICRO_CELL))
+                    rect_w = (wx0 * MICRO_CELL, wy0 * MICRO_CELL, (wx0 + 4) * MICRO_CELL, (wy0 + 4) * MICRO_CELL)
+                    udmf_3d_floors.append({
+                        "target_tag": w_tag,
+                        "edge": edge_world,
+                        "floor_z": base_fl - 48,
+                        "ceil_z": base_fl - 8,
+                        "base_floor_z": base_fl - 48,
+                        "rects": [rect_w],
+                        "floor_tex": "FWATER1",
+                        "ceil_tex": "FWATER1",
+                        "wall_tex": "WFALL1",
+                        "floor_type": 2,
+                        "alpha": 160,
+                        "room_id": wr.room_id,
+                        "is_overpass": False,
+                        "is_water": True,
+                    })
+                    udmf_water_pool_count += 1
+                    by_cur += 6
+                    break
+
         # 9c. Sloped ramps & transitions (Plane_Align, action 181)
         if config.include_udmf_slopes:
             for (gx, gy), ent in cells.items():
@@ -1812,6 +1997,15 @@ def build_geometry(
         udmf_slope_lines=udmf_slope_lines,
         udmf_colored_count=udmf_colored_count,
         udmf_overpass_count=udmf_overpass_count,
+        udmf_water_pool_count=udmf_water_pool_count,
         dropoff_markers=dropoff_markers,
         multi_switch_puzzles=multi_switch_puzzles,
+        key_door_frame_count=key_door_frame_count,
+        monster_cage_count=monster_cage_count,
+        wall_detail_count=wall_detail_count,
+        include_key_door_framing=config.include_key_door_framing,
+        cage_monster_positions=cage_monster_positions,
+        teleport_wave_links=teleport_wave_links,
+        key_door_beacons=key_door_beacons,
+        tp_wave_line_tags=tp_wave_line_tags,
     )

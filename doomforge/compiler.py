@@ -32,7 +32,7 @@ from .map_data import (
     Sidedef,
     Vertex,
 )
-from .themes import EXIT_SIGN_TEX, KEY_DOOR_TRIM, SKY_FLAT, get_theme
+from .themes import EXIT_SIGN_TEX, KEY_DOOR_BEACON_TEX, KEY_DOOR_TRIM, SKY_FLAT, get_theme
 
 
 def _cell_directed_edges(gx: int, gy: int, entry: tuple) -> list[tuple[tuple[int, int], tuple[int, int]]]:
@@ -245,11 +245,37 @@ def compile_linedefs(
                     kind = "window_translucent"
                 else:
                     kind = "window"
+            else:
+                f_r = geom.sectors[f_sid].role
+                b_r = geom.sectors[b_sid].role
+                if (f_r == "monster_cage") ^ (b_r == "monster_cage"):
+                    flags |= ML_IMPASSABLE | ML_LOWER_UNPEGGED
+                    kind = "monster_cage"
+                elif (f_r == "tp_wave_trigger") ^ (b_r == "tp_wave_trigger"):
+                    if f_r == "tp_wave_trigger":
+                        va, vb = b, a
+                        f_sid, b_sid = back_sec_id, front_sec_id
+                    special = SPECIAL_W1_FLOOR_LOWER_LOWEST
+                    tag = getattr(geom, "tp_wave_line_tags", {}).get(b_sid, geom.sectors[b_sid].tag)
+                    kind = "tp_wave_trigger"
+                elif (f_r == "tp_wave_closet" and b_r == "tp_wave_line") or (f_r == "tp_wave_line" and b_r == "tp_wave_closet"):
+                    if f_r == "tp_wave_line":
+                        va, vb = b, a
+                        f_sid, b_sid = back_sec_id, front_sec_id
+                    dest_tag = getattr(geom, "tp_wave_line_tags", {}).get(b_sid, 0)
+                    if dest_tag:
+                        special = SPECIAL_WR_TELEPORT
+                        tag = dest_tag
+                        kind = "teleporter"
 
             if getattr(geom, "enable_sound_blocking", False):
                 f_role = geom.sectors[f_sid].role
                 b_role = geom.sectors[b_sid].role
-                excluded = ("window", "trap_door", "lowering_wall", "trap_closet", "crusher", "remote_door", "remote_vault", "boom_control", "udmf_control")
+                excluded = (
+                    "window", "trap_door", "lowering_wall", "trap_closet", "crusher",
+                    "remote_door", "remote_vault", "boom_control", "udmf_control",
+                    "monster_cage", "tp_wave_barrier", "tp_wave_closet", "tp_wave_line",
+                )
                 if f_role not in excluded and b_role not in excluded:
                     conn_roles = ("corridor", "archway", "foyer", "stair", "door", "lift", "bar", "crusher_trig")
                     if (f_role in conn_roles) != (b_role in conn_roles):
@@ -339,6 +365,29 @@ def compile_linedefs(
     # Step 3: Assign initial textures per line (before collinear merge so textures match cleanly)
     for ln in raw_lines:
         _assign_initial_textures(ln, geom)
+
+    # Step 3b: Phase 28 Romero-style Key Door Framing on flanking 1-sided walls
+    if getattr(geom, "include_key_door_framing", False):
+        key_verts: dict[tuple[int, int], str] = {}
+        for ln in raw_lines:
+            kc = ln.get("key_color")
+            if ln["kind"] == "door" and kc in KEY_DOOR_BEACON_TEX:
+                key_verts[ln["a"]] = kc
+                key_verts[ln["b"]] = kc
+        if key_verts:
+            for ln in raw_lines:
+                if ln["b_sec"] >= 0 or ln["is_exit_switch"] or ln["is_bar_switch"] or ln["is_bridge_switch"] or ln["is_remote_switch"]:
+                    continue
+                if ln["f_sec"] in geom.doors:
+                    continue
+                kc = key_verts.get(ln["a"]) or key_verts.get(ln["b"])
+                if kc and ln["f_mid"] not in KEY_DOOR_TRIM.values():
+                    # Limit beacon texture to short flanking frame segments (<=2 cells = 64u)
+                    dx_c = abs(ln["b"][0] - ln["a"][0])
+                    dy_c = abs(ln["b"][1] - ln["a"][1])
+                    if dx_c + dy_c <= 2:
+                        ln["f_mid"] = KEY_DOOR_BEACON_TEX[kc]
+                        ln["flags"] |= ML_LOWER_UNPEGGED
 
     # Step 4: Merge consecutive collinear linedefs ONLY at degree-2 vertices with identical attributes!
     raw_lines = _merge_collinear(raw_lines)
@@ -591,6 +640,9 @@ def _assign_initial_textures(ln: dict, geom: BuiltGeometry) -> None:
     if ln["kind"] == "window_translucent":
         ln["f_mid"] = "COMPBLUE"
         ln["b_mid"] = "COMPBLUE"
+    elif ln["kind"] == "monster_cage":
+        ln["f_mid"] = "MIDBARS3"
+        ln["b_mid"] = "MIDBARS3"
     both_sky = (f_sec.ceil_tex == SKY_FLAT and b_sec.ceil_tex == SKY_FLAT)
 
     if b_sec.floor_h > f_sec.floor_h:

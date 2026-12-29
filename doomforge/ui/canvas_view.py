@@ -51,7 +51,7 @@ from ..campaign import CampaignSettings
 from ..campaign_editor import CampaignEditorDialog
 from ..diagnostics import compute_balance_autofix
 from ..diagnostics_dialog import GRADE_COLORS, PlayabilityDiagnosticsDialog
-from ..fps_view import FpsCamera, draw_fps_canvas, init_fps_camera, render_fps_png, step_fps_camera
+from ..fps_view import FpsCamera, draw_fps_canvas, init_fps_camera, render_fps_png, step_fps_camera, toggle_fps_door_in_front
 from ..generator import GeneratedMap, GeneratedWad, generate_wad
 from ..iso_view import _shade_hex, draw_iso_canvas, hit_test_iso, render_iso_png, sample_quad_bezier
 from ..launcher import (
@@ -62,7 +62,7 @@ from ..launcher import (
     pick_best_iwad,
     save_launcher_settings,
 )
-from ..map_data import ML_TWO_SIDED, MapData, RoomMeta, Thing
+from ..map_data import ML_TWO_SIDED, MTF_EASY, MTF_HARD, MTF_MEDIUM, MapData, RoomMeta, Thing
 from ..map_sheet import render_map_sheet_png
 from ..prefab_library import PrefabLibraryDialog
 from ..seed_browser import SeedBrowserDialog
@@ -195,6 +195,16 @@ class CanvasViewMixin:
                 if hasattr(self, "_fps_hud_var"):
                     self._fps_hud_var.set(not bool(self._fps_hud_var.get()))
                     self.status_var.set(f"FPS HUD bar: {'Shown' if self._fps_hud_var.get() else 'Hidden'}.")
+            elif key == "space":
+                sid = toggle_fps_door_in_front(gm.map_data, self._fps_cam)
+                if sid is not None:
+                    state = "opened" if sid in self._fps_cam.open_doors else "closed"
+                    self.status_var.set(f"FPS preview: sector #{sid} door {state}.")
+                else:
+                    self.status_var.set("FPS preview: no door/bar within reach.")
+            elif key == "n":
+                self._fps_cam.noclip = not bool(self._fps_cam.noclip)
+                self.status_var.set(f"FPS preview fly/noclip: {'ON' if self._fps_cam.noclip else 'OFF'}.")
             self._redraw_map()
 
 
@@ -956,6 +966,7 @@ class CanvasViewMixin:
                 show_items=show_items,
                 show_secrets=show_secrets,
                 heatmap_mode=heatmap_mode,
+                skill_filter=self._skill_filter_var.get().lower() if hasattr(self, "_skill_filter_var") else "all",
                 ui_font=self.ui_font,
                 mono_font=self.mono_font,
             )
@@ -1246,12 +1257,27 @@ class CanvasViewMixin:
                 c.create_text(mx, my, text="DROP", fill="#ffd8a8", font=(self.mono_font, 5, "bold"))
 
             for f3d in getattr(md, "udmf_3d_floors", ()) or ():
+                is_water = bool(f3d.get("is_water") or int(f3d.get("floor_type", 1)) == 2)
+                ol_col = "#38bdf8" if is_water else "#4ecdc4"
+                lbl_f3d = "WATER 3D" if is_water else ("OVERPASS" if f3d.get("is_overpass") else "3DF")
                 for rx0, ry0, rx1, ry1 in f3d.get("rects", ()):
                     x0s, y0s = self._w2s(rx0, ry0)
                     x1s, y1s = self._w2s(rx1, ry1)
-                    c.create_rectangle(x0s, y0s, x1s, y1s, outline="#4ecdc4", width=1.8, dash=(4, 2))
+                    c.create_rectangle(x0s, y0s, x1s, y1s, outline=ol_col, width=1.8, dash=(4, 2))
                     if self._zoom >= 0.14:
-                        c.create_text((x0s + x1s) * 0.5, (y0s + y1s) * 0.5, text="OVERPASS" if f3d.get("is_overpass") else "3DF", fill="#4ecdc4", font=(self.mono_font, 6, "bold"))
+                        mx, my = (x0s + x1s) * 0.5, (y0s + y1s) * 0.5
+                        pw = 26 if len(lbl_f3d) > 4 else 14
+                        c.create_rectangle(mx - pw, my - 6, mx + pw, my + 6, fill="#071626" if is_water else "#081418", outline=ol_col, width=1)
+                        c.create_text(mx, my, text=lbl_f3d, fill="#bae6fd" if is_water else "#4ecdc4", font=(self.mono_font, 6, "bold"))
+
+            for tw in getattr(md, "teleport_wave_links", ()) or ():
+                t_pos = tw.get("trigger_pos")
+                d_pos = tw.get("dest_pos")
+                if t_pos and d_pos:
+                    tp0 = self._w2s(*t_pos)
+                    tp1 = self._w2s(*d_pos)
+                    curve = sample_quad_bezier(tp0, tp1, steps=20, lift=0.20)
+                    c.create_line(*[co for pt in curve for co in pt], fill="#c084fc", dash=(4, 3), width=1.7, arrow=tk.LAST)
 
             for tr in md.trap_markers:
                 tx, ty = self._w2s(*tr["trigger_pos"])
@@ -1274,6 +1300,8 @@ class CanvasViewMixin:
 
         # 5. Entities (things)
         bx0_m, by0_m, bx1_m, by1_m = md.bounds
+        sf_l = self._skill_filter_var.get().strip().lower() if hasattr(self, "_skill_filter_var") else "all"
+        sf_bit = {"easy": MTF_EASY, "med": MTF_MEDIUM, "medium": MTF_MEDIUM, "hard": MTF_HARD}.get(sf_l, 0)
         if self._edit_mode_var.get() == "resize":
             for rm in md.rooms:
                 if rm.role == "secret":
@@ -1289,6 +1317,9 @@ class CanvasViewMixin:
                 continue
             if cat in ("weapon", "ammo", "health", "armor", "powerup", "hazard", "decor") and not show_items:
                 continue
+            if sf_bit and cat not in ("start", "key", "teleport", "light") and th.type_id != 1:
+                if not (int(th.flags) & sf_bit):
+                    continue
             if cat == "teleport":
                 if show_mechanics:
                     sx, sy = self._w2s(th.x, th.y)

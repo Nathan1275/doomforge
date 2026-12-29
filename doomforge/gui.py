@@ -44,9 +44,12 @@ from .config import (
     VERTICALITIES,
     canonical_edge_key,
     compatible_roles_for_room,
+    decode_share_code,
+    encode_share_code,
     parse_seed,
     random_seed,
 )
+from .wad_loader import combine_wads
 from .campaign import CampaignSettings
 from .campaign_editor import CampaignEditorDialog
 from .diagnostics import compute_balance_autofix
@@ -339,8 +342,14 @@ class DoomForgeApp(ThemeStyleMixin, TabsBuilderMixin, InspectorPanelMixin, Canva
             "include_udmf_dynamic_lights": tk.BooleanVar(value=self.config.include_udmf_dynamic_lights),
             "include_oneway_shortcuts": tk.BooleanVar(value=self.config.include_oneway_shortcuts),
             "include_multi_switches": tk.BooleanVar(value=self.config.include_multi_switches),
+            "include_key_door_framing": tk.BooleanVar(value=self.config.include_key_door_framing),
+            "include_monster_cages": tk.BooleanVar(value=self.config.include_monster_cages),
+            "include_vignettes": tk.BooleanVar(value=self.config.include_vignettes),
+            "include_teleport_waves": tk.BooleanVar(value=self.config.include_teleport_waves),
+            "include_udmf_water_pools": tk.BooleanVar(value=self.config.include_udmf_water_pools),
             "mutator": tk.StringVar(value=self.config.mutator),
         }
+        self._skill_filter_var = tk.StringVar(value="All")
 
 
     def _sync_embedded_assets(self, cfg: MapConfig) -> None:
@@ -571,6 +580,10 @@ class DoomForgeApp(ThemeStyleMixin, TabsBuilderMixin, InspectorPanelMixin, Canva
         )
         self._file_menu.add_command(label="Open External WAD…", command=self._on_open_external_wad)
         self._file_menu.add_command(label="Remix Loaded WAD…", command=self._on_remix_external_wad)
+        self._file_menu.add_command(label="Combine WADs into Megawad…", command=self._on_combine_wads)
+        self._file_menu.add_separator()
+        self._file_menu.add_command(label="Copy Share Code", command=self._on_copy_share_code)
+        self._file_menu.add_command(label="Load Share Code…", command=self._on_load_share_code)
         self._file_menu.add_separator()
         self._file_menu.add_command(label="Save Preset…", command=self._on_save_preset)
         self._file_menu.add_command(label="Load Preset…", command=self._on_load_preset)
@@ -801,8 +814,22 @@ class DoomForgeApp(ThemeStyleMixin, TabsBuilderMixin, InspectorPanelMixin, Canva
             self._vbar_diag, text="Choke", variable=self._layer_vars["chokepoints"],
             style="Bar.TCheckbutton", command=self._redraw_map,
         )
-        cp_chk.pack(side="left", padx=(0, 2))
+        cp_chk.pack(side="left", padx=(0, 3))
         attach_tooltip(cp_chk, "layer_chokepoints")
+
+        sk_lbl = ttk.Label(self._vbar_diag, text="Skill:", style="Bar.TLabel")
+        sk_lbl.pack(side="left", padx=(2, 2))
+        attach_tooltip(sk_lbl, "skill_filter")
+        self._skill_combo = ttk.Combobox(
+            self._vbar_diag,
+            textvariable=self._skill_filter_var,
+            values=("All", "Easy", "Med", "Hard"),
+            state="readonly",
+            width=5,
+        )
+        self._skill_combo.bind("<<ComboboxSelected>>", lambda _e: self._redraw_map())
+        self._skill_combo.pack(side="left", padx=(0, 2))
+        attach_tooltip(self._skill_combo, "skill_filter")
 
         sheet_btn = ttk.Button(self._vbar_diag, text="Sheet", style="Header.TButton", command=self._on_export_sheet)
         sheet_btn.pack(side="right", padx=(1, 0))
@@ -1715,6 +1742,73 @@ class DoomForgeApp(ThemeStyleMixin, TabsBuilderMixin, InspectorPanelMixin, Canva
             self.status_var.set(f"Inspected {label} ({len(gen.maps)} map(s))")
         return gen
 
+
+    def get_share_code(self) -> str:
+        """Return compact DF1-... share code for the active configuration."""
+        cfg = self._read_config_from_vars()
+        return encode_share_code(cfg)
+
+    def apply_share_code(self, code: str) -> MapConfig:
+        """Decode a DF1-... share code, load it into UI vars, and trigger regeneration."""
+        cfg = decode_share_code(code.strip())
+        self._push_undo_snapshot()
+        self._load_config_into_vars(cfg)
+        self.preset_var.set("Custom")
+        self.trigger_generate(immediate=True)
+        self.status_var.set(f"Loaded share code (seed {cfg.seed}, {cfg.theme}, {cfg.map_format.upper()}).")
+        return cfg
+
+    def combine_wad_files(self, paths: list[str | Path], output_path: str | Path | None = None) -> GeneratedWad:
+        """Combine multiple PWAD files into a megawad and load it into the studio viewport."""
+        combined = combine_wads(paths, wad_title="DoomForge Megawad")
+        if output_path is not None:
+            Path(output_path).write_bytes(combined.wad_bytes)
+        self.current_wad = combined
+        self.current_report = validate_wad(combined.wad_bytes, game=combined.config.game, map_format=combined.config.map_format)
+        self.active_map_index = 0
+        self.warp_var.set(1)
+        self._rebuild_map_switcher()
+        self._update_status_badge()
+        self._populate_inspector()
+        self.fit_view()
+        self.status_var.set(f"Combined {len(paths)} WAD(s) into {len(combined.maps)}-map megawad.")
+        return combined
+
+    def _on_copy_share_code(self) -> None:
+        try:
+            code = self.get_share_code()
+            self.root.clipboard_clear()
+            self.root.clipboard_append(code)
+            self.status_var.set(f"Copied share code ({len(code)} chars) to clipboard.")
+        except Exception as exc:
+            messagebox.showerror("Share Code Error", str(exc))
+
+    def _on_load_share_code(self) -> None:
+        from tkinter import simpledialog
+        code = simpledialog.askstring("Load Share Code", "Paste a DoomForge share code (DF1-...):", parent=self.root)
+        if not code:
+            return
+        try:
+            self.apply_share_code(code)
+        except Exception as exc:
+            messagebox.showerror("Invalid Share Code", str(exc))
+
+    def _on_combine_wads(self) -> None:
+        paths = filedialog.askopenfilenames(
+            title="Select PWAD Files to Combine into Megawad",
+            filetypes=[("Doom WAD Files", "*.wad *.WAD"), ("All files", "*.*")],
+        )
+        if not paths or len(paths) < 2:
+            return
+        save_to = filedialog.asksaveasfilename(
+            title="Save Combined Megawad As",
+            defaultextension=".wad",
+            filetypes=[("Doom WAD File", "*.wad"), ("All files", "*.*")],
+        )
+        try:
+            self.combine_wad_files(list(paths), output_path=save_to or None)
+        except Exception as exc:
+            messagebox.showerror("Combine WADs Failed", str(exc))
 
     def _on_open_external_wad(self) -> None:
         path = filedialog.askopenfilename(

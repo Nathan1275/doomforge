@@ -296,11 +296,25 @@ def _draw_2d_panel(
         draw.rectangle([mx - 15, my - 7, mx + 15, my + 7], fill="#2b1908", outline="#ff922b")
         draw.text((mx - 12, my - 5), "DROP", fill="#ffd8a8", font=font_small)
     for f3d in getattr(md, "udmf_3d_floors", ()) or ():
+        is_water = bool(f3d.get("is_water") or int(f3d.get("floor_type", 1)) == 2)
         for rx0, ry0, rx1, ry1 in f3d.get("rects", ()):
             a, b = pt(rx0, ry0), pt(rx1, ry1)
-            draw.rectangle([min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])], outline="#4ecdc4", width=2)
+            x_min, y_min, x_max, y_max = min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])
+            if is_water:
+                draw.rectangle([x_min, y_min, x_max, y_max], outline="#38bdf8", width=2)
+                mx, my = (x_min + x_max) * 0.5, (y_min + y_max) * 0.5
+                draw.rectangle([mx - 26, my - 7, mx + 26, my + 7], fill="#071626", outline="#38bdf8")
+                draw.text((mx - 22, my - 5), "WATER 3D", fill="#bae6fd", font=font_small)
+            else:
+                draw.rectangle([x_min, y_min, x_max, y_max], outline="#4ecdc4", width=2)
     for tr in md.trap_markers:
         draw.line([pt(*tr["trigger_pos"]), pt(*tr["closet_pos"])], fill="#ff6b35", width=2)
+    for tw in getattr(md, "teleport_wave_links", ()) or ():
+        t_pos = tw.get("trigger_pos")
+        d_pos = tw.get("dest_pos")
+        if t_pos and d_pos:
+            curve = sample_quad_bezier(pt(*t_pos), pt(*d_pos), steps=20, lift=0.20)
+            _draw_dashed_poly(curve, "#c084fc", width_px=2)
     for br in md.bridge_links:
         draw.line([pt(*br["switch_pos"]), pt(*br["bridge_pos"])], fill="#2a9d8f", width=2)
     for cr in md.crusher_markers:
@@ -360,6 +374,8 @@ def _draw_2d_panel(
         ("#2a9d8f", "Bridge"),
         ("#e63946", "Crusher"),
     ]
+    if getattr(md, "teleport_wave_links", None):
+        legend.append(("#c084fc", "TP Wave"))
     bw = 108
     bh = 12 + len(legend) * 16 + (24 if heatmap_mode in ("combat", "resources") else 0)
     lx0, ly0 = 12, panel_h - bh - 12

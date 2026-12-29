@@ -96,6 +96,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-udmf-lights", action="store_true", help="Disable UDMF dynamic point light Things (9800-9802).")
     p.add_argument("--oneway-shortcuts", action="store_true", help="Enable one-way dropoff loop shortcuts.")
     p.add_argument("--multi-switches", action="store_true", help="Enable multi-switch sequence lock reward vaults.")
+    p.add_argument("--key-door-framing", action="store_true", help="Enable Romero-style key door framing & beacon torches.")
+    p.add_argument("--monster-cages", action="store_true", help="Enable windowed MIDBARS3 monster cages & recessed consoles.")
+    p.add_argument("--vignettes", action="store_true", help="Enable environmental storytelling vignettes.")
+    p.add_argument("--teleport-waves", action="store_true", help="Enable vanilla-compatible sound-tunnel teleport ambush waves.")
+    p.add_argument("--no-udmf-water-pools", action="store_true", help="Disable UDMF swimmable translucent 3D liquid pools.")
+    p.add_argument("--share-code", metavar="CODE", help="Load configuration from a compact DF1-... share code.")
+    p.add_argument("--print-share-code", action="store_true", help="Print the compact DF1-... share code for the generated WAD.")
+    p.add_argument("--combine", nargs="+", metavar="WAD", help="Combine multiple PWAD files into a single multi-map megawad.")
     from .config import MUTATORS
     p.add_argument("--mutator", choices=MUTATORS, help="Gameplay challenge mutator (standard, pistol_start, tyson, speedrun, survival, slaughter).")
     p.add_argument("--bundle-graphics", action="store_true", help="Embed custom TITLEPIC, INTERPIC, M_DOOM, CREDIT, and CWILV/WILV level name graphics.")
@@ -119,6 +127,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sheet", metavar="PNG_PATH", help="Export a combined 2D + Iso 3D + Diagnostics PNG map sheet for the first map.")
     p.add_argument("--validate", action="store_true", help="Run full binary/UDMF WAD validation after generation.")
     p.add_argument("--verify-walkability", action="store_true", help="Run strict 16u-radius reachability/walkability check.")
+    p.add_argument("--verify-uv-max", action="store_true", help="Require UV-Max 100%% kills & 100%% secrets reachability.")
     return p
 
 
@@ -195,7 +204,53 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
         return 0
 
-    if args.load_preset:
+    if args.combine:
+        from .wad_loader import combine_wads
+        out_path = Path(args.output)
+        cgen = combine_wads(
+            list(args.combine),
+            game=args.game or "auto",
+            wad_title=args.wad_title or "DoomForge Megawad",
+            mutator=args.mutator or "standard",
+            bundle_skies=bool(args.bundle_skies),
+            bundle_dehacked=bool(args.bundle_dehacked),
+            bundle_music=bool(args.bundle_music),
+            bundle_title_graphics=bool(args.bundle_graphics),
+            seed=parse_seed(args.seed) if args.seed is not None else 1337,
+        )
+        out_path.write_bytes(cgen.wad_bytes)
+        print(f"Combined {len(args.combine)} WAD(s) -> {out_path} ({len(cgen.wad_bytes):,} bytes, {len(cgen.maps)} map(s)) — {cgen.config.game.upper()} [{cgen.config.map_format.upper()}]")
+        for gm in cgen.maps:
+            if gm.map_data.stats:
+                print("  " + gm.map_data.stats.summary_text())
+        if args.sheet and cgen.maps:
+            from .map_sheet import render_map_sheet_png
+            print(f"Exported map sheet PNG: {render_map_sheet_png(cgen.maps[0].map_data, args.sheet)}")
+        if args.export_txt:
+            from .release_pack import generate_idgames_txt
+            t_path = Path(args.export_txt)
+            t_path.parent.mkdir(parents=True, exist_ok=True)
+            t_path.write_text(generate_idgames_txt(cgen, wad_filename=out_path.name), encoding="utf-8")
+            print(f"Exported idgames release txt: {t_path}")
+        if args.export_showcase:
+            from .release_pack import export_html_showcase
+            print(f"Exported HTML showcase: {export_html_showcase(cgen, args.export_showcase, include_engine_shots=bool(args.capture_engine_shots))}")
+        if args.validate:
+            report = validate_wad(cgen.wad_bytes, game=cgen.config.game, map_format=cgen.config.map_format)
+            print(f"Validation: {report.summary()}")
+            if not report.ok:
+                return 1
+        if args.verify_walkability or args.verify_uv_max:
+            wrep = verify_walkability(cgen.wad_bytes, game=cgen.config.game)
+            print(f"Walkability: {wrep.summary()}")
+            if not wrep.ok or (args.verify_uv_max and not wrep.uv_max_ok):
+                return 1
+        return 0
+
+    if args.share_code:
+        from .config import decode_share_code
+        cfg = decode_share_code(args.share_code)
+    elif args.load_preset:
         cfg = MapConfig.load_json(args.load_preset)
     elif args.preset:
         cfg = PRESETS[args.preset].copy()
@@ -283,6 +338,16 @@ def main(argv: list[str] | None = None) -> int:
         cfg.include_oneway_shortcuts = True
     if args.multi_switches:
         cfg.include_multi_switches = True
+    if args.key_door_framing:
+        cfg.include_key_door_framing = True
+    if args.monster_cages:
+        cfg.include_monster_cages = True
+    if args.vignettes:
+        cfg.include_vignettes = True
+    if args.teleport_waves:
+        cfg.include_teleport_waves = True
+    if args.no_udmf_water_pools:
+        cfg.include_udmf_water_pools = False
     if args.bundle_graphics:
         cfg.bundle_title_graphics = True
     if args.bundle_skies:
@@ -311,6 +376,9 @@ def main(argv: list[str] | None = None) -> int:
     gen = generate_wad(cfg, output_path=out_path)
 
     print(f"Generated {out_path} ({len(gen.wad_bytes):,} bytes) — {cfg.game.upper()} [{cfg.map_format.upper()}]")
+    if args.print_share_code:
+        from .config import encode_share_code
+        print(f"Share Code: {encode_share_code(cfg)}")
     for gm in gen.maps:
         if gm.map_data.stats:
             print("  " + gm.map_data.stats.summary_text())
@@ -342,12 +410,12 @@ def main(argv: list[str] | None = None) -> int:
         if not report.ok:
             return 1
 
-    if args.verify_walkability:
+    if args.verify_walkability or args.verify_uv_max:
         wrep = verify_walkability(gen.wad_bytes, game=cfg.game)
         print(f"Walkability: {wrep.summary()}")
         for detail in wrep.details:
             print(f"  UNREACHABLE: {detail}", file=sys.stderr)
-        if not wrep.ok:
+        if not wrep.ok or (args.verify_uv_max and not wrep.uv_max_ok):
             return 1
     return 0
 

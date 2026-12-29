@@ -214,8 +214,17 @@ class BuiltGeometry:
     udmf_slope_lines: dict[tuple[tuple[int, int], tuple[int, int]], tuple[int, int]] = field(default_factory=dict)
     udmf_colored_count: int = 0
     udmf_overpass_count: int = 0
+    udmf_water_pool_count: int = 0
     dropoff_markers: list[dict[str, Any]] = field(default_factory=list)
     multi_switch_puzzles: list[dict[str, Any]] = field(default_factory=list)
+    key_door_frame_count: int = 0
+    monster_cage_count: int = 0
+    wall_detail_count: int = 0
+    include_key_door_framing: bool = False
+    cage_monster_positions: list[tuple[int, int, int, int]] = field(default_factory=list)
+    teleport_wave_links: list[dict[str, Any]] = field(default_factory=list)
+    key_door_beacons: list[tuple[int, int, str]] = field(default_factory=list)
+    tp_wave_line_tags: dict[int, int] = field(default_factory=dict)  # tp_wave_line_sid -> dest_tag
 
 
 def _new_sector(

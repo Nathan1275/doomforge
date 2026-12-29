@@ -225,6 +225,12 @@ KEY_DOOR_TRIM: dict[str, str] = {
     "red": "DOORRED",
 }
 
+KEY_DOOR_BEACON_TEX: dict[str, str] = {
+    "blue": "DOORBLU2",
+    "yellow": "DOORYEL2",
+    "red": "DOORRED2",
+}
+
 EXIT_SIGN_TEX = "EXITSIGN"
 SKY_FLAT = "F_SKY1"
 
@@ -236,7 +242,9 @@ UNIVERSAL_WALL_TEXTURES: tuple[str, ...] = (
     "PIPE2", "PIPE4", "CEMENT1", "STONE", "STONE2", "STONE3",
     "WOOD1", "WOOD3", "WOOD5", "GSTONE1", "MARBLE1", "MARBLE2", "MARBLE3",
     "REDWALL", "SP_HOT1", "WOODGARG", "SP_FACE1", "SKINMET1",
-    "COMPSTA1", "FIREBLU1", "PLAT1",
+    "COMPSTA1", "COMPSTA2", "COMPUTE1", "FIREBLU1", "PLAT1",
+    "DOORBLU2", "DOORYEL2", "DOORRED2", "MIDBARS1", "MIDBARS3", "MIDGRATE",
+    "SFALL1", "BFALL1", "WFALL1", "LITEBLU4", "SLADRIP1",
 )
 UNIVERSAL_DOOR_TEXTURES: tuple[str, ...] = (
     "BIGDOOR1", "BIGDOOR2", "BIGDOOR3", "BIGDOOR4", "BIGDOOR5",
@@ -446,6 +454,7 @@ def get_all_theme_textures(include_external: bool = False) -> set[str]:
     names: set[str] = {
         EXIT_SIGN_TEX,
         *KEY_DOOR_TRIM.values(),
+        *KEY_DOOR_BEACON_TEX.values(),
         "DOORTRAK",
         "LITE3",
         "LITE5",

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 import tkinter as tk
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +26,8 @@ class FpsCamera:
     angle_deg: float = 0.0
     pitch: float = 0.0  # pixel offset fraction [-0.45 .. 0.45]
     fov_deg: float = 70.0
+    noclip: bool = False
+    open_doors: set[int] = field(default_factory=set)
 
 
 def _hex_rgb(hx: str) -> tuple[int, int, int]:
@@ -215,6 +217,50 @@ def _dist2_pt_seg(px: float, py: float, x1: float, y1: float, x2: float, y2: flo
     return ex * ex + ey * ey
 
 
+def toggle_fps_door_in_front(
+    map_data: MapData,
+    cam: FpsCamera,
+    max_dist: float = 160.0,
+) -> int | None:
+    """Toggle the nearest door/bar/lowering wall sector in front of the FPS camera."""
+    rad = math.radians(cam.angle_deg)
+    fx, fy = math.cos(rad), math.sin(rad)
+    rx, ry = fy, -fx
+    verts = map_data.vertices
+    sdefs = map_data.sidedefs
+    secs = map_data.sectors
+    door_roles = ("door", "remote_door", "trap_door", "bar", "lowering_wall")
+    best_dist = float(max_dist) + 1.0
+    best_sid: int | None = None
+    for ld in map_data.linedefs:
+        if not sdefs or not secs:
+            break
+        v1, v2 = verts[ld.v1], verts[ld.v2]
+        mx = (v1.x + v2.x) * 0.5 - cam.x
+        my = (v1.y + v2.y) * 0.5 - cam.y
+        fwd_d = mx * fx + my * fy
+        if fwd_d <= 0.25 or fwd_d > max_dist:
+            continue
+        lat_d = abs(mx * rx + my * ry)
+        if lat_d > 72.0:
+            continue
+        cand_sids: list[int] = [sdefs[ld.front_side].sector_id]
+        if ld.back_side >= 0:
+            cand_sids.append(sdefs[ld.back_side].sector_id)
+        for sid in cand_sids:
+            if 0 <= sid < len(secs) and secs[sid].role in door_roles:
+                dist = math.hypot(mx, my)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_sid = sid
+    if best_sid is not None:
+        if best_sid in cam.open_doors:
+            cam.open_doors.remove(best_sid)
+        else:
+            cam.open_doors.add(best_sid)
+    return best_sid
+
+
 def step_fps_camera(
     map_data: MapData,
     cam: FpsCamera,
@@ -222,10 +268,21 @@ def step_fps_camera(
     strafe: float = 0.0,
     yaw_deg: float = 0.0,
     pitch_delta: float = 0.0,
+    z_delta: float = 0.0,
 ) -> FpsCamera:
     """Move camera with collision clearance against solid/impassable walls and <=24u step / >=56u headroom."""
     cam.angle_deg = (cam.angle_deg + yaw_deg) % 360.0
     cam.pitch = max(-0.45, min(0.45, cam.pitch + pitch_delta))
+    if cam.noclip:
+        if abs(forward) >= 1e-6 or abs(strafe) >= 1e-6:
+            rad = math.radians(cam.angle_deg)
+            fx, fy = math.cos(rad), math.sin(rad)
+            rx, ry = fy, -fx
+            cam.x += fx * forward + rx * strafe
+            cam.y += fy * forward + ry * strafe
+        if abs(z_delta) >= 1e-6:
+            cam.z += z_delta
+        return cam
     if abs(forward) < 1e-6 and abs(strafe) < 1e-6:
         return cam
 
@@ -242,13 +299,17 @@ def step_fps_camera(
 
     def _blocked(tx: float, ty: float) -> bool:
         for ld in map_data.linedefs:
-            fs_sec = secs[sdefs[ld.front_side].sector_id]
+            f_sid = sdefs[ld.front_side].sector_id
+            fs_sec = secs[f_sid]
             if ld.back_side < 0:
                 if _is_control_role(fs_sec.role):
                     continue
             else:
-                bs_sec = secs[sdefs[ld.back_side].sector_id]
+                b_sid = sdefs[ld.back_side].sector_id
+                bs_sec = secs[b_sid]
                 if _is_control_role(fs_sec.role) and _is_control_role(bs_sec.role):
+                    continue
+                if f_sid in cam.open_doors or b_sid in cam.open_doors:
                     continue
                 if not (ld.flags & ML_IMPASSABLE):
                     continue
@@ -256,7 +317,9 @@ def step_fps_camera(
             v2 = verts[ld.v2]
             if _dist2_pt_seg(tx, ty, v1.x, v1.y, v2.x, v2.y) < 14.0 * 14.0:
                 return True
-        t_fl, t_cl, t_role, _ts = _find_sector_floor_ceil(map_data, tx, ty)
+        t_fl, t_cl, t_role, t_sid = _find_sector_floor_ceil(map_data, tx, ty)
+        if t_sid in cam.open_doors:
+            return False
         if t_role != "door" and (t_fl - cur_fl > 24 or t_cl - t_fl < 56):
             if t_role not in ("trap_door", "remote_door", "boom_control", "udmf_control"):
                 return True
@@ -786,14 +849,18 @@ def render_fps_rgb(
             vy_c = cam.y - ln["y1"]
             cross = ln["dx"] * vy_c - ln["dy"] * vx_c
             if cross <= 0:
+                near_sid, far_sid = ln["f_sid"], ln["b_sid"]
                 near_s, far_s = f_sec, b_sec
                 n_up, n_lo, n_mid, n_xoff, n_yoff = ln["f_up"], ln["f_lo"], ln["f_mid"], ln["f_xoff"], ln["f_yoff"]
                 far_up = ln["b_up"]
             else:
+                near_sid, far_sid = ln["b_sid"], ln["f_sid"]
                 near_s, far_s = b_sec, f_sec
                 n_up, n_lo, n_mid, n_xoff, n_yoff = ln["b_up"], ln["b_lo"], ln["b_mid"], ln["b_xoff"], ln["b_yoff"]
                 far_up = ln["f_up"]
 
+            near_cl_eff = max(near_s.ceil_h, near_s.floor_h + 112) if near_sid in cam.open_doors else near_s.ceil_h
+            far_cl_eff = max(far_s.ceil_h, far_s.floor_h + 112) if far_sid in cam.open_doors else far_s.ceil_h
             up_col = _wall_color(kind, near_s.theme_name, key_col, is_upper=True)
             lo_col = _wall_color(kind, near_s.theme_name, key_col, is_upper=False)
             up_tex = assets.get_wall_texture(n_up) if use_tex else None
@@ -805,8 +872,9 @@ def render_fps_rgb(
             both_sky = (near_s.ceil_tex == SKY_FLAT and far_s.ceil_tex == SKY_FLAT)
             is_trans = (special == SPECIAL_BOOM_TRANSLUCENT or kind == "window_translucent")
             open_fl = max(near_s.floor_h, far_s.floor_h)
-            open_cl = min(near_s.ceil_h, far_s.ceil_h)
-            is_closed_door = (far_s.role == "door" or near_s.role == "door") and (far_s.ceil_h <= far_s.floor_h or near_s.ceil_h <= near_s.floor_h)
+            open_cl = min(near_cl_eff, far_cl_eff)
+            door_opened = (near_sid in cam.open_doors) or (far_sid in cam.open_doors)
+            is_closed_door = (not door_opened) and (far_s.role == "door" or near_s.role == "door") and (far_cl_eff <= far_s.floor_h or near_cl_eff <= near_s.floor_h)
             lt_lvl = max(near_s.light, far_s.light)
             tint = getattr(near_s, "light_color", "")
             fl_col = _sector_palette_color(near_s.role, near_s.theme_name, True, near_s.special)
@@ -823,7 +891,7 @@ def render_fps_rgb(
                 if z >= z_buffer[col]:
                     continue
 
-                yt_near = int(horizon - (near_s.ceil_h - cam.z) * focal * inv_z)
+                yt_near = int(horizon - (near_cl_eff - cam.z) * focal * inv_z)
                 yb_near = int(horizon - (near_s.floor_h - cam.z) * focal * inv_z)
                 yt_open = int(horizon - (open_cl - cam.z) * focal * inv_z)
                 yb_open = int(horizon - (open_fl - cam.z) * focal * inv_z)
@@ -833,7 +901,7 @@ def render_fps_rgb(
                     if near_s.ceil_tex == SKY_FLAT:
                         _draw_sky_col(col, tc, min(bc, yt_near - 1))
                     else:
-                        _fill_flat_span(col, tc, min(bc, yt_near - 1), near_s.ceil_h, cl_flat, _shade_rgb(cl_col, near_s.light, z * 1.15), near_s.light, cdx, cdy, tint)
+                        _fill_flat_span(col, tc, min(bc, yt_near - 1), near_cl_eff, cl_flat, _shade_rgb(cl_col, near_s.light, z * 1.15), near_s.light, cdx, cdy, tint)
                     tc = max(tc, yt_near)
                 if yb_near < bc:
                     _fill_flat_span(col, max(tc, yb_near + 1), bc, near_s.floor_h, fl_flat, _shade_rgb(fl_col, near_s.light, z * 1.15), near_s.light, cdx, cdy, tint)
@@ -842,7 +910,7 @@ def render_fps_rgb(
                 uw = (u1_z + (u2_z - u1_z) * t) * z
                 if is_closed_door:
                     if door_tex is not None:
-                        _fill_tex_wall(col, tc, bc, yt_near, yb_near, door_tex, uw, n_xoff, n_yoff, z, lt_lvl, is_ns, tint, near_s.ceil_h, near_s.floor_h)
+                        _fill_tex_wall(col, tc, bc, yt_near, yb_near, door_tex, uw, n_xoff, n_yoff, z, lt_lvl, is_ns, tint, near_cl_eff, near_s.floor_h)
                     else:
                         _fill_col(col, tc, bc, _tint_rgb(_shade_rgb(up_col, lt_lvl, z, is_ns=is_ns), tint))
                     y_top_clip[col] = bc + 1
@@ -853,7 +921,7 @@ def render_fps_rgb(
                 if not both_sky and yt_open > tc:
                     uy1 = min(bc, yt_open)
                     if up_tex is not None:
-                        _fill_tex_wall(col, tc, uy1, yt_near, yt_open, up_tex, uw, n_xoff, n_yoff, z, lt_lvl, is_ns, tint, near_s.ceil_h, open_cl)
+                        _fill_tex_wall(col, tc, uy1, yt_near, yt_open, up_tex, uw, n_xoff, n_yoff, z, lt_lvl, is_ns, tint, near_cl_eff, open_cl)
                     else:
                         _fill_col(col, tc, uy1, _tint_rgb(_shade_rgb(up_col, lt_lvl, z, is_ns=is_ns), tint))
                     col_occluders[col].append((z, tc, uy1))
@@ -985,13 +1053,19 @@ def render_fps_rgb(
                         _fill_col(col, cy0, cy0, outline)
                         _fill_col(col, cy1, cy1, outline)
 
-    # Phase 25: Project elevated UDMF 3D floor / overpass slabs with open space underneath
+    # Phase 25 / Phase 30: Project elevated UDMF 3D floor / overpass slabs & translucent water pools
     for f3d in getattr(map_data, "udmf_3d_floors", ()):
         fz_lo = float(f3d.get("floor_z", 72))
         fz_hi = float(f3d.get("ceil_z", fz_lo + 16))
         is_ov = bool(f3d.get("is_overpass"))
-        slab_rgb = (78, 205, 196) if is_ov else (100, 223, 223)
-        trim_rgb = (24, 62, 74)
+        is_water = bool(f3d.get("is_water") or int(f3d.get("floor_type", 1)) == 2)
+        if is_water:
+            slab_rgb, trim_rgb = (34, 139, 230), (116, 192, 252)
+            slab_alpha, trim_alpha = 0.48, 0.72
+        else:
+            slab_rgb = (78, 205, 196) if is_ov else (100, 223, 223)
+            trim_rgb = (24, 62, 74)
+            slab_alpha, trim_alpha = 0.84, 0.92
         for rx0, ry0, rx1, ry1 in f3d.get("rects", ()):
             faces = (
                 (rx0, ry0, rx1, ry0),
@@ -1039,10 +1113,10 @@ def render_fps_rgb(
                     cy1 = h - 1 if yb >= h else yb
                     if cy1 < cy0:
                         continue
-                    _fill_col(col, cy0, cy1, slab_rgb, alpha=0.84)
+                    _fill_col(col, cy0, cy1, slab_rgb, alpha=slab_alpha)
                     if cy1 - cy0 >= 2:
-                        _fill_col(col, cy0, cy0, trim_rgb, alpha=0.92)
-                        _fill_col(col, cy1, cy1, trim_rgb, alpha=0.92)
+                        _fill_col(col, cy0, cy0, trim_rgb, alpha=trim_alpha)
+                        _fill_col(col, cy1, cy1, trim_rgb, alpha=trim_alpha)
 
     # Phase 25: Additive colored glow orbs for UDMF dynamic point lights (9800-9802)
     for th in map_data.things:
@@ -1153,17 +1227,19 @@ def draw_fps_canvas(
         is_tex = bool(textured and assets is not None and getattr(assets, "has_assets", False))
         mode_tag = "TEX" if is_tex else "FLAT"
         badge_3df = "  [3DF]" if has_3df else ""
+        badge_nc = "  [NOCLIP]" if cam.noclip else ""
+        badge_op = f"  [OPEN:{len(cam.open_doors)}]" if cam.open_doors else ""
         canvas.create_rectangle(0, ch - 42, cw, ch, fill="#0e1118", outline="#384152")
         canvas.create_line(0, ch - 21, cw, ch - 21, fill="#222836")
         row1 = (
-            f"[{mode_tag}] {rm_name} ({role})  |  FL {fl_h}  CL {cl_h}  LT {lt_val}{badge_3df}  |  {ms:.0f} ms"
+            f"[{mode_tag}] {rm_name} ({role})  |  FL {fl_h}  CL {cl_h}  LT {lt_val}{badge_3df}{badge_nc}{badge_op}  |  {ms:.0f} ms"
         )
         canvas.create_text(10, ch - 31, text=row1, anchor="w", fill="#f2b84b", font=("DejaVu Sans Mono", 8, "bold"))
         if l_col:
             canvas.create_rectangle(cw - 24, ch - 37, cw - 10, ch - 25, fill=l_col, outline="#ffffff")
         row2 = (
             f"Pos ({int(cam.x)}, {int(cam.y)}, z={int(cam.z)})  Yaw {int(cam.angle_deg) % 360}°   "
-            "•  WASD/Arrows Move  •  Q/E Turn  •  T Tex/Flat  •  H HUD"
+            "•  WASD Move  •  Q/E Turn  •  Space Door  •  N Fly  •  T Tex  •  H HUD"
         )
         canvas.create_text(10, ch - 10, text=row2, anchor="w", fill="#d5dce8", font=("DejaVu Sans Mono", 8))
 

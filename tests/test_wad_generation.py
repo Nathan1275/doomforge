@@ -2228,6 +2228,149 @@ class TestWadGeneration(unittest.TestCase):
         finally:
             CUSTOM_PREFABS.pop(pname, None)
 
+    def test_phase28_living_architecture_cages_framing_and_vignettes(self) -> None:
+        from doomforge.validator import verify_walkability
+
+        # Default config must remain isolated (all Phase 28 counts = 0)
+        dres = generate_wad(MapConfig(seed=777))
+        ds = dres.maps[0].map_data.stats
+        self.assertEqual(ds.key_door_frames, 0)
+        self.assertEqual(ds.monster_cages, 0)
+        self.assertEqual(ds.wall_details, 0)
+        self.assertEqual(ds.vignettes, 0)
+
+        # Romero's Sanctuary enables living architecture on both Doom II and Doom I
+        for game in ("doom2", "doom1"):
+            cfg = PRESETS["Romero's Sanctuary"].copy()
+            cfg.game = game
+            gw = generate_wad(cfg)
+            md = gw.maps[0].map_data
+            st = md.stats
+            rep = validate_wad(gw.wad_bytes, game=game)
+            wrep = verify_walkability(gw.wad_bytes, game=game)
+            self.assertTrue(rep.ok, f"{game}: {rep.errors}")
+            self.assertTrue(wrep.ok, f"{game}: {wrep.summary()}")
+            self.assertGreaterEqual(st.key_door_frames, 1)
+            self.assertGreaterEqual(st.monster_cages, 1)
+            self.assertGreaterEqual(st.wall_details, 1)
+            self.assertGreaterEqual(st.vignettes, 1)
+            self.assertIn("KDF:", st.summary_text())
+            self.assertIn("Cage:", st.summary_text())
+            self.assertIn("Vig:", st.summary_text())
+
+    def test_phase29_vanilla_teleport_waves_uv_max_and_share_codes(self) -> None:
+        from doomforge.config import decode_share_code, encode_share_code
+        from doomforge.validator import verify_walkability
+
+        # Default config keeps teleport_waves isolated
+        dres = generate_wad(MapConfig(seed=777))
+        self.assertEqual(dres.maps[0].map_data.stats.teleport_waves, 0)
+
+        cfg = PRESETS["Romero's Sanctuary"].copy()
+        gw = generate_wad(cfg)
+        md = gw.maps[0].map_data
+        self.assertGreaterEqual(md.stats.teleport_waves, 1)
+        self.assertGreaterEqual(len(md.teleport_wave_links), 1)
+        self.assertTrue(validate_wad(gw.wad_bytes, game=cfg.game).ok)
+        wrep = verify_walkability(gw.wad_bytes, game=cfg.game)
+        self.assertTrue(wrep.ok, wrep.summary())
+        self.assertTrue(wrep.uv_max_ok, wrep.summary())
+        self.assertEqual(wrep.monsters_reachable, wrep.monsters_total)
+        self.assertEqual(wrep.secrets_reachable, wrep.secrets_total)
+        self.assertIn("UV-Max: OK", wrep.summary())
+
+        # Share code round-trips byte-identically
+        sc = encode_share_code(cfg)
+        self.assertTrue(sc.startswith("DF1-"))
+        self.assertLess(len(sc), 2048)
+        cfg2 = decode_share_code(sc)
+        gw2 = generate_wad(cfg2)
+        self.assertEqual(gw.wad_bytes, gw2.wad_bytes)
+        with self.assertRaises(ValueError):
+            decode_share_code("INVALID-CODE")
+
+    def test_phase30_udmf_water_pools_zmapinfo_combine_wads_and_midi_wav(self) -> None:
+        from doomforge.packaging import generate_doom_midi, render_midi_preview_wav
+        from doomforge.validator import verify_walkability
+        from doomforge.wad_loader import combine_wads, load_external_wad
+
+        ucfg = MapConfig(seed=3001, map_format="udmf", include_udmf_water_pools=True, include_udmf_3d_floors=True)
+        ures = generate_wad(ucfg)
+        self.assertTrue(validate_wad(ures.wad_bytes, game="doom2", map_format="udmf").ok)
+        uwalk = verify_walkability(ures.wad_bytes, game="doom2")
+        self.assertTrue(uwalk.ok, uwalk.summary())
+        self.assertTrue(uwalk.uv_max_ok, uwalk.summary())
+        self.assertGreaterEqual(ures.maps[0].map_data.stats.udmf_water_pools, 1)
+        self.assertIn(b"ZMAPINFO", ures.wad_bytes)
+        self.assertIn(b"arg1 = 2;", ures.wad_bytes)
+
+        with tempfile.TemporaryDirectory() as td:
+            up = Path(td) / "u_water.wad"
+            up.write_bytes(ures.wad_bytes)
+            uload = load_external_wad(up)
+            self.assertTrue(
+                any(f.get("is_water") or int(f.get("floor_type", 1)) == 2 for f in uload.maps[0].map_data.udmf_3d_floors)
+            )
+
+            # Combine two PWADs into one valid multi-map megawad
+            p1 = Path(td) / "m1.wad"
+            p2 = Path(td) / "m2.wad"
+            po = Path(td) / "mega.wad"
+            p1.write_bytes(generate_wad(MapConfig(seed=101)).wad_bytes)
+            p2.write_bytes(generate_wad(MapConfig(seed=202)).wad_bytes)
+            combined = combine_wads([p1, p2], wad_title="Test Megawad")
+            po.write_bytes(combined.wad_bytes)
+            self.assertEqual([m.map_data.slot for m in combined.maps], ["MAP01", "MAP02"])
+            self.assertTrue(validate_wad(combined.wad_bytes, game="doom2").ok)
+            self.assertTrue(verify_walkability(combined.wad_bytes, game="doom2").ok)
+
+        # Gothic MIDI + WAV PCM synthesizer
+        midi = generate_doom_midi(seed=42, style="gothic")
+        self.assertTrue(midi.startswith(b"MThd"))
+        wav = render_midi_preview_wav(midi, duration_sec=1.0)
+        self.assertEqual(wav[:4], b"RIFF")
+        self.assertEqual(wav[8:12], b"WAVE")
+        self.assertGreater(len(wav), 10000)
+
+    def test_phase31_prefab_thing_painter_fps_doors_noclip_and_parallel_seeds(self) -> None:
+        from doomforge.fps_view import init_fps_camera, render_fps_rgb, step_fps_camera, toggle_fps_door_in_front
+        from doomforge.seed_browser import evaluate_seed_candidates
+
+        # FPS door toggle + noclip fly movement
+        cfg = PRESETS["Romero's Sanctuary"].copy()
+        gw = generate_wad(cfg)
+        md = gw.maps[0].map_data
+        cam = init_fps_camera(md)
+        cam.noclip = True
+        x0, y0, z0 = cam.x, cam.y, cam.z
+        step_fps_camera(md, cam, forward=256.0, z_delta=48.0)
+        self.assertAlmostEqual(cam.z, z0 + 48.0, delta=0.5)
+        self.assertGreater(((cam.x - x0) ** 2 + (cam.y - y0) ** 2) ** 0.5, 200.0)
+
+        # Find a door sector and position camera facing its midpoint to toggle it
+        door_ld = next(
+            (ld for ld in md.linedefs if md.sectors[md.sidedefs[ld.front_side].sector_id].role == "door"),
+            None,
+        )
+        if door_ld is not None:
+            v1, v2 = md.vertices[door_ld.v1], md.vertices[door_ld.v2]
+            cam2 = init_fps_camera(md, pos=((v1.x + v2.x) * 0.5 - 48.0, (v1.y + v2.y) * 0.5), angle_deg=0.0)
+            toggled = toggle_fps_door_in_front(md, cam2, max_dist=180.0)
+            self.assertIsNotNone(toggled)
+            self.assertIn(toggled, cam2.open_doors)
+            rgb = render_fps_rgb(md, cam2, width=160, height=100, textured=False)
+            self.assertEqual(len(rgb), 160 * 100 * 3)
+            toggle_fps_door_in_front(md, cam2, max_dist=180.0)
+            self.assertNotIn(toggled, cam2.open_doors)
+
+        # Parallel ProcessPoolExecutor seed evaluation matches sequential ranking
+        base_cfg = MapConfig(size="tiny", game="doom2")
+        seeds = [11, 22, 33, 44]
+        res_seq = evaluate_seed_candidates(base_cfg, seeds, workers=1)
+        res_par = evaluate_seed_candidates(base_cfg, seeds, workers=2)
+        self.assertEqual([r["seed"] for r in res_seq], [r["seed"] for r in res_par])
+        self.assertEqual([r["score"] for r in res_seq], [r["score"] for r in res_par])
+
 
 if __name__ == "__main__":
     unittest.main()

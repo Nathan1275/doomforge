@@ -263,6 +263,12 @@ class GenerationStats:
     udmf_overpasses: int = 0
     oneway_dropoffs: int = 0
     multi_switch_puzzles: int = 0
+    key_door_frames: int = 0
+    monster_cages: int = 0
+    wall_details: int = 0
+    vignettes: int = 0
+    teleport_waves: int = 0
+    udmf_water_pools: int = 0
     mutator: str = "standard"
     estimated_minutes: float = 0.0
     warnings: list[str] = field(default_factory=list)
@@ -298,6 +304,16 @@ class GenerationStats:
             mech_parts.append(f"Drop:{self.oneway_dropoffs}")
         if self.multi_switch_puzzles:
             mech_parts.append(f"MSw:{self.multi_switch_puzzles}")
+        if self.key_door_frames:
+            mech_parts.append(f"KDF:{self.key_door_frames}")
+        if self.monster_cages:
+            mech_parts.append(f"Cage:{self.monster_cages}")
+        if self.wall_details:
+            mech_parts.append(f"Det:{self.wall_details}")
+        if self.vignettes:
+            mech_parts.append(f"Vig:{self.vignettes}")
+        if self.teleport_waves:
+            mech_parts.append(f"TPW:{self.teleport_waves}")
         if self.diagonal_corridors:
             mech_parts.append(f"Diag:{self.diagonal_corridors}")
         if self.mp_extra_monsters:
@@ -314,6 +330,8 @@ class GenerationStats:
             mech_parts.append(f"3DF:{self.udmf_3d_floors}")
         if self.udmf_overpasses:
             mech_parts.append(f"Ovp:{self.udmf_overpasses}")
+        if self.udmf_water_pools:
+            mech_parts.append(f"W3D:{self.udmf_water_pools}")
         if self.udmf_slopes:
             mech_parts.append(f"Slp:{self.udmf_slopes}")
         if self.udmf_colored_sectors:
@@ -354,6 +372,9 @@ class MapData:
     remote_switch_links: list[dict[str, Any]] = field(default_factory=list)
     dropoff_markers: list[dict[str, Any]] = field(default_factory=list)
     multi_switch_puzzles: list[dict[str, Any]] = field(default_factory=list)
+    cage_monster_positions: list[tuple[int, int, int, int]] = field(default_factory=list)
+    teleport_wave_links: list[dict[str, Any]] = field(default_factory=list)
+    key_door_beacons: list[tuple[int, int, str]] = field(default_factory=list)
     satellite_room_ids: list[int] = field(default_factory=list)
     game_mode: str = "singleplayer"
     map_format: str = "vanilla"

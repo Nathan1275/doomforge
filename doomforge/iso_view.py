@@ -7,7 +7,7 @@ import tkinter as tk
 from pathlib import Path
 from typing import Any
 
-from .map_data import MICRO_CELL, MapData
+from .map_data import MICRO_CELL, MTF_EASY, MTF_HARD, MTF_MEDIUM, MapData
 from .themes import SKY_FLAT, get_theme
 from .things_catalog import get_thing_def
 
@@ -358,6 +358,7 @@ def draw_iso_canvas(
     show_items: bool = True,
     show_secrets: bool = True,
     heatmap_mode: str = "off",
+    skill_filter: str = "all",
     ui_font: str = "DejaVu Sans",
     mono_font: str = "DejaVu Sans Mono",
 ) -> list[tuple[str, Any, list[tuple[float, float]]]]:
@@ -542,6 +543,8 @@ def draw_iso_canvas(
                 return int(fl)
         return 0
 
+    sf_l = (skill_filter or "all").strip().lower()
+    sf_bit = {"easy": MTF_EASY, "med": MTF_MEDIUM, "medium": MTF_MEDIUM, "hard": MTF_HARD}.get(sf_l, 0)
     for th in map_data.things:
         tdef = get_thing_def(th.type_id)
         cat = tdef.category if tdef else "decor"
@@ -551,6 +554,9 @@ def draw_iso_canvas(
             continue
         if cat == "start":
             continue
+        if sf_bit and cat not in ("start", "key", "teleport", "light") and th.type_id != 1:
+            if not (int(th.flags) & sf_bit):
+                continue
         z_pt = _floor_at(th.x, th.y) + 18
         sx, sy, _d = proj(th.x, th.y, z_pt)
         col = tdef.color if tdef else "#cccccc"
@@ -621,21 +627,34 @@ def draw_iso_canvas(
         flat = [coord for pt in curve for coord in pt]
         canvas.create_line(*flat, fill="#ffd43b", dash=(4, 3), width=1.6, arrow=tk.LAST)
 
-    # Phase 25: Elevated UDMF 3D floors / multi-story overpass bridges
+    for tw in getattr(map_data, "teleport_wave_links", ()) or ():
+        t_pos = tw.get("trigger_pos")
+        d_pos = tw.get("dest_pos")
+        if t_pos and d_pos:
+            tp0 = proj(t_pos[0], t_pos[1], _floor_at(t_pos[0], t_pos[1]) + 38)
+            tp1 = proj(d_pos[0], d_pos[1], _floor_at(d_pos[0], d_pos[1]) + 38)
+            curve = sample_quad_bezier((tp0[0], tp0[1]), (tp1[0], tp1[1]), steps=20, lift=0.22)
+            flat = [coord for pt in curve for coord in pt]
+            canvas.create_line(*flat, fill="#c084fc", dash=(4, 3), width=1.8, arrow=tk.LAST)
+
+    # Phase 25 / Phase 30: Elevated UDMF 3D floors / overpass bridges & swimmable 3D liquid pools
     for f3d in getattr(map_data, "udmf_3d_floors", ()):
         fz_lo = int(f3d.get("floor_z", 72))
         fz_hi = int(f3d.get("ceil_z", fz_lo + 16))
         base_fz = int(f3d.get("base_floor_z", fz_lo - 72))
         is_ov = bool(f3d.get("is_overpass"))
-        top_fill = "#4ecdc4" if is_ov else "#64dfdf"
-        side_fill = "#2a6f7c"
+        is_water = bool(f3d.get("is_water") or int(f3d.get("floor_type", 1)) == 2)
+        top_fill = "#228be6" if is_water else ("#4ecdc4" if is_ov else "#64dfdf")
+        side_fill = "#1864ab" if is_water else "#2a6f7c"
+        top_outline = "#74c0fc" if is_water else "#c7f9cc"
         for rx0, ry0, rx1, ry1 in f3d.get("rects", ()):
             corners = [(rx0, ry0), (rx1, ry0), (rx1, ry1), (rx0, ry1)]
-            # Support struts down to base floor
-            for cx_p, cy_p in corners:
-                pb = proj(cx_p, cy_p, base_fz)
-                pt = proj(cx_p, cy_p, fz_lo)
-                canvas.create_line(pb[0], pb[1], pt[0], pt[1], fill="#1b4353", width=2)
+            # Support struts down to base floor (skip for water pools)
+            if not is_water:
+                for cx_p, cy_p in corners:
+                    pb = proj(cx_p, cy_p, base_fz)
+                    pt = proj(cx_p, cy_p, fz_lo)
+                    canvas.create_line(pb[0], pb[1], pt[0], pt[1], fill="#1b4353", width=2)
             bot_p = [proj(cx_p, cy_p, fz_lo) for cx_p, cy_p in corners]
             top_p = [proj(cx_p, cy_p, fz_hi) for cx_p, cy_p in corners]
             for i in range(4):
@@ -647,14 +666,19 @@ def draw_iso_canvas(
                 )
             canvas.create_polygon(
                 *[c for p in top_p for c in (p[0], p[1])],
-                fill=top_fill, outline="#c7f9cc", width=1.4, stipple="gray75",
+                fill=top_fill, outline=top_outline, width=1.4,
+                stipple="gray50" if is_water else "gray75",
             )
             mx = sum(p[0] for p in top_p) * 0.25
             my = sum(p[1] for p in top_p) * 0.25
-            lbl = "OVERPASS" if is_ov else "3DF"
-            pw = 28 if is_ov else 15
-            canvas.create_rectangle(mx - pw, my - 7, mx + pw, my + 7, fill="#081418", outline="#4ecdc4", width=1)
-            canvas.create_text(mx, my, text=lbl, fill="#c7f9cc", font=(mono_font, 6, "bold"))
+            if is_water:
+                lbl, pw, p_bg, p_out, p_fg = "WATER 3D", 28, "#071626", "#38bdf8", "#bae6fd"
+            else:
+                lbl = "OVERPASS" if is_ov else "3DF"
+                pw = 28 if is_ov else 15
+                p_bg, p_out, p_fg = "#081418", "#4ecdc4", "#c7f9cc"
+            canvas.create_rectangle(mx - pw, my - 7, mx + pw, my + 7, fill=p_bg, outline=p_out, width=1)
+            canvas.create_text(mx, my, text=lbl, fill=p_fg, font=(mono_font, 6, "bold"))
 
     # Phase 24: One-way dropoff arrows
     for dm in getattr(map_data, "dropoff_markers", ()):
@@ -846,18 +870,31 @@ def render_iso_png(
         curve = sample_quad_bezier((p0[0], p0[1]), (p1[0], p1[1]), steps=28, lift=0.14)
         for i in range(0, len(curve) - 1, 2):
             draw.line([curve[i], curve[i + 1]], fill="#ffd43b", width=2)
+    for tw in getattr(map_data, "teleport_wave_links", ()) or ():
+        t_pos = tw.get("trigger_pos")
+        d_pos = tw.get("dest_pos")
+        if t_pos and d_pos:
+            p0 = proj(t_pos[0], t_pos[1], _floor_at_png(*t_pos) + 38)
+            p1 = proj(d_pos[0], d_pos[1], _floor_at_png(*d_pos) + 38)
+            curve = sample_quad_bezier((p0[0], p0[1]), (p1[0], p1[1]), steps=20, lift=0.22)
+            for i in range(0, len(curve) - 1, 2):
+                draw.line([curve[i], curve[i + 1]], fill="#c084fc", width=2)
     for f3d in getattr(map_data, "udmf_3d_floors", ()):
         fz_lo = int(f3d.get("floor_z", 72))
         fz_hi = int(f3d.get("ceil_z", fz_lo + 16))
         base_fz = int(f3d.get("base_floor_z", fz_lo - 72))
         is_ov = bool(f3d.get("is_overpass"))
-        top_fill = "#4ecdc4" if is_ov else "#64dfdf"
+        is_water = bool(f3d.get("is_water") or int(f3d.get("floor_type", 1)) == 2)
+        top_fill = "#228be6" if is_water else ("#4ecdc4" if is_ov else "#64dfdf")
+        side_fill = "#1864ab" if is_water else "#2a6f7c"
+        top_outline = "#74c0fc" if is_water else "#c7f9cc"
         for rx0, ry0, rx1, ry1 in f3d.get("rects", ()):
             corners = [(rx0, ry0), (rx1, ry0), (rx1, ry1), (rx0, ry1)]
-            for cx_p, cy_p in corners:
-                pb = proj(cx_p, cy_p, base_fz)
-                pt = proj(cx_p, cy_p, fz_lo)
-                draw.line([(pb[0], pb[1]), (pt[0], pt[1])], fill="#1b4353", width=2)
+            if not is_water:
+                for cx_p, cy_p in corners:
+                    pb = proj(cx_p, cy_p, base_fz)
+                    pt = proj(cx_p, cy_p, fz_lo)
+                    draw.line([(pb[0], pb[1]), (pt[0], pt[1])], fill="#1b4353", width=2)
             bot_p = [proj(cx_p, cy_p, fz_lo) for cx_p, cy_p in corners]
             top_p = [proj(cx_p, cy_p, fz_hi) for cx_p, cy_p in corners]
             for i in range(4):
@@ -865,15 +902,19 @@ def render_iso_png(
                 draw.polygon(
                     [(top_p[i][0], top_p[i][1]), (top_p[j][0], top_p[j][1]),
                      (bot_p[j][0], bot_p[j][1]), (bot_p[i][0], bot_p[i][1])],
-                    fill="#2a6f7c", outline="#0b1f27",
+                    fill=side_fill, outline="#0b1f27",
                 )
-            draw.polygon([(p[0], p[1]) for p in top_p], fill=top_fill, outline="#c7f9cc")
+            draw.polygon([(p[0], p[1]) for p in top_p], fill=top_fill, outline=top_outline)
             mx = sum(p[0] for p in top_p) * 0.25
             my = sum(p[1] for p in top_p) * 0.25
-            lbl = "OVERPASS" if is_ov else "3DF"
-            pw = 28 if is_ov else 14
-            draw.rectangle([mx - pw, my - 7, mx + pw, my + 7], fill="#081418", outline="#4ecdc4")
-            draw.text((mx - pw + 4, my - 5), lbl, fill="#c7f9cc")
+            if is_water:
+                lbl, pw, p_bg, p_out, p_fg = "WATER 3D", 28, "#071626", "#38bdf8", "#bae6fd"
+            else:
+                lbl = "OVERPASS" if is_ov else "3DF"
+                pw = 28 if is_ov else 14
+                p_bg, p_out, p_fg = "#081418", "#4ecdc4", "#c7f9cc"
+            draw.rectangle([mx - pw, my - 7, mx + pw, my + 7], fill=p_bg, outline=p_out)
+            draw.text((mx - pw + 4, my - 5), lbl, fill=p_fg)
     for dm in getattr(map_data, "dropoff_markers", ()):
         fp = proj(dm["from_pos"][0], dm["from_pos"][1], _floor_at_png(*dm["from_pos"]) + 48)
         tp = proj(dm["to_pos"][0], dm["to_pos"][1], _floor_at_png(*dm["to_pos"]) + 24)

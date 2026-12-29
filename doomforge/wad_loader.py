@@ -454,6 +454,9 @@ def _build_map_from_udmf(slot: str, textmap_bytes: bytes, game: str) -> Generate
                 rects = [sec_bbox[si] for si in sec_by_tag[ttag] if si in sec_bbox]
                 if rects:
                     base_fl = min(sectors[si].floor_h for si in sec_by_tag[ttag])
+                    f_type = int(raw_ld.get("arg1", 1) or 1)
+                    alpha = int(raw_ld.get("arg3", 255) or 255)
+                    is_w = (f_type == 2) or (alpha < 255)
                     rebuilt_3df.append({
                         "target_tag": ttag,
                         "floor_z": int(ctrl_s.floor_h),
@@ -462,8 +465,10 @@ def _build_map_from_udmf(slot: str, textmap_bytes: bytes, game: str) -> Generate
                         "rects": rects,
                         "floor_tex": ctrl_s.floor_tex,
                         "ceil_tex": ctrl_s.ceil_tex,
-                        "alpha": int(raw_ld.get("arg3", 255) or 255),
-                        "is_overpass": True,
+                        "floor_type": f_type,
+                        "alpha": alpha,
+                        "is_overpass": not is_w,
+                        "is_water": is_w,
                     })
         elif spec == 181:
             p1 = (verts[ld.v1].x, verts[ld.v1].y)
@@ -831,3 +836,147 @@ def remix_external_wad(
         if gm.map_data.stats:
             gm.map_data.stats.mutator = mutator
     return gw
+
+
+def combine_wads(
+    sources: list[bytes | str | Path],
+    *,
+    game: str = "auto",
+    wad_title: str = "DoomForge Megawad",
+    mutator: str = "standard",
+    bundle_skies: bool = False,
+    bundle_dehacked: bool = False,
+    bundle_music: bool = False,
+    bundle_title_graphics: bool = False,
+    seed: int = 1337,
+) -> GeneratedWad:
+    """Combine multiple binary/UDMF PWADs into a single sequential megawad with unified info lumps."""
+    from .campaign import build_zmapinfo, generate_mapinfo, generate_umapinfo
+    from .generator import _music_lump_for_slot
+    from .packaging import (
+        generate_credit_lump,
+        generate_dehacked_lump,
+        generate_doom_midi,
+        generate_interpic_lump,
+        generate_m_doom_lump,
+        generate_sky_lump,
+        generate_titlepic_lump,
+        sky_lump_names_for_game,
+    )
+    from .wad import serialize_pwad
+
+    if not sources:
+        raise ValueError("combine_wads requires at least one source WAD.")
+
+    raw_blobs: list[bytes] = []
+    for src in sources:
+        raw_blobs.append(Path(src).read_bytes() if isinstance(src, (str, Path)) else bytes(src))
+
+    if game == "auto":
+        has_d1 = False
+        for raw in raw_blobs:
+            _id, ls = read_wad_directory(raw)
+            if any(_MAP_HEADER_RE.match(n) and n.startswith("E") for n, _ in ls):
+                has_d1 = True
+                break
+        target_game = "doom1" if has_d1 else "doom2"
+    else:
+        target_game = "doom1" if game == "doom1" else "doom2"
+
+    extracted_lumps: list[tuple[str, bytes]] = []
+    slot_names: list[str] = []
+    has_udmf = False
+
+    def _next_slot(idx: int) -> str:
+        if target_game == "doom1":
+            ep = 1 + (idx // 9)
+            mp = 1 + (idx % 9)
+            return f"E{min(4, ep)}M{mp}"
+        return f"MAP{min(32, idx + 1):02d}"
+
+    for raw in raw_blobs:
+        _ident, lumps = read_wad_directory(raw)
+        i = 0
+        while i < len(lumps):
+            name, _payload = lumps[i]
+            if _MAP_HEADER_RE.match(name):
+                if i + 1 < len(lumps) and lumps[i + 1][0] == "TEXTMAP":
+                    j = i + 2
+                    while j < len(lumps) and lumps[j][0] != "ENDMAP":
+                        j += 1
+                    new_slot = _next_slot(len(slot_names))
+                    slot_names.append(new_slot)
+                    has_udmf = True
+                    extracted_lumps.append((new_slot, b""))
+                    tm_data = lumps[i + 1][1]
+                    if mutator != "standard":
+                        tm_data = _rewrite_udmf_things(tm_data, mutator, target_game, seed + len(slot_names))
+                    extracted_lumps.append(("TEXTMAP", tm_data))
+                    for k in range(i + 2, min(j + 1, len(lumps))):
+                        extracted_lumps.append(lumps[k])
+                    i = j + 1
+                    continue
+                if i + len(MAP_LUMP_ORDER) < len(lumps):
+                    seq = lumps[i + 1 : i + 1 + len(MAP_LUMP_ORDER)]
+                    if all(seq[k][0] == MAP_LUMP_ORDER[k] for k in range(len(MAP_LUMP_ORDER))):
+                        new_slot = _next_slot(len(slot_names))
+                        slot_names.append(new_slot)
+                        extracted_lumps.append((new_slot, b""))
+                        for ln, ld in seq:
+                            if ln == "THINGS" and mutator != "standard":
+                                parsed_t = [
+                                    Thing(x=x, y=y, angle=ang % 360, type_id=tid, flags=fl)
+                                    for x, y, ang, tid, fl in (
+                                        struct.unpack_from("<hhhHH", ld, off)
+                                        for off in range(0, len(ld), 10)
+                                    )
+                                ]
+                                ld = _serialize_things_binary(
+                                    _apply_mutator_to_things_list(parsed_t, mutator, target_game, seed + len(slot_names))
+                                )
+                            extracted_lumps.append((ln, ld))
+                        i += len(MAP_LUMP_ORDER) + 1
+                        continue
+            i += 1
+
+    if not slot_names:
+        raise ValueError("No readable maps found across input WADs.")
+
+    extras: list[tuple[str, bytes]] = []
+    if bundle_title_graphics:
+        extras.append(("TITLEPIC", generate_titlepic_lump(wad_title, subtitle=f"{len(slot_names)} MAPS")))
+        extras.append(("INTERPIC", generate_interpic_lump(wad_title)))
+        extras.append(("M_DOOM", generate_m_doom_lump(wad_title)))
+        extras.append(("CREDIT", generate_credit_lump(wad_title, subtitle="COMBINED MEGAWAD")))
+    if bundle_skies:
+        sky_themes = ("techbase", "fortress", "hell")
+        for si, sname in enumerate(sky_lump_names_for_game(target_game)):
+            extras.append((sname, generate_sky_lump(sky_themes[si % len(sky_themes)], seed=seed + si * 41)))
+    if bundle_music:
+        for si, s_name in enumerate(slot_names):
+            mlump = _music_lump_for_slot(s_name, si, None, target_game)
+            if mlump:
+                extras.append((mlump, generate_doom_midi(seed=seed, map_index=si, theme_name="techbase")))
+
+    base_pwad = serialize_pwad([], extra_lumps=extracted_lumps + extras)
+    gw = load_external_wad(base_pwad, source_name=f"{wad_title}.wad")
+    gw.config.game = target_game
+    gw.config.map_count = len(gw.maps)
+    gw.config.wad_title = wad_title
+    gw.config.mutator = mutator
+    gw.config.map_format = "udmf" if has_udmf else "vanilla"
+    gw.config.bundle_skies = bundle_skies
+    gw.config.bundle_dehacked = bundle_dehacked
+    gw.config.bundle_music = bundle_music
+    gw.config.bundle_title_graphics = bundle_title_graphics
+
+    # Always emit unified UMAPINFO & MAPINFO (+ ZMAPINFO if UDMF)
+    extras.append(("UMAPINFO", generate_umapinfo(gw.config, gw.maps, []).encode("utf-8")))
+    extras.append(("MAPINFO", generate_mapinfo(gw.config, gw.maps, []).encode("utf-8")))
+    if has_udmf:
+        extras.append(("ZMAPINFO", build_zmapinfo(gw.config, gw.maps, [])))
+    if bundle_dehacked:
+        extras.append(("DEHACKED", generate_dehacked_lump(gw.config, gw.maps)))
+    gw.wad_bytes = serialize_pwad([], extra_lumps=extracted_lumps + extras)
+    return gw
+

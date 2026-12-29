@@ -618,3 +618,61 @@ def generate_mapinfo(cfg: MapConfig, maps: list[Any], slot_plans: list[MapSlotPl
             ])
         )
     return "\n\n".join(blocks) + "\n"
+
+
+def generate_zmapinfo(cfg: MapConfig, maps: list[Any], slot_plans: list[MapSlotPlan] | None = None) -> str:
+    """Emit GZDoom-native ZMAPINFO lump with intermission story screens and UDMF map metadata."""
+    camp = cfg.campaign
+    author = _ascii_clean(camp.author or "DoomForge").replace("\n", " ")
+    backdrop = str(camp.intermission_flat or "FLOOR4_8").strip().upper()
+    total = len(maps)
+    plans = slot_plans or []
+    blocks: list[str] = []
+
+    for idx, gm in enumerate(maps):
+        slot_name = gm.map_data.slot.upper()
+        sp = plans[idx] if (idx < len(plans) and plans[idx] is not None) else MapSlotPlan(map_index=idx)
+        title = _ascii_clean(sp.title or gm.map_data.map_title or slot_name).replace("\n", " ")
+        sky = (sp.sky or default_sky_for_slot(cfg.game, cfg.episode, idx, total)).upper()
+        music = (sp.music or default_music_for_slot(cfg.game, cfg.episode, idx)).upper()
+        par = sp.par_time if sp.par_time > 0 else max(30, int(round((gm.map_data.stats.estimated_minutes if gm.map_data.stats else 2.5) * 60)))
+        is_last = (idx == total - 1 and not sp.next_map) or sp.end_game
+        lines = [
+            f'map {slot_name} "{title}"',
+            "{",
+            f'  author = "{author}"',
+            f'  sky1 = "{sky}", 0',
+            f'  music = "{music}"',
+            f"  par = {par}",
+            "  cluster = 1",
+        ]
+        if is_last:
+            end_target = "EndGame1" if cfg.game == "doom1" else "EndGameC"
+            lines.append(f'  next = "{end_target}"')
+        else:
+            next_slot = sp.next_map.upper() if sp.next_map else maps[idx + 1].map_data.slot.upper()
+            lines.append(f'  next = "{next_slot}"')
+            if sp.secret_next:
+                lines.append(f'  secretnext = "{sp.secret_next.upper()}"')
+        lines.append("}")
+        blocks.append("\n".join(lines))
+
+    finale_lines = [_ascii_clean(ln).strip() for ln in (camp.finale_text or "").splitlines() if ln.strip()]
+    if finale_lines:
+        exittext = ",\n    ".join(f'"{ln}"' for ln in finale_lines)
+        blocks.append(
+            "\n".join([
+                "cluster 1",
+                "{",
+                f'  flat = "{backdrop}"',
+                f"  exittext = {exittext}",
+                "}",
+            ])
+        )
+    return "\n\n".join(blocks) + "\n"
+
+
+def build_zmapinfo(cfg: MapConfig, maps: list[Any], slot_plans: list[MapSlotPlan] | None = None) -> bytes:
+    """Return UTF-8 encoded ZMAPINFO lump bytes for GZDoom."""
+    return generate_zmapinfo(cfg, maps, slot_plans).encode("utf-8")
+
