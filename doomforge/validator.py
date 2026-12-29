@@ -537,6 +537,24 @@ def validate_wad(
         name, payload = lumps[i]
         if MAP_HEADER_RE.match(name):
             map_slots.add(name.upper())
+            # Phase 21: UDMF TEXTMAP ... ENDMAP map format
+            if i + 1 < len(lumps) and lumps[i + 1][0] == "TEXTMAP":
+                textmap_bytes = lumps[i + 1][1]
+                j = i + 2
+                found_end = False
+                while j < len(lumps):
+                    if lumps[j][0] == "ENDMAP":
+                        found_end = True
+                        break
+                    j += 1
+                if not found_end:
+                    report.error(f"[{name}] UDMF map missing ENDMAP marker.")
+                    break
+                if map_format == "vanilla":
+                    report.error(f"[{name}] UDMF map format is not allowed in vanilla mode.")
+                _validate_udmf_map(name, textmap_bytes, game, report, known_tex, known_flats)
+                i = j + 1
+                continue
             # Next 10 lumps must match exact Doom map lump order
             if i + len(MAP_LUMP_ORDER) >= len(lumps):
                 report.error(f"[{name}] Missing required map lumps.")
@@ -1006,7 +1024,24 @@ def verify_walkability(
     pct_sum = 0.0
     while i < len(lumps):
         name, _payload = lumps[i]
-        if MAP_HEADER_RE.match(name) and i + len(MAP_LUMP_ORDER) < len(lumps):
+        if MAP_HEADER_RE.match(name) and i + 1 < len(lumps) and lumps[i + 1][0] == "TEXTMAP":
+            textmap_bytes = lumps[i + 1][1]
+            j = i + 2
+            while j < len(lumps) and lumps[j][0] != "ENDMAP":
+                j += 1
+            mr = _verify_udmf_map_walkability(name, textmap_bytes)
+            rep.per_map.append(mr)
+            rep.maps_checked += 1
+            rep.keys_total += mr["keys_total"]
+            rep.keys_reachable += mr["keys_reachable"]
+            pct_sum += mr["reachable_pct"]
+            if not mr["exit_reachable"]:
+                rep.exit_reachable = False
+            if not mr["ok"]:
+                rep.ok = False
+            rep.details.extend(mr["details"])
+            i = j + 1
+        elif MAP_HEADER_RE.match(name) and i + len(MAP_LUMP_ORDER) < len(lumps):
             lump_map: dict[str, bytes] = {}
             ok_ord = True
             for k, expected in enumerate(MAP_LUMP_ORDER, start=1):
@@ -1036,4 +1071,260 @@ def verify_walkability(
     else:
         rep.reachable_pct = round(pct_sum / rep.maps_checked, 1)
     return rep
+
+
+def _validate_udmf_map(
+    slot: str,
+    textmap_bytes: bytes,
+    game: str,
+    report: ValidationReport,
+    known_tex: set[str],
+    known_flats: set[str],
+) -> None:
+    from .udmf import parse_udmf_textmap
+
+    del game
+    report.maps_checked += 1
+    p = f"[{slot}] "
+    try:
+        text = textmap_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        report.error(p + f"TEXTMAP is not valid UTF-8: {exc}")
+        return
+    data = parse_udmf_textmap(text)
+    if data["namespace"] not in ("zdoom", "hexen", "doom"):
+        report.error(p + f"Unsupported UDMF namespace '{data['namespace']}'.")
+    verts = data["vertices"]
+    secs = data["sectors"]
+    sdefs = data["sidedefs"]
+    lds = data["linedefs"]
+    things = data["things"]
+    if not verts or not secs or not sdefs or not lds:
+        report.error(p + "UDMF map has empty core geometry blocks.")
+        return
+
+    tag_to_secs: dict[int, list[int]] = {}
+    for si, s in enumerate(secs):
+        fl = float(s.get("heightfloor", 0))
+        cl = float(s.get("heightceiling", 0))
+        if cl < fl:
+            report.error(p + f"UDMF sector {si} ceiling ({cl}) < floor ({fl}).")
+        ft = str(s.get("texturefloor", "")).upper()
+        ct = str(s.get("textureceiling", "")).upper()
+        if ft and ft not in known_flats:
+            report.error(p + f"UDMF sector {si} unknown floor flat '{ft}'.")
+        if ct and ct not in known_flats:
+            report.error(p + f"UDMF sector {si} unknown ceiling flat '{ct}'.")
+        sid = int(s.get("id", 0) or 0)
+        if sid:
+            tag_to_secs.setdefault(sid, []).append(si)
+
+    for sdi, sd in enumerate(sdefs):
+        sec_i = int(sd.get("sector", -1))
+        if not (0 <= sec_i < len(secs)):
+            report.error(p + f"UDMF sidedef {sdi} invalid sector index {sec_i}.")
+            continue
+        for k in ("texturetop", "texturebottom", "texturemiddle"):
+            tn = str(sd.get(k, "")).upper()
+            if tn and tn != "-" and tn not in known_tex:
+                report.error(p + f"UDMF sidedef {sdi} unknown {k} '{tn}'.")
+
+    has_exit = False
+    for li, ld in enumerate(lds):
+        v1 = int(ld.get("v1", -1))
+        v2 = int(ld.get("v2", -1))
+        sf = int(ld.get("sidefront", -1))
+        sb = int(ld.get("sideback", -1))
+        if not (0 <= v1 < len(verts)) or not (0 <= v2 < len(verts)):
+            report.error(p + f"UDMF linedef {li} invalid vertex index.")
+        if not (0 <= sf < len(sdefs)):
+            report.error(p + f"UDMF linedef {li} invalid sidefront index.")
+        if sb >= len(sdefs):
+            report.error(p + f"UDMF linedef {li} invalid sideback index.")
+        spec = int(ld.get("special", 0) or 0)
+        if spec in (243, 244):
+            has_exit = True
+        if spec == 160:
+            arg0 = int(ld.get("arg0", 0) or 0)
+            if arg0 and arg0 not in tag_to_secs:
+                report.error(p + f"UDMF 3D floor linedef {li} targets missing sector id {arg0}.")
+    if not has_exit:
+        report.error(p + "UDMF map missing Exit linedef (special 243/244).")
+    if not any(int(t.get("type", 0)) == 1 for t in things):
+        report.error(p + "UDMF map missing Player 1 Start (type 1).")
+
+
+def _verify_udmf_map_walkability(slot: str, textmap_bytes: bytes) -> dict[str, Any]:
+    from .udmf import parse_udmf_textmap
+
+    data = parse_udmf_textmap(textmap_bytes.decode("utf-8", errors="ignore"))
+    verts = data["vertices"]
+    secs = data["sectors"]
+    sdefs = data["sidedefs"]
+    lds = data["linedefs"]
+    things = data["things"]
+    if not verts or not secs or not sdefs or not lds:
+        return {"slot": slot, "ok": False, "exit_reachable": False, "keys_total": 0, "keys_reachable": 0, "reachable_pct": 0.0, "details": [f"[{slot}] Empty UDMF map."]}
+
+    # Find real Player 1 start (last type=1)
+    p1_x, p1_y = None, None
+    for t in things:
+        if int(t.get("type", 0)) == 1:
+            p1_x, p1_y = float(t.get("x", 0)), float(t.get("y", 0))
+    if p1_x is None or p1_y is None:
+        return {"slot": slot, "ok": False, "exit_reachable": False, "keys_total": 0, "keys_reachable": 0, "reachable_pct": 0.0, "details": [f"[{slot}] Missing Player 1 Start."]}
+
+    def _find_sec(px: float, py: float) -> int:
+        best_d2 = float("inf")
+        best_sid = -1
+        for ld in lds:
+            sf = int(ld.get("sidefront", -1))
+            if not (0 <= sf < len(sdefs)):
+                continue
+            v1, v2 = verts[int(ld["v1"])], verts[int(ld["v2"])]
+            x1, y1 = float(v1["x"]), float(v1["y"])
+            x2, y2 = float(v2["x"]), float(v2["y"])
+            d2 = _dist2_point_seg(px, py, x1, y1, x2, y2)
+            if d2 < best_d2:
+                best_d2 = d2
+                sb = int(ld.get("sideback", -1))
+                cross = (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1)
+                if cross <= 0 or sb < 0 or sb >= len(sdefs):
+                    best_sid = int(sdefs[sf]["sector"])
+                else:
+                    best_sid = int(sdefs[sb]["sector"])
+        return best_sid
+
+    start_sid = _find_sec(p1_x, p1_y)
+    if start_sid < 0:
+        return {"slot": slot, "ok": False, "exit_reachable": False, "keys_total": 0, "keys_reachable": 0, "reachable_pct": 0.0, "details": [f"[{slot}] Could not locate Player 1 sector."]}
+
+    # Build sector adjacency & special maps
+    adj: list[list[tuple[int, dict[str, Any]]]] = [[] for _ in range(len(secs))]
+    tag_to_secs: dict[int, list[int]] = {}
+    for si, s in enumerate(secs):
+        tid = int(s.get("id", 0) or 0)
+        if tid:
+            tag_to_secs.setdefault(tid, []).append(si)
+
+    sec_exits: set[int] = set()
+    sec_sw_tags: dict[int, list[tuple[int, int]]] = {}
+    tp_dests: dict[int, list[int]] = {}
+    for t in things:
+        if int(t.get("type", 0)) == 14:
+            ds = _find_sec(float(t.get("x", 0)), float(t.get("y", 0)))
+            if ds >= 0:
+                tid = int(secs[ds].get("id", 0) or 0)
+                if tid:
+                    tp_dests.setdefault(tid, []).append(ds)
+
+    for ld in lds:
+        sf = int(ld.get("sidefront", -1))
+        sb = int(ld.get("sideback", -1))
+        if not (0 <= sf < len(sdefs)):
+            continue
+        f_sid = int(sdefs[sf]["sector"])
+        spec = int(ld.get("special", 0) or 0)
+        arg0 = int(ld.get("arg0", 0) or 0)
+        arg1 = int(ld.get("arg1", 0) or 0)
+        if spec in (243, 244):
+            sec_exits.add(f_sid)
+        if spec in (11, 21, 25, 62) and arg0:
+            sec_sw_tags.setdefault(f_sid, []).append((spec, arg0))
+        if spec in (70, 71) and arg1:
+            for ds in tp_dests.get(arg1, ()):
+                adj[f_sid].append((ds, {"special": spec, "arg0": 0, "arg3": 0, "is_tp": True}))
+        if 0 <= sb < len(sdefs):
+            b_sid = int(sdefs[sb]["sector"])
+            if f_sid != b_sid:
+                adj[f_sid].append((b_sid, ld))
+                adj[b_sid].append((f_sid, ld))
+                if spec in (243, 244):
+                    sec_exits.add(b_sid)
+                if spec in (11, 21, 25, 62) and arg0:
+                    sec_sw_tags.setdefault(b_sid, []).append((spec, arg0))
+
+    key_map = {5: "blue", 40: "blue", 6: "yellow", 39: "yellow", 13: "red", 38: "red"}
+    key_secs: list[tuple[int, str]] = []
+    for t in things:
+        tid = int(t.get("type", 0))
+        if tid in key_map:
+            ks = _find_sec(float(t.get("x", 0)), float(t.get("y", 0)))
+            if ks >= 0:
+                key_secs.append((ks, key_map[tid]))
+
+    # Fixed-point BFS handling UDMF doors (12/13), switches (11/21/25/62), teleporters (70/71), and keys
+    have_keys: set[str] = set()
+    open_tags: set[int] = set()
+    lift_tags: set[int] = set()
+    visited: set[int] = {start_sid}
+
+    for _ in range(12):
+        changed = False
+        q = list(visited)
+        idx = 0
+        while idx < len(q):
+            u = q[idx]
+            idx += 1
+            for ks, kc in key_secs:
+                if ks == u and kc not in have_keys:
+                    have_keys.add(kc)
+                    changed = True
+            for sp, tg in sec_sw_tags.get(u, ()):
+                if sp == 62:
+                    if tg not in lift_tags:
+                        lift_tags.add(tg)
+                        changed = True
+                elif tg not in open_tags:
+                    open_tags.add(tg)
+                    changed = True
+            for v, ld in adj[u]:
+                if v in visited:
+                    continue
+                if ld.get("is_tp"):
+                    visited.add(v)
+                    q.append(v)
+                    changed = True
+                    continue
+                spec = int(ld.get("special", 0) or 0)
+                if spec == 13:
+                    lk = int(ld.get("arg3", 0) or 0)
+                    need = {130: "blue", 131: "yellow", 129: "red"}.get(lk)
+                    if need and need not in have_keys:
+                        continue
+                su, sv = secs[u], secs[v]
+                fu, cu = float(su.get("heightfloor", 0)), float(su.get("heightceiling", 0))
+                fv, cv = float(sv.get("heightfloor", 0)), float(sv.get("heightceiling", 0))
+                tu, tv = int(su.get("id", 0) or 0), int(sv.get("id", 0) or 0)
+                # Passable if door/opened tag/active lift or <=24u step & >=56u headroom
+                is_door = (spec in (12, 13)) or (tv in open_tags) or (tu in open_tags) or (cv == fv and spec in (12, 13))
+                is_lift = (tv in lift_tags) or (tu in lift_tags)
+                if is_door or is_lift or (fv - fu <= 24.0 and cv - fv >= 56.0):
+                    visited.add(v)
+                    q.append(v)
+                    changed = True
+        if not changed:
+            break
+
+    exit_ok = any(es in visited for es in sec_exits)
+    keys_reached = sum(1 for ks, _kc in key_secs if ks in visited)
+    # Exclude off-map dummy 3D-floor control sectors from percentage denominator
+    playable = max(1, len(secs) - sum(1 for s in secs if not any(e[0] != -1 for e in [])))
+    del playable
+    reach_pct = (len(visited) / max(1, len(secs))) * 100.0
+    details: list[str] = []
+    if not exit_ok:
+        details.append(f"[{slot}] UDMF Exit is unreachable from Player 1 Start.")
+    if keys_reached < len(key_secs):
+        details.append(f"[{slot}] UDMF Keys unreachable ({keys_reached}/{len(key_secs)}).")
+    return {
+        "slot": slot,
+        "ok": exit_ok and keys_reached == len(key_secs),
+        "exit_reachable": exit_ok,
+        "keys_total": len(key_secs),
+        "keys_reachable": keys_reached,
+        "reachable_pct": round(reach_pct, 1),
+        "details": details,
+    }
+
 

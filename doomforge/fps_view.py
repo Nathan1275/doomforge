@@ -1,4 +1,9 @@
-"""Pure-Python 2.5D multi-tier portal raycaster for interactive First-Person 3D preview."""
+"""Pure-Python 2.5D multi-tier portal raycaster for interactive First-Person 3D preview.
+
+Phase 19 upgrade: Supports real Doom IWAD/PWAD textures, 64x64 perspective-mapped flats,
+sky columns, billboard sprites, and 32-level COLORMAP shading (plus colored UDMF lighting),
+while preserving a fast flat-shaded theme fallback when no IWAD is present or disabled.
+"""
 
 from __future__ import annotations
 
@@ -31,6 +36,10 @@ def _hex_rgb(hx: str) -> tuple[int, int, int]:
         return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
     except ValueError:
         return (110, 120, 136)
+
+
+def _is_control_role(role: str) -> bool:
+    return role in ("boom_control", "udmf_control")
 
 
 def _sector_palette_color(role: str, theme_name: str, is_floor: bool, special: int = 0) -> tuple[int, int, int]:
@@ -108,8 +117,7 @@ def _wall_color(ld_kind: str, theme_name: str, key_color: str | None = None, is_
 
 
 def _find_sector_floor_ceil(map_data: MapData, x: float, y: float) -> tuple[int, int, str, int]:
-    """Return (floor_h, ceil_h, role, sector_id) at (x, y) via room/sector linedef parity fallback."""
-    # Fast ray-even-odd fallback using sectors from rooms first? No: exact point-in-room bbox or closest 1-sided/2-sided edge
+    """Return (floor_h, ceil_h, role, sector_id) at (x, y) via nearest linedef half-edge side check."""
     best_room = None
     best_area = 1 << 30
     for rm in map_data.rooms:
@@ -119,7 +127,6 @@ def _find_sector_floor_ceil(map_data: MapData, x: float, y: float) -> tuple[int,
                 best_area = area
                 best_room = rm
 
-    # Nearest linedef side check (fast & exact for convex/micro-cell Doom geometry!)
     best_d2 = float("inf")
     best_sid = -1
     verts = map_data.vertices
@@ -129,8 +136,8 @@ def _find_sector_floor_ceil(map_data: MapData, x: float, y: float) -> tuple[int,
         if not sdefs or not secs:
             break
         fs_sid = sdefs[ld.front_side].sector_id
-        if secs[fs_sid].role == "boom_control" and (
-            ld.back_side < 0 or secs[sdefs[ld.back_side].sector_id].role == "boom_control"
+        if _is_control_role(secs[fs_sid].role) and (
+            ld.back_side < 0 or _is_control_role(secs[sdefs[ld.back_side].sector_id].role)
         ):
             continue
         v1 = verts[ld.v1]
@@ -150,7 +157,6 @@ def _find_sector_floor_ceil(map_data: MapData, x: float, y: float) -> tuple[int,
         d2 = (x - cx) ** 2 + (y - cy) ** 2
         if d2 < best_d2:
             best_d2 = d2
-            # Clockwise half-edge convention: right side (cross < 0) is front side
             cross = dx * (y - v1.y) - dy * (x - v1.x)
             if cross <= 0 or ld.back_side < 0:
                 best_sid = fs_sid
@@ -238,11 +244,11 @@ def step_fps_camera(
         for ld in map_data.linedefs:
             fs_sec = secs[sdefs[ld.front_side].sector_id]
             if ld.back_side < 0:
-                if fs_sec.role == "boom_control":
+                if _is_control_role(fs_sec.role):
                     continue
             else:
                 bs_sec = secs[sdefs[ld.back_side].sector_id]
-                if fs_sec.role == "boom_control" and bs_sec.role == "boom_control":
+                if _is_control_role(fs_sec.role) and _is_control_role(bs_sec.role):
                     continue
                 if not (ld.flags & ML_IMPASSABLE):
                     continue
@@ -251,9 +257,8 @@ def step_fps_camera(
             if _dist2_pt_seg(tx, ty, v1.x, v1.y, v2.x, v2.y) < 14.0 * 14.0:
                 return True
         t_fl, t_cl, t_role, _ts = _find_sector_floor_ceil(map_data, tx, ty)
-        # Allow passing through preview doors smoothly so users can explore the whole map
         if t_role != "door" and (t_fl - cur_fl > 24 or t_cl - t_fl < 56):
-            if t_role not in ("trap_door", "remote_door", "boom_control"):
+            if t_role not in ("trap_door", "remote_door", "boom_control", "udmf_control"):
                 return True
         return False
 
@@ -270,55 +275,52 @@ def step_fps_camera(
     return cam
 
 
-def _build_line_cache(map_data: MapData) -> tuple[list[dict[str, Any]], dict[tuple[int, int], list[int]]]:
-    """Filter playable linedefs and bucket them into 256u grid cells for fast ray intersection."""
+def _build_line_cache(map_data: MapData) -> list[dict[str, Any]]:
     lines: list[dict[str, Any]] = []
-    buckets: dict[tuple[int, int], list[int]] = {}
     verts = map_data.vertices
     sdefs = map_data.sidedefs
     secs = map_data.sectors
-    shift = 8  # 256u buckets
 
     for ld in map_data.linedefs:
-        f_sid = sdefs[ld.front_side].sector_id
+        fs = sdefs[ld.front_side]
+        f_sid = fs.sector_id
         f_sec = secs[f_sid]
         two_sided = (ld.back_side >= 0) and bool(ld.flags & ML_TWO_SIDED)
         if two_sided:
-            b_sid = sdefs[ld.back_side].sector_id
+            bs = sdefs[ld.back_side]
+            b_sid = bs.sector_id
             b_sec = secs[b_sid]
-            if f_sec.role == "boom_control" and b_sec.role == "boom_control":
+            if _is_control_role(f_sec.role) and _is_control_role(b_sec.role):
                 continue
+            b_mid, b_up, b_lo, b_xoff, b_yoff = bs.middle_tex, bs.upper_tex, bs.lower_tex, bs.x_offset, bs.y_offset
         else:
             b_sid = -1
-            b_sec = None
-            if f_sec.role == "boom_control":
+            if _is_control_role(f_sec.role):
                 continue
+            b_mid, b_up, b_lo, b_xoff, b_yoff = "-", "-", "-", 0, 0
 
         v1 = verts[ld.v1]
         v2 = verts[ld.v2]
         x1, y1, x2, y2 = float(v1.x), float(v1.y), float(v2.x), float(v2.y)
-        if abs(x2 - x1) < 1e-6 and abs(y2 - y1) < 1e-6:
+        dx, dy = x2 - x1, y2 - y1
+        wlen = math.hypot(dx, dy)
+        if wlen < 1e-4:
             continue
-        is_ns = abs(x2 - x1) < abs(y2 - y1)
-        idx = len(lines)
+        is_ns = abs(dx) < abs(dy)
         lines.append({
-            "x1": x1, "y1": y1, "x2": x2, "y2": y2,
-            "dx": x2 - x1, "dy": y2 - y1,
+            "x1": x1, "y1": y1, "dx": dx, "dy": dy, "len": wlen,
             "two_sided": two_sided,
             "f_sid": f_sid, "b_sid": b_sid,
             "kind": ld.kind,
             "special": ld.special,
             "key_color": ld.key_color,
             "is_ns": is_ns,
+            "f_mid": fs.middle_tex, "f_up": fs.upper_tex, "f_lo": fs.lower_tex,
+            "f_xoff": fs.x_offset, "f_yoff": fs.y_offset,
+            "b_mid": b_mid, "b_up": b_up, "b_lo": b_lo,
+            "b_xoff": b_xoff, "b_yoff": b_yoff,
         })
-        bx0 = int(min(x1, x2)) >> shift
-        bx1 = int(max(x1, x2)) >> shift
-        by0 = int(min(y1, y2)) >> shift
-        by1 = int(max(y1, y2)) >> shift
-        for bx in range(bx0, bx1 + 1):
-            for by in range(by0, by1 + 1):
-                buckets.setdefault((bx, by), []).append(idx)
-    return lines, buckets
+    return lines
 
 
 def _shade_rgb(rgb: tuple[int, int, int], light: int, dist: float, is_ns: bool = False) -> tuple[int, int, int]:
@@ -332,6 +334,22 @@ def _shade_rgb(rgb: tuple[int, int, int], light: int, dist: float, is_ns: bool =
         int(fog_r + (rgb[0] - fog_r) * t),
         int(fog_g + (rgb[1] - fog_g) * t),
         int(fog_b + (rgb[2] - fog_b) * t),
+    )
+
+
+def _cmap_index(light: int, dist: float, is_ns: bool = False) -> int:
+    idx = int((255 - light) / 8.0 + dist / 145.0 + (2 if is_ns else 0))
+    return 0 if idx < 0 else (31 if idx > 31 else idx)
+
+
+def _tint_rgb(rgb: tuple[int, int, int], tint_hex: str) -> tuple[int, int, int]:
+    if not tint_hex:
+        return rgb
+    tr, tg, tb = _hex_rgb(tint_hex)
+    return (
+        (rgb[0] * (160 + tr)) // 415,
+        (rgb[1] * (160 + tg)) // 415,
+        (rgb[2] * (160 + tb)) // 415,
     )
 
 
@@ -350,13 +368,20 @@ def render_fps_rgb(
     cam: FpsCamera,
     width: int = 320,
     height: int = 200,
+    *,
+    assets: Any = None,
+    textured: bool = True,
 ) -> bytearray:
     """Render a 2.5D multi-tier portal raycast frame to packed RGB24 bytearray."""
     w = max(64, int(width))
     h = max(48, int(height))
+    stride = w * 3
     buf = bytearray(w * h * 3)
     secs = map_data.sectors
-    lines, _buckets = _build_line_cache(map_data)
+    lines = _build_line_cache(map_data)
+    use_tex = bool(textured and assets is not None and getattr(assets, "has_assets", False))
+    cmap_rgb = assets.colormap_rgb if use_tex else None
+    sky_tex = assets.get_sky(map_data.game) if use_tex else None
 
     rad = math.radians(cam.angle_deg)
     fwd_x, fwd_y = math.cos(rad), math.sin(rad)
@@ -366,51 +391,139 @@ def render_fps_rgb(
     horizon = h * 0.5 + cam.pitch * h
 
     cur_fl, cur_cl, cur_role, cur_sid = _find_sector_floor_ceil(map_data, cam.x, cam.y)
-    cur_theme = secs[cur_sid].theme_name if 0 <= cur_sid < len(secs) else map_data.theme
-    cur_light = secs[cur_sid].light if 0 <= cur_sid < len(secs) else 160
+    cur_sec = secs[cur_sid] if 0 <= cur_sid < len(secs) else None
+    cur_theme = cur_sec.theme_name if cur_sec else map_data.theme
+    cur_light = cur_sec.light if cur_sec else 160
+    cur_tint = getattr(cur_sec, "light_color", "") if cur_sec else ""
+    ceil_is_sky = bool(cur_sec and cur_sec.ceil_tex == SKY_FLAT)
 
     # Pre-fill sky/ceiling and floor backdrop per row
-    ceil_is_sky = (0 <= cur_sid < len(secs) and secs[cur_sid].ceil_tex == SKY_FLAT)
     ceil_base = _sector_palette_color(cur_role, cur_theme, is_floor=False)
     floor_base = _sector_palette_color(cur_role, cur_theme, is_floor=True)
-    for y in range(h):
-        if y < horizon:
-            if ceil_is_sky:
-                rgb = _sky_color(cur_theme, y / max(1.0, horizon))
-            else:
-                dist = (max(16.0, cur_cl - cam.z) * focal) / max(1.0, horizon - y)
-                rgb = _shade_rgb(ceil_base, cur_light, dist)
+    cur_fl_flat = assets.get_flat(cur_sec.floor_tex) if (use_tex and cur_sec) else None
+    cur_cl_flat = assets.get_flat(cur_sec.ceil_tex) if (use_tex and cur_sec and not ceil_is_sky) else None
+
+    def _draw_sky_col(col: int, y0: int, y1: int) -> None:
+        if y1 < y0 or col < 0 or col >= w:
+            return
+        cy0 = 0 if y0 < 0 else y0
+        cy1 = h - 1 if y1 >= h else y1
+        if sky_tex is not None:
+            sw, sh, scols = sky_tex
+            col_ang = (cam.angle_deg - math.degrees(math.atan2(col - w * 0.5, focal))) % 360.0
+            sx = int((col_ang / 90.0) * sw) % sw
+            scol = scols[sx]
+            pal = assets.palette
+            idx = cy0 * stride + col * 3
+            h_den = max(1.0, h * 0.65)
+            for y in range(cy0, cy1 + 1):
+                sy = int((y / h_den) * sh) % sh
+                pi = scol[sy]
+                r, g, b = pal[pi] if pi >= 0 else (28, 36, 54)
+                buf[idx] = r
+                buf[idx + 1] = g
+                buf[idx + 2] = b
+                idx += stride
         else:
-            dist = (max(16.0, cam.z - cur_fl) * focal) / max(1.0, y - horizon)
-            rgb = _shade_rgb(floor_base, cur_light, dist)
-        r, g, b = rgb
-        row_start = y * w * 3
-        row = bytes((r, g, b)) * w
-        buf[row_start : row_start + w * 3] = row
+            idx = cy0 * stride + col * 3
+            h_den = max(1.0, horizon)
+            for y in range(cy0, cy1 + 1):
+                r, g, b = _sky_color(cur_theme, y / h_den)
+                buf[idx] = r
+                buf[idx + 1] = g
+                buf[idx + 2] = b
+                idx += stride
+
+    # Fast initial backdrop (flat gradient or textured rows of player's current sector)
+    if use_tex and (cur_fl_flat is not None or cur_cl_flat is not None or sky_tex is not None):
+        ray_lx = fwd_x - right_x * half_fov_tan
+        ray_ly = fwd_y - right_y * half_fov_tan
+        ray_rx = fwd_x + right_x * half_fov_tan
+        ray_ry = fwd_y + right_y * half_fov_tan
+        step_dx = (ray_rx - ray_lx) / w
+        step_dy = (ray_ry - ray_ly) / w
+        pal = assets.palette
+        for y in range(h):
+            row_start = y * stride
+            if y < horizon:
+                if ceil_is_sky:
+                    if sky_tex is not None:
+                        continue  # Filled per-column right after
+                    r, g, b = _sky_color(cur_theme, y / max(1.0, horizon))
+                    buf[row_start : row_start + stride] = bytes((r, g, b)) * w
+                elif cur_cl_flat is not None:
+                    row_dist = (max(8.0, cur_cl - cam.z) * focal) / max(0.5, horizon - y)
+                    row_lut = cmap_rgb[_cmap_index(cur_light, row_dist)]
+                    fx = cam.x + row_dist * ray_lx
+                    fy = cam.y + row_dist * ray_ly
+                    fx_s = row_dist * step_dx
+                    fy_s = row_dist * step_dy
+                    idx = row_start
+                    for _x in range(w):
+                        ci = cur_cl_flat[((int(fy) & 63) << 6) | (int(fx) & 63)]
+                        r, g, b = row_lut[ci]
+                        buf[idx] = r
+                        buf[idx + 1] = g
+                        buf[idx + 2] = b
+                        idx += 3
+                        fx += fx_s
+                        fy += fy_s
+                else:
+                    dist = (max(16.0, cur_cl - cam.z) * focal) / max(1.0, horizon - y)
+                    r, g, b = _shade_rgb(ceil_base, cur_light, dist)
+                    buf[row_start : row_start + stride] = bytes((r, g, b)) * w
+            else:
+                if cur_fl_flat is not None:
+                    row_dist = (max(8.0, cam.z - cur_fl) * focal) / max(0.5, y - horizon)
+                    row_lut = cmap_rgb[_cmap_index(cur_light, row_dist)]
+                    fx = cam.x + row_dist * ray_lx
+                    fy = cam.y + row_dist * ray_ly
+                    fx_s = row_dist * step_dx
+                    fy_s = row_dist * step_dy
+                    idx = row_start
+                    for _x in range(w):
+                        ci = cur_fl_flat[((int(fy) & 63) << 6) | (int(fx) & 63)]
+                        r, g, b = row_lut[ci]
+                        buf[idx] = r
+                        buf[idx + 1] = g
+                        buf[idx + 2] = b
+                        idx += 3
+                        fx += fx_s
+                        fy += fy_s
+                else:
+                    dist = (max(16.0, cam.z - cur_fl) * focal) / max(1.0, y - horizon)
+                    r, g, b = _shade_rgb(floor_base, cur_light, dist)
+                    buf[row_start : row_start + stride] = bytes((r, g, b)) * w
+        if ceil_is_sky and sky_tex is not None:
+            hy_max = max(0, min(h - 1, int(horizon)))
+            for col in range(w):
+                _draw_sky_col(col, 0, hy_max)
+    else:
+        for y in range(h):
+            if y < horizon:
+                if ceil_is_sky:
+                    rgb = _sky_color(cur_theme, y / max(1.0, horizon))
+                else:
+                    dist = (max(16.0, cur_cl - cam.z) * focal) / max(1.0, horizon - y)
+                    rgb = _shade_rgb(ceil_base, cur_light, dist)
+            else:
+                dist = (max(16.0, cam.z - cur_fl) * focal) / max(1.0, y - horizon)
+                rgb = _shade_rgb(floor_base, cur_light, dist)
+            r, g, b = rgb
+            row_start = y * stride
+            buf[row_start : row_start + stride] = bytes((r, g, b)) * w
 
     z_buffer = [1e9] * w
-    # Pre-cache static wall colors per line
-    line_tuples = [
-        (
-            ln["x1"], ln["y1"], ln["dx"], ln["dy"],
-            ln["two_sided"], ln["f_sid"], ln["b_sid"],
-            ln["kind"], ln["special"], ln["key_color"], ln["is_ns"],
-        )
-        for ln in lines
-    ]
-
-    # Collect per-column intersections across all playable lines (fast for <= ~2500 lines at 320px!)
-    # Project line endpoints to camera space for vectorized span rasterization (10-30x faster than per-ray loops!)
     y_top_clip = [0] * w
     y_bot_clip = [h - 1] * w
     col_occluders: list[list[tuple[float, int, int]]] = [[] for _ in range(w)]
-    translucent_spans: list[tuple[float, int, int, int, tuple[int, int, int]]] = []  # (dist, sx, y0, y1, rgb)
+    translucent_spans: list[tuple[float, int, int, int, tuple[int, int, int]]] = []
 
-    # Sort portals front-to-back by nearest camera-space Z
-    proj_lines: list[tuple[float, float, float, float, float, tuple]] = []
+    # Project line endpoints to camera space with perspective-correct U coordinates
+    proj_lines: list[tuple[float, float, float, float, float, float, float, float, dict[str, Any]]] = []
     near_z = 4.0
-    for lt in line_tuples:
-        x1, y1, dx, dy = lt[0], lt[1], lt[2], lt[3]
+    for ln in lines:
+        x1, y1, dx, dy, wlen = ln["x1"], ln["y1"], ln["dx"], ln["dy"], ln["len"]
         x2, y2 = x1 + dx, y1 + dy
         rx1, ry1 = x1 - cam.x, y1 - cam.y
         rx2, ry2 = x2 - cam.x, y2 - cam.y
@@ -420,14 +533,16 @@ def render_fps_rgb(
             continue
         cx1 = rx1 * right_x + ry1 * right_y
         cx2 = rx2 * right_x + ry2 * right_y
-        # Clip against near plane
+        u1, u2 = 0.0, wlen
         if cz1 < near_z:
             t = (near_z - cz1) / (cz2 - cz1)
             cx1 = cx1 + (cx2 - cx1) * t
+            u1 = u1 + (u2 - u1) * t
             cz1 = near_z
         elif cz2 < near_z:
             t = (near_z - cz2) / (cz1 - cz2)
             cx2 = cx2 + (cx1 - cx2) * t
+            u2 = u2 + (u1 - u2) * t
             cz2 = near_z
 
         sx1 = w * 0.5 + (cx1 / cz1) * focal
@@ -435,25 +550,20 @@ def render_fps_rgb(
         if sx1 > sx2:
             sx1, sx2 = sx2, sx1
             cz1, cz2 = cz2, cz1
-            # Flip side indicator so front sector always faces viewer
-            flipped = True
-        else:
-            flipped = False
+            u1, u2 = u2, u1
         if sx2 < 0 or sx1 >= w:
             continue
-        mid_z = (cz1 + cz2) * 0.5
-        proj_lines.append((min(cz1, cz2), mid_z, sx1, sx2, cz1, (cz2, flipped, lt)))
+        proj_lines.append((min(cz1, cz2), (cz1 + cz2) * 0.5, sx1, sx2, cz1, cz2, u1, u2, ln))
 
     proj_lines.sort(key=lambda it: (it[0], it[1]))
 
     def _fill_col(col: int, y0: int, y1: int, rgb: tuple[int, int, int], alpha: float = 1.0) -> None:
         if y1 < y0 or col < 0 or col >= w:
             return
-        cy0 = max(0, y0)
-        cy1 = min(h - 1, y1)
+        cy0 = 0 if y0 < 0 else y0
+        cy1 = h - 1 if y1 >= h else y1
         r, g, b = rgb
         if alpha >= 0.999:
-            stride = w * 3
             idx = cy0 * stride + col * 3
             for _y in range(cy0, cy1 + 1):
                 buf[idx] = r
@@ -462,7 +572,6 @@ def render_fps_rgb(
                 idx += stride
         else:
             inv = 1.0 - alpha
-            stride = w * 3
             idx = cy0 * stride + col * 3
             for _y in range(cy0, cy1 + 1):
                 buf[idx] = int(buf[idx] * inv + r * alpha)
@@ -470,11 +579,131 @@ def render_fps_rgb(
                 buf[idx + 2] = int(buf[idx + 2] * inv + b * alpha)
                 idx += stride
 
-    for _minz, _midz, sx1, sx2, cz1, extra in proj_lines:
-        cz2, _flipped, lt = extra
-        _x1, _y1, _dx, _dy, two_sided, f_sid, b_sid, kind, special, key_col, is_ns = lt
-        f_sec = secs[f_sid]
-        b_sec = secs[b_sid] if two_sided and 0 <= b_sid < len(secs) else None
+    def _fill_tex_wall(
+        col: int,
+        wy0: int,
+        wy1: int,
+        yt_full: int,
+        yb_full: int,
+        tex: tuple[int, int, list[list[int]]],
+        u_world: float,
+        xoff: int,
+        yoff: int,
+        z: float,
+        light: int,
+        is_ns: bool,
+        tint_hex: str,
+        world_top_z: float,
+        world_bot_z: float,
+    ) -> None:
+        cy0 = 0 if wy0 < 0 else wy0
+        cy1 = h - 1 if wy1 >= h else wy1
+        if cy1 < cy0:
+            return
+        tw, th, tcols = tex
+        tx = int(u_world + xoff) % tw
+        tcol = tcols[tx]
+        lut = cmap_rgb[_cmap_index(light, z, is_ns)]
+        span_px = max(1.0, float(yb_full - yt_full))
+        span_z = max(1.0, float(world_top_z - world_bot_z))
+        z_per_px = span_z / span_px
+        idx = cy0 * stride + col * 3
+        if tint_hex:
+            tr, tg, tb = _hex_rgb(tint_hex)
+            rm = 160 + tr
+            gm = 160 + tg
+            bm = 160 + tb
+            for y in range(cy0, cy1 + 1):
+                v_world = (y - yt_full) * z_per_px + yoff
+                pi = tcol[int(v_world) % th]
+                if pi >= 0:
+                    r, g, b = lut[pi]
+                    buf[idx] = (r * rm) // 415
+                    buf[idx + 1] = (g * gm) // 415
+                    buf[idx + 2] = (b * bm) // 415
+                idx += stride
+        else:
+            for y in range(cy0, cy1 + 1):
+                v_world = (y - yt_full) * z_per_px + yoff
+                pi = tcol[int(v_world) % th]
+                if pi >= 0:
+                    r, g, b = lut[pi]
+                    buf[idx] = r
+                    buf[idx + 1] = g
+                    buf[idx + 2] = b
+                idx += stride
+
+    def _fill_flat_span(
+        col: int,
+        y0: int,
+        y1: int,
+        plane_z: float,
+        flat_bytes: bytes | None,
+        fallback_rgb: tuple[int, int, int],
+        light: int,
+        col_dir_x: float,
+        col_dir_y: float,
+        tint_hex: str,
+    ) -> None:
+        if y1 < y0:
+            return
+        cy0 = 0 if y0 < 0 else y0
+        cy1 = h - 1 if y1 >= h else y1
+        if cy1 < cy0:
+            return
+        if flat_bytes is None or cmap_rgb is None:
+            _fill_col(col, cy0, cy1, fallback_rgb)
+            return
+        dz = plane_z - cam.z
+        abs_dz = abs(dz)
+        if abs_dz < 0.5:
+            _fill_col(col, cy0, cy1, fallback_rgb)
+            return
+        idx = cy0 * stride + col * 3
+        if tint_hex:
+            tr, tg, tb = _hex_rgb(tint_hex)
+            rm, gm, bm = 160 + tr, 160 + tg, 160 + tb
+            for y in range(cy0, cy1 + 1):
+                denom = abs(y - horizon)
+                dist = (abs_dz * focal) / (denom if denom > 0.5 else 0.5)
+                wx = cam.x + col_dir_x * dist
+                wy = cam.y + col_dir_y * dist
+                pi = flat_bytes[((int(wy) & 63) << 6) | (int(wx) & 63)]
+                r, g, b = cmap_rgb[_cmap_index(light, dist)][pi]
+                buf[idx] = (r * rm) // 415
+                buf[idx + 1] = (g * gm) // 415
+                buf[idx + 2] = (b * bm) // 415
+                idx += stride
+        else:
+            for y in range(cy0, cy1 + 1):
+                denom = abs(y - horizon)
+                dist = (abs_dz * focal) / (denom if denom > 0.5 else 0.5)
+                wx = cam.x + col_dir_x * dist
+                wy = cam.y + col_dir_y * dist
+                pi = flat_bytes[((int(wy) & 63) << 6) | (int(wx) & 63)]
+                r, g, b = cmap_rgb[_cmap_index(light, dist)][pi]
+                buf[idx] = r
+                buf[idx + 1] = g
+                buf[idx + 2] = b
+                idx += stride
+
+    # Pre-cache per-column ray direction vectors for perspective flat mapping
+    col_dirs: list[tuple[float, float]] = [
+        (
+            fwd_x + right_x * ((col - w * 0.5) / focal),
+            fwd_y + right_y * ((col - w * 0.5) / focal),
+        )
+        for col in range(w)
+    ]
+
+    for _minz, _midz, sx1, sx2, cz1, cz2, u1, u2, ln in proj_lines:
+        two_sided = ln["two_sided"]
+        f_sec = secs[ln["f_sid"]]
+        b_sec = secs[ln["b_sid"]] if two_sided and 0 <= ln["b_sid"] < len(secs) else None
+        kind = ln["kind"]
+        special = ln["special"]
+        key_col = ln["key_color"]
+        is_ns = ln["is_ns"]
 
         span_x = sx2 - sx1
         if span_x < 0.25:
@@ -483,12 +712,18 @@ def render_fps_rgb(
         col1 = min(w - 1, int(math.ceil(sx2)))
         inv_z1 = 1.0 / cz1
         inv_z2 = 1.0 / cz2
+        u1_z = u1 * inv_z1
+        u2_z = u2 * inv_z2
 
         if not two_sided or b_sec is None:
             base_w = _wall_color(kind, f_sec.theme_name, key_col, is_upper=False)
+            w_tex = assets.get_wall_texture(ln["f_mid"]) if use_tex else None
+            fl_flat = assets.get_flat(f_sec.floor_tex) if use_tex else None
+            cl_flat = assets.get_flat(f_sec.ceil_tex) if (use_tex and f_sec.ceil_tex != SKY_FLAT) else None
             fl = f_sec.floor_h
             cl = f_sec.ceil_h
             lt_lvl = f_sec.light
+            tint = getattr(f_sec, "light_color", "")
             sky_top = f_sec.ceil_tex == SKY_FLAT
             fl_col = _sector_palette_color(f_sec.role, f_sec.theme_name, True, f_sec.special)
             cl_col = _sector_palette_color(f_sec.role, f_sec.theme_name, False, f_sec.special)
@@ -504,44 +739,58 @@ def render_fps_rgb(
                 yb = int(horizon - (fl - cam.z) * focal * inv_z)
                 tc = y_top_clip[col]
                 bc = y_bot_clip[col]
-                # Draw floor & ceiling behind clipped wall region
+                cdx, cdy = col_dirs[col]
                 if yt > tc:
-                    cc = _sky_color(f_sec.theme_name, 0.35) if sky_top else _shade_rgb(cl_col, lt_lvl, z * 1.15)
-                    _fill_col(col, tc, min(bc, yt - 1), cc)
+                    if sky_top:
+                        _draw_sky_col(col, tc, min(bc, yt - 1))
+                    else:
+                        _fill_flat_span(col, tc, min(bc, yt - 1), cl, cl_flat, _shade_rgb(cl_col, lt_lvl, z * 1.15), lt_lvl, cdx, cdy, tint)
                 if yb < bc:
-                    fc = _shade_rgb(fl_col, lt_lvl, z * 1.15)
-                    _fill_col(col, max(tc, yb + 1), bc, fc)
+                    _fill_flat_span(col, max(tc, yb + 1), bc, fl, fl_flat, _shade_rgb(fl_col, lt_lvl, z * 1.15), lt_lvl, cdx, cdy, tint)
                 wy0 = max(tc, yt)
                 wy1 = min(bc, yb)
                 if wy1 >= wy0:
-                    wcol = _shade_rgb(base_w, lt_lvl, z, is_ns=is_ns)
-                    _fill_col(col, wy0, wy1, wcol)
-                    if wy1 - wy0 >= 4:
-                        trim = (max(8, wcol[0] // 2), max(8, wcol[1] // 2), max(10, wcol[2] // 2))
-                        _fill_col(col, wy0, wy0, trim)
-                        _fill_col(col, wy1, wy1, trim)
+                    if w_tex is not None:
+                        uw = (u1_z + (u2_z - u1_z) * t) * z
+                        _fill_tex_wall(col, wy0, wy1, yt, yb, w_tex, uw, ln["f_xoff"], ln["f_yoff"], z, lt_lvl, is_ns, tint, cl, fl)
+                    else:
+                        wcol = _tint_rgb(_shade_rgb(base_w, lt_lvl, z, is_ns=is_ns), tint)
+                        _fill_col(col, wy0, wy1, wcol)
+                        if wy1 - wy0 >= 4:
+                            trim = (max(8, wcol[0] // 2), max(8, wcol[1] // 2), max(10, wcol[2] // 2))
+                            _fill_col(col, wy0, wy0, trim)
+                            _fill_col(col, wy1, wy1, trim)
                 y_top_clip[col] = bc + 1
                 y_bot_clip[col] = tc - 1
                 z_buffer[col] = z
         else:
-            # Determine viewer-facing vs far sector from which sector has higher/lower openings
-            # Check dot product of normal against camera vector for exact front/back orientation
-            vx_c = cam.x - _x1
-            vy_c = cam.y - _y1
-            cross = _dx * vy_c - _dy * vx_c
+            vx_c = cam.x - ln["x1"]
+            vy_c = cam.y - ln["y1"]
+            cross = ln["dx"] * vy_c - ln["dy"] * vx_c
             if cross <= 0:
                 near_s, far_s = f_sec, b_sec
+                n_up, n_lo, n_mid, n_xoff, n_yoff = ln["f_up"], ln["f_lo"], ln["f_mid"], ln["f_xoff"], ln["f_yoff"]
+                far_up = ln["b_up"]
             else:
                 near_s, far_s = b_sec, f_sec
+                n_up, n_lo, n_mid, n_xoff, n_yoff = ln["b_up"], ln["b_lo"], ln["b_mid"], ln["b_xoff"], ln["b_yoff"]
+                far_up = ln["f_up"]
 
             up_col = _wall_color(kind, near_s.theme_name, key_col, is_upper=True)
             lo_col = _wall_color(kind, near_s.theme_name, key_col, is_upper=False)
+            up_tex = assets.get_wall_texture(n_up) if use_tex else None
+            lo_tex = assets.get_wall_texture(n_lo) if use_tex else None
+            mid_tex = assets.get_wall_texture(n_mid) if use_tex else None
+            door_tex = up_tex or mid_tex or (assets.get_wall_texture(far_up) if use_tex else None)
+            fl_flat = assets.get_flat(near_s.floor_tex) if use_tex else None
+            cl_flat = assets.get_flat(near_s.ceil_tex) if (use_tex and near_s.ceil_tex != SKY_FLAT) else None
             both_sky = (near_s.ceil_tex == SKY_FLAT and far_s.ceil_tex == SKY_FLAT)
             is_trans = (special == SPECIAL_BOOM_TRANSLUCENT or kind == "window_translucent")
             open_fl = max(near_s.floor_h, far_s.floor_h)
             open_cl = min(near_s.ceil_h, far_s.ceil_h)
             is_closed_door = (far_s.role == "door" or near_s.role == "door") and (far_s.ceil_h <= far_s.floor_h or near_s.ceil_h <= near_s.floor_h)
             lt_lvl = max(near_s.light, far_s.light)
+            tint = getattr(near_s, "light_color", "")
             fl_col = _sector_palette_color(near_s.role, near_s.theme_name, True, near_s.special)
             cl_col = _sector_palette_color(near_s.role, near_s.theme_name, False, near_s.special)
 
@@ -560,34 +809,44 @@ def render_fps_rgb(
                 yb_near = int(horizon - (near_s.floor_h - cam.z) * focal * inv_z)
                 yt_open = int(horizon - (open_cl - cam.z) * focal * inv_z)
                 yb_open = int(horizon - (open_fl - cam.z) * focal * inv_z)
+                cdx, cdy = col_dirs[col]
 
-                # Fill near-sector ceiling/floor outside portal
                 if yt_near > tc:
-                    cc = _sky_color(near_s.theme_name, 0.35) if near_s.ceil_tex == SKY_FLAT else _shade_rgb(cl_col, near_s.light, z * 1.15)
-                    _fill_col(col, tc, min(bc, yt_near - 1), cc)
+                    if near_s.ceil_tex == SKY_FLAT:
+                        _draw_sky_col(col, tc, min(bc, yt_near - 1))
+                    else:
+                        _fill_flat_span(col, tc, min(bc, yt_near - 1), near_s.ceil_h, cl_flat, _shade_rgb(cl_col, near_s.light, z * 1.15), near_s.light, cdx, cdy, tint)
                     tc = max(tc, yt_near)
                 if yb_near < bc:
-                    fc = _shade_rgb(fl_col, near_s.light, z * 1.15)
-                    _fill_col(col, max(tc, yb_near + 1), bc, fc)
+                    _fill_flat_span(col, max(tc, yb_near + 1), bc, near_s.floor_h, fl_flat, _shade_rgb(fl_col, near_s.light, z * 1.15), near_s.light, cdx, cdy, tint)
                     bc = min(bc, yb_near)
 
+                uw = (u1_z + (u2_z - u1_z) * t) * z
                 if is_closed_door:
-                    _fill_col(col, tc, bc, _shade_rgb(up_col, lt_lvl, z, is_ns=is_ns))
+                    if door_tex is not None:
+                        _fill_tex_wall(col, tc, bc, yt_near, yb_near, door_tex, uw, n_xoff, n_yoff, z, lt_lvl, is_ns, tint, near_s.ceil_h, near_s.floor_h)
+                    else:
+                        _fill_col(col, tc, bc, _tint_rgb(_shade_rgb(up_col, lt_lvl, z, is_ns=is_ns), tint))
                     y_top_clip[col] = bc + 1
                     y_bot_clip[col] = tc - 1
                     z_buffer[col] = z
                     continue
 
-                # Upper step riser
                 if not both_sky and yt_open > tc:
                     uy1 = min(bc, yt_open)
-                    _fill_col(col, tc, uy1, _shade_rgb(up_col, lt_lvl, z, is_ns=is_ns))
+                    if up_tex is not None:
+                        _fill_tex_wall(col, tc, uy1, yt_near, yt_open, up_tex, uw, n_xoff, n_yoff, z, lt_lvl, is_ns, tint, near_s.ceil_h, open_cl)
+                    else:
+                        _fill_col(col, tc, uy1, _tint_rgb(_shade_rgb(up_col, lt_lvl, z, is_ns=is_ns), tint))
                     col_occluders[col].append((z, tc, uy1))
                     tc = max(tc, uy1 + 1)
-                # Lower step riser
+
                 if yb_open < bc:
                     ly0 = max(tc, yb_open)
-                    _fill_col(col, ly0, bc, _shade_rgb(lo_col, lt_lvl, z, is_ns=is_ns))
+                    if lo_tex is not None:
+                        _fill_tex_wall(col, ly0, bc, yb_open, yb_near, lo_tex, uw, n_xoff, n_yoff, z, lt_lvl, is_ns, tint, open_fl, near_s.floor_h)
+                    else:
+                        _fill_col(col, ly0, bc, _tint_rgb(_shade_rgb(lo_col, lt_lvl, z, is_ns=is_ns), tint))
                     col_occluders[col].append((z, ly0, bc))
                     bc = min(bc, ly0 - 1)
 
@@ -602,9 +861,9 @@ def render_fps_rgb(
                     y_top_clip[col] = tc
                     y_bot_clip[col] = bc
 
-    # Draw z-buffered billboarded Things (skipping Player 1 Start & off-map voodoo dolls)
+    # Draw z-buffered billboarded Things (real Doom sprites when assets available!)
     bx0, by0, bx1, by1 = map_data.bounds
-    sprites: list[tuple[float, float, float, float, tuple[int, int, int], str, float, float]] = []
+    sprites: list[tuple[float, float, float, float, tuple[int, int, int], str, float, float, int]] = []
     for th in map_data.things:
         if th.type_id in (1, 2, 3, 4, 11, 14):
             continue
@@ -622,60 +881,97 @@ def render_fps_rgb(
         tdef = get_thing_def(th.type_id)
         if tdef is None:
             continue
-        sprites.append((cz, sx, float(tdef.radius), float(tdef.height), _hex_rgb(tdef.color), tdef.category, float(th.x), float(th.y)))
+        sprites.append((cz, sx, float(tdef.radius), float(tdef.height), _hex_rgb(tdef.color), tdef.category, float(th.x), float(th.y), int(th.type_id)))
 
     sprites.sort(key=lambda s: -s[0])
-    for cz, sx, rad_w, h_w, rgb, cat, tx_w, ty_w in sprites:
+    for cz, sx, rad_w, h_w, rgb, cat, tx_w, ty_w, type_id in sprites:
         inv_z = 1.0 / cz
-        s_fl, _s_cl, _sr, _ss = _find_sector_floor_ceil(map_data, tx_w, ty_w)
-        spr_h = max(3.0, h_w * focal * inv_z)
-        spr_w = max(2.0, rad_w * 1.45 * focal * inv_z)
+        s_fl, _s_cl, _sr, s_sid = _find_sector_floor_ceil(map_data, tx_w, ty_w)
+        s_light = secs[s_sid].light if 0 <= s_sid < len(secs) else 192
+        spr_patch = assets.get_sprite(type_id) if use_tex else None
+
         y_bot = int(horizon - (s_fl - cam.z) * focal * inv_z)
-        y_top = int(y_bot - spr_h)
-        x0 = max(0, int(sx - spr_w * 0.5))
-        x1 = min(w - 1, int(sx + spr_w * 0.5))
-        shaded = _shade_rgb(rgb, 200, cz * 0.8)
-        outline = (max(10, shaded[0] // 2), max(10, shaded[1] // 2), max(12, shaded[2] // 2))
-        for col in range(x0, x1 + 1):
-            if cz >= z_buffer[col]:
-                continue
-            cy0 = max(0, y_top)
-            cy1 = min(h - 1, y_bot)
-            if cat == "key":
-                mid_y = (cy0 + cy1) // 2
-                half = max(1, (cy1 - cy0) // 2)
-                cy0, cy1 = max(0, mid_y - half // 2), min(h - 1, mid_y + half // 2)
-            # Clip against closer opaque portal risers in this column
-            for oz, oy0, oy1 in col_occluders[col]:
-                if oz >= cz:
+        if spr_patch is not None:
+            pw, ph, pcols = spr_patch
+            spr_h = max(4.0, float(ph) * focal * inv_z)
+            spr_w = max(3.0, float(pw) * focal * inv_z)
+            y_top = int(y_bot - spr_h)
+            x0 = max(0, int(sx - spr_w * 0.5))
+            x1 = min(w - 1, int(sx + spr_w * 0.5))
+            lut = cmap_rgb[_cmap_index(max(128, s_light), cz)]
+            s_left = sx - spr_w * 0.5
+            for col in range(x0, x1 + 1):
+                if cz >= z_buffer[col]:
                     continue
-                if oy0 <= cy0 <= oy1:
-                    cy0 = oy1 + 1
-                elif oy0 <= cy1 <= oy1:
-                    cy1 = oy0 - 1
-                if cy1 < cy0:
-                    break
-            if cy1 < cy0:
-                continue
-            edge = (col == x0 or col == x1) and cat != "key"
-            _fill_col(col, cy0, cy1, outline if edge else shaded)
+                cy0 = max(0, y_top)
+                cy1 = min(h - 1, y_bot)
+                for oz, oy0, oy1 in col_occluders[col]:
+                    if oz >= cz:
+                        continue
+                    if oy0 <= cy0 and oy1 >= cy0:
+                        cy0 = oy1 + 1
+                    elif oy0 <= cy1 and oy1 >= cy1:
+                        cy1 = oy0 - 1
+                    if cy0 > cy1:
+                        break
+                if cy0 > cy1:
+                    continue
+                p_u = int(((col - s_left) / max(1.0, spr_w)) * pw)
+                if p_u < 0 or p_u >= pw:
+                    continue
+                pcol = pcols[p_u]
+                idx = cy0 * stride + col * 3
+                for y in range(cy0, cy1 + 1):
+                    p_v = int(((y - y_top) / max(1.0, spr_h)) * ph)
+                    if 0 <= p_v < ph:
+                        pi = pcol[p_v]
+                        if pi >= 0:
+                            r, g, b = lut[pi]
+                            buf[idx] = r
+                            buf[idx + 1] = g
+                            buf[idx + 2] = b
+                    idx += stride
+        else:
+            spr_h = max(3.0, h_w * focal * inv_z)
+            spr_w = max(2.0, rad_w * 1.45 * focal * inv_z)
+            y_top = int(y_bot - spr_h)
+            x0 = max(0, int(sx - spr_w * 0.5))
+            x1 = min(w - 1, int(sx + spr_w * 0.5))
+            shaded = _shade_rgb(rgb, 200, cz * 0.8)
+            outline = (max(10, shaded[0] // 2), max(10, shaded[1] // 2), max(12, shaded[2] // 2))
+            for col in range(x0, x1 + 1):
+                if cz >= z_buffer[col]:
+                    continue
+                cy0 = max(0, y_top)
+                cy1 = min(h - 1, y_bot)
+                if cat == "key":
+                    mid_y = (cy0 + cy1) // 2
+                    half = max(1, (cy1 - cy0) // 2)
+                    cy0, cy1 = max(0, mid_y - half // 2), min(h - 1, mid_y + half // 2)
+                for oz, oy0, oy1 in col_occluders[col]:
+                    if oz >= cz:
+                        continue
+                    if oy0 <= cy0 and oy1 >= cy0:
+                        cy0 = oy1 + 1
+                    elif oy0 <= cy1 and oy1 >= cy1:
+                        cy1 = oy0 - 1
+                    if cy0 > cy1:
+                        break
+                if cy0 > cy1:
+                    continue
+                if col == x0 or col == x1:
+                    _fill_col(col, cy0, cy1, outline)
+                else:
+                    _fill_col(col, cy0, cy1, shaded)
+                    if cy1 - cy0 >= 4:
+                        _fill_col(col, cy0, cy0, outline)
+                        _fill_col(col, cy1, cy1, outline)
 
-    # Composite Boom 260 translucent tinted window spans last (back-to-front)
+    # Blend translucent Boom 260 glass windows back-to-front
     translucent_spans.sort(key=lambda sp: -sp[0])
-    for z, col, y0, y1, rgb in translucent_spans:
-        if z < z_buffer[col]:
-            _fill_col(col, y0, y1, rgb, alpha=0.45)
-
-    # Subtle center crosshair
-    cx_p = w // 2
-    cy_p = h // 2
-    for d in (-4, -3, -2, 2, 3, 4):
-        if 0 <= cx_p + d < w:
-            idx = (cy_p * w + cx_p + d) * 3
-            buf[idx] = 240; buf[idx + 1] = 232; buf[idx + 2] = 180
-        if 0 <= cy_p + d < h:
-            idx = ((cy_p + d) * w + cx_p) * 3
-            buf[idx] = 240; buf[idx + 1] = 232; buf[idx + 2] = 180
+    for tz, col, ty0, ty1, rgb in translucent_spans:
+        if tz < z_buffer[col]:
+            _fill_col(col, ty0, ty1, rgb, alpha=0.38)
 
     return buf
 
@@ -685,9 +981,12 @@ def render_fps_ppm(
     cam: FpsCamera,
     width: int = 320,
     height: int = 200,
+    *,
+    assets: Any = None,
+    textured: bool = True,
 ) -> bytes:
-    """Render FPS frame as binary P6 PPM bytes for zero-dependency tk.PhotoImage(data=...)."""
-    rgb = render_fps_rgb(map_data, cam, width=width, height=height)
+    """Render FPS frame as binary P6 PPM bytes suitable for native tk.PhotoImage(data=...)."""
+    rgb = render_fps_rgb(map_data, cam, width=width, height=height, assets=assets, textured=textured)
     header = f"P6\n{int(width)} {int(height)}\n255\n".encode("ascii")
     return header + bytes(rgb)
 
@@ -697,102 +996,98 @@ def draw_fps_canvas(
     map_data: MapData,
     cam: FpsCamera,
     *,
-    show_minimap: bool = True,
+    render_w: int = 320,
+    render_h: int = 190,
+    assets: Any = None,
+    textured: bool = True,
 ) -> None:
-    """Draw the FPS raycast preview, HUD bar, and corner minimap radar onto a Tkinter Canvas."""
-    cw = max(120, canvas.winfo_width())
-    ch = max(100, canvas.winfo_height())
+    """Render interactive FPS frame onto a Tkinter Canvas with crosshair, HUD strip, and radar minimap."""
+    cw = max(200, int(canvas.winfo_width() or 640))
+    ch = max(160, int(canvas.winfo_height() or 420))
     canvas.delete("all")
 
-    # Render crisp 320x200 frame and zoom up cleanly with PhotoImage (zero third-party deps)
-    rw, rh = 320, 200
-    ppm = render_fps_ppm(map_data, cam, width=rw, height=rh)
-    base_img = tk.PhotoImage(data=ppm)
-    zoom = max(1, min(cw // rw, ch // rh))
-    if zoom > 1:
-        img = base_img.zoom(zoom, zoom)
-        # Keep ref to avoid GC
-        canvas._fps_photo_base = base_img  # type: ignore[attr-defined]
-    else:
-        img = base_img
+    ppm = render_fps_ppm(map_data, cam, width=render_w, height=render_h, assets=assets, textured=textured)
+    img = tk.PhotoImage(data=ppm)
+    zoom_x = max(1, cw // render_w)
+    zoom_y = max(1, ch // render_h)
+    z = max(1, min(zoom_x, zoom_y, 3))
+    if z > 1:
+        img = img.zoom(z, z)
     canvas._fps_photo = img  # type: ignore[attr-defined]
-    canvas.create_image(cw // 2, ch // 2, anchor="center", image=img)
+    canvas.create_image(cw // 2, ch // 2, image=img, anchor="center")
 
-    # Bottom HUD bar
-    canvas.create_rectangle(8, ch - 26, cw - 8, ch - 6, fill="#0e1118", outline="#2d3442")
-    hud = (
-        f"FPS 3D  ({int(cam.x)}, {int(cam.y)}, z={int(cam.z)})  "
-        f"Yaw {int(cam.angle_deg)}°  |  WASD/Arrows move · Q/E turn · Drag look · Wheel step"
+    cx, cy = cw // 2, ch // 2
+    canvas.create_line(cx - 8, cy, cx + 8, cy, fill="#f2b84b", width=1)
+    canvas.create_line(cx, cy - 8, cx, cy + 8, fill="#f2b84b", width=1)
+
+    _fl, _cl, role, _sid = _find_sector_floor_ceil(map_data, cam.x, cam.y)
+    is_tex = bool(textured and assets is not None and getattr(assets, "has_assets", False))
+    mode_tag = "TEX" if is_tex else "FLAT"
+    hud_txt = (
+        f"FPS [{mode_tag}]  ({int(cam.x)}, {int(cam.y)}, z={int(cam.z)})  "
+        f"Yaw {int(cam.angle_deg) % 360}°  [{role}]   "
+        "WASD/Arrows Move • Q/E Turn • Drag Look • T Tex/Flat"
     )
-    canvas.create_text(16, ch - 16, anchor="w", text=hud, fill="#d4dae6", font=("DejaVu Sans Mono", 8))
+    canvas.create_rectangle(0, ch - 24, cw, ch, fill="#0b0d12", outline="#2c3342")
+    canvas.create_text(10, ch - 12, text=hud_txt, anchor="w", fill="#edf1f7", font=("DejaVu Sans Mono", 8))
 
-    if show_minimap:
-        msz = 112
-        mx0, my0 = cw - msz - 12, 12
-        mx1, my1 = cw - 12, 12 + msz
-        canvas.create_rectangle(mx0, my0, mx1, my1, fill="#0b0e14", outline="#3a4559", width=1)
-        span = 1280.0
-        sc = (msz - 12) / (span * 2.0)
-        mcx = (mx0 + mx1) * 0.5
-        mcy = (my0 + my1) * 0.5
-        verts = map_data.vertices
-        sdefs = map_data.sidedefs
-        secs = map_data.sectors
-        for ld in map_data.linedefs:
-            f_role = secs[sdefs[ld.front_side].sector_id].role
-            if ld.back_side < 0:
-                if f_role == "boom_control":
-                    continue
-                col = "#cbd5e1"
-            else:
-                if f_role == "boom_control" and secs[sdefs[ld.back_side].sector_id].role == "boom_control":
-                    continue
-                col = "#364152"
-            a = verts[ld.v1]
-            b = verts[ld.v2]
-            if abs(a.x - cam.x) > span and abs(b.x - cam.x) > span:
-                continue
-            if abs(a.y - cam.y) > span and abs(b.y - cam.y) > span:
-                continue
-            ax = max(mx0 + 2, min(mx1 - 2, mcx + (a.x - cam.x) * sc))
-            ay = max(my0 + 2, min(my1 - 2, mcy - (a.y - cam.y) * sc))
-            bx = max(mx0 + 2, min(mx1 - 2, mcx + (b.x - cam.x) * sc))
-            by = max(my0 + 2, min(my1 - 2, mcy - (b.y - cam.y) * sc))
-            canvas.create_line(ax, ay, bx, by, fill=col)
-
-        # FOV cone
-        ang = math.radians(cam.angle_deg)
-        hf = math.radians(cam.fov_deg * 0.5)
-        for sign in (-1.0, 1.0):
-            ex = mcx + math.cos(ang + sign * hf) * 26.0
-            ey = mcy - math.sin(ang + sign * hf) * 26.0
-            canvas.create_line(mcx, mcy, ex, ey, fill="#ff5e3a", width=1)
-        canvas.create_oval(mcx - 3, mcy - 3, mcx + 3, mcy + 3, fill="#39ff14", outline="#0b0e14")
+    # Top-right corner minimap radar
+    rw = 112
+    rh = 112
+    rx0, ry0 = cw - rw - 10, 10
+    canvas.create_rectangle(rx0, ry0, rx0 + rw, ry0 + rh, fill="#0b0d12", outline="#3c465a", width=1)
+    rad_scale = 0.09
+    rcx, rcy = rx0 + rw * 0.5, ry0 + rh * 0.5
+    verts = map_data.vertices
+    secs = map_data.sectors
+    sdefs = map_data.sidedefs
+    for ld in map_data.linedefs:
+        if ld.back_side >= 0:
+            continue
+        if _is_control_role(secs[sdefs[ld.front_side].sector_id].role):
+            continue
+        v1, v2 = verts[ld.v1], verts[ld.v2]
+        x1 = rcx + (v1.x - cam.x) * rad_scale
+        y1 = rcy - (v1.y - cam.y) * rad_scale
+        x2 = rcx + (v2.x - cam.x) * rad_scale
+        y2 = rcy - (v2.y - cam.y) * rad_scale
+        if (rx0 <= x1 <= rx0 + rw or rx0 <= x2 <= rx0 + rw) and (ry0 <= y1 <= ry0 + rh or ry0 <= y2 <= ry0 + rh):
+            canvas.create_line(
+                max(rx0 + 1, min(rx0 + rw - 1, x1)),
+                max(ry0 + 1, min(ry0 + rh - 1, y1)),
+                max(rx0 + 1, min(rx0 + rw - 1, x2)),
+                max(ry0 + 1, min(ry0 + rh - 1, y2)),
+                fill="#7f8ea8",
+            )
+    ang = math.radians(cam.angle_deg)
+    hf = math.radians(cam.fov_deg * 0.5)
+    for da in (-hf, hf):
+        lx = rcx + math.cos(ang + da) * 24
+        ly = rcy - math.sin(ang + da) * 24
+        canvas.create_line(rcx, rcy, lx, ly, fill="#f2b84b")
+    canvas.create_oval(rcx - 3, rcy - 3, rcx + 3, rcy + 3, fill="#39ff14", outline="#000000")
 
 
 def render_fps_png(
     map_data: MapData,
     cam: FpsCamera,
-    path: str | Path,
+    out_path: str | Path,
     width: int = 960,
     height: int = 600,
+    *,
+    assets: Any = None,
+    textured: bool = True,
 ) -> Path:
-    """Render FPS preview image to PNG using Pillow (renders at 320x200 and nearest/bilinear upscales)."""
-    from PIL import Image, ImageDraw
-
-    rw, rh = min(480, max(160, width // 2)), min(300, max(100, height // 2))
-    rgb = render_fps_rgb(map_data, cam, width=rw, height=rh)
-    img = Image.frombytes("RGB", (rw, rh), bytes(rgb))
-    if (rw, rh) != (width, height):
-        img = img.resize((width, height), resample=Image.NEAREST)
-    draw = ImageDraw.Draw(img)
-    draw.rectangle([10, height - 30, width - 10, height - 8], fill=(14, 17, 24), outline=(58, 69, 89))
-    draw.text(
-        (20, height - 24),
-        f"DoomForge FPS Preview  |  {map_data.slot}  ({int(cam.x)}, {int(cam.y)}, z={int(cam.z)})  Yaw {int(cam.angle_deg)} deg  Format: {map_data.map_format.upper()}",
-        fill=(220, 226, 236),
-    )
-    dest = Path(path)
+    """Render a high-resolution FPS 3D preview PNG (uses Pillow if available, else PPM fallback)."""
+    rgb = render_fps_rgb(map_data, cam, width=width, height=height, assets=assets, textured=textured)
+    dest = Path(out_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    img.save(dest, "PNG")
+    try:
+        from PIL import Image
+
+        im = Image.frombytes("RGB", (int(width), int(height)), bytes(rgb))
+        im.save(dest, format="PNG")
+    except ImportError:
+        header = f"P6\n{int(width)} {int(height)}\n255\n".encode("ascii")
+        dest.write_bytes(header + bytes(rgb))
     return dest

@@ -249,7 +249,7 @@ def compile_linedefs(
             if getattr(geom, "enable_sound_blocking", False):
                 f_role = geom.sectors[f_sid].role
                 b_role = geom.sectors[b_sid].role
-                excluded = ("window", "trap_door", "lowering_wall", "trap_closet", "crusher", "remote_door", "remote_vault", "boom_control")
+                excluded = ("window", "trap_door", "lowering_wall", "trap_closet", "crusher", "remote_door", "remote_vault", "boom_control", "udmf_control")
                 if f_role not in excluded and b_role not in excluded:
                     conn_roles = ("corridor", "archway", "foyer", "stair", "door", "lift", "bar", "crusher_trig")
                     if (f_role in conn_roles) != (b_role in conn_roles):

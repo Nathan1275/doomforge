@@ -1882,6 +1882,159 @@ class TestWadGeneration(unittest.TestCase):
                 failures.append(f"WALK  {game}/{layout}/{size}/{fmt}/s{seed}: {wrep.summary()}")
         self.assertEqual(failures, [], "Stress sweep failures:\n" + "\n".join(failures))
 
+    def test_phase19_textured_fps_and_playtest_wad(self) -> None:
+        from pathlib import Path
+        from doomforge.fps_view import init_fps_camera, render_fps_rgb
+        from doomforge.launcher import build_playtest_wad
+        from doomforge.wad import read_wad_directory
+        from doomforge.wad_assets import get_cached_wad_assets
+
+        iwad = Path("/usr/share/games/doom/freedoom2.wad")
+        if not iwad.is_file():
+            self.skipTest("freedoom2.wad not installed.")
+        cfg = PRESETS["Boom Sci-Fi Complex"].copy()
+        gw = generate_wad(cfg)
+        md = gw.maps[0].map_data
+        assets = get_cached_wad_assets(iwad, game="doom2", extra_wad_bytes=gw.wad_bytes)
+        self.assertTrue(assets.has_assets)
+        self.assertIsNotNone(assets.get_wall_texture("STARTAN2"))
+        self.assertIsNotNone(assets.get_flat("FLOOR4_8"))
+        self.assertIsNotNone(assets.get_sprite(3001))  # Imp
+        self.assertIsNotNone(assets.get_sky("doom2"))
+
+        cam = init_fps_camera(md)
+        rgb_tex = render_fps_rgb(md, cam, width=160, height=100, assets=assets, textured=True)
+        rgb_flat = render_fps_rgb(md, cam, width=160, height=100, assets=assets, textured=False)
+        diff = sum(1 for a, b in zip(rgb_tex, rgb_flat) if a != b)
+        self.assertGreater(diff, 1000)
+
+        # Play-test WAD must relocate ONLY the last Thing 1 (preserving Boom voodoo dolls!)
+        rm = next(r for r in md.rooms if r.role not in ("start", "secret"))
+        pt_bytes = build_playtest_wad(gw.wad_bytes, 0, (rm.cx, rm.cy), 180.0, game="doom2", progress=0.8)
+        self.assertTrue(validate_wad(pt_bytes, game="doom2", map_format="boom").ok)
+        import struct
+        _id, lumps = read_wad_directory(pt_bytes)
+        things_raw = dict(lumps)["THINGS"]
+        p1s = [
+            struct.unpack_from("<hhhHH", things_raw, i)
+            for i in range(0, len(things_raw), 10)
+            if struct.unpack_from("<hhhHH", things_raw, i)[3] == 1
+        ]
+        self.assertGreaterEqual(len(p1s), 2)
+        self.assertEqual((p1s[-1][0], p1s[-1][1], p1s[-1][2]), (rm.cx, rm.cy, 180))
+
+    def test_phase20_skies_mdoom_dehacked_and_adaptive_midi(self) -> None:
+        from doomforge.packaging import generate_doom_midi, render_patch_to_rgb
+        from doomforge.wad import read_wad_directory
+
+        for game, expected_skies in (("doom2", ("RSKY1", "RSKY2", "RSKY3")), ("doom1", ("SKY1", "SKY2", "SKY3"))):
+            cfg = MapConfig(
+                game=game, size="small", theme="mixed", seed=4242, map_count=2,
+                bundle_title_graphics=True, bundle_skies=True, bundle_dehacked=True, bundle_music=True,
+                wad_title="Sky Forge",
+            )
+            gw = generate_wad(cfg)
+            self.assertTrue(validate_wad(gw.wad_bytes, game=game).ok)
+            _id, lumps = read_wad_directory(gw.wad_bytes)
+            lmap = dict(lumps)
+            for sn in expected_skies:
+                self.assertIn(sn, lmap)
+                w, h, _px = render_patch_to_rgb(lmap[sn])
+                self.assertEqual((w, h), (256, 128))
+            self.assertIn("M_DOOM", lmap)
+            self.assertIn("CREDIT", lmap)
+            self.assertIn("DEHACKED", lmap)
+            deh = lmap["DEHACKED"].decode("ascii")
+            self.assertIn("[STRINGS]", deh)
+            self.assertIn("HUSTR_1" if game == "doom2" else "HUSTR_E1M1", deh)
+
+        midis = {
+            st: generate_doom_midi(seed=77, map_index=0, style=st)
+            for st in ("industrial", "ambient", "orchestral", "thrash")
+        }
+        self.assertEqual(len(set(midis.values())), 4)
+        for data in midis.values():
+            self.assertTrue(data.startswith(b"MThd"))
+
+    def test_phase21_udmf_3d_floors_slopes_colors_and_walkability(self) -> None:
+        from doomforge.validator import verify_walkability
+        from doomforge.wad import read_wad_directory
+
+        cfg = PRESETS["GZDoom UDMF Sanctuary"].copy()
+        gw = generate_wad(cfg)
+        self.assertTrue(validate_wad(gw.wad_bytes, game="doom2", map_format="udmf").ok)
+        self.assertFalse(validate_wad(gw.wad_bytes, game="doom2", map_format="vanilla").ok)
+        self.assertTrue(verify_walkability(gw.wad_bytes, game="doom2").ok)
+        _id, lumps = read_wad_directory(gw.wad_bytes)
+        lmap = dict(lumps)
+        self.assertIn("TEXTMAP", lmap)
+        self.assertIn("ENDMAP", lmap)
+        tm = lmap["TEXTMAP"].decode("utf-8")
+        self.assertIn('namespace = "zdoom";', tm)
+        self.assertIn("special = 160;", tm)
+        self.assertIn("special = 181;", tm)
+        self.assertIn("lightcolor =", tm)
+
+    def test_phase22_mutators_and_multiwave_voodoo_arenas(self) -> None:
+        from doomforge.validator import verify_walkability
+
+        base = generate_wad(MapConfig(game="doom2", size="small", seed=555))
+        std = generate_wad(MapConfig(game="doom2", size="small", seed=555, mutator="standard"))
+        self.assertEqual(base.wad_bytes, std.wad_bytes)
+
+        tyson = generate_wad(MapConfig(game="doom2", size="medium", seed=556, mutator="tyson"))
+        self.assertTrue(validate_wad(tyson.wad_bytes, game="doom2").ok)
+        t_ids = {t.type_id for t in tyson.maps[0].map_data.things}
+        self.assertIn(2023, t_ids)  # Berserk
+        self.assertIn(2005, t_ids)  # Chainsaw
+        self.assertNotIn(2006, t_ids)  # No BFG
+        self.assertNotIn(2004, t_ids)  # No Plasma
+        self.assertNotIn(2003, t_ids)  # No RL
+
+        slaughter = generate_wad(MapConfig(game="doom2", size="medium", seed=556, mutator="slaughter"))
+        self.assertTrue(validate_wad(slaughter.wad_bytes, game="doom2").ok)
+        self.assertGreater(slaughter.maps[0].map_data.stats.monsters_medium, tyson.maps[0].map_data.stats.monsters_medium)
+
+        for mut in ("pistol_start", "speedrun", "survival"):
+            gw = generate_wad(MapConfig(game="doom2", size="small", seed=557, mutator=mut))
+            self.assertTrue(validate_wad(gw.wad_bytes, game="doom2").ok)
+
+        # Multi-wave Boom voodoo arena must emit 2 distinct W1 38 triggers
+        boom_gw = generate_wad(PRESETS["Boom Sci-Fi Complex"].copy())
+        vlines = [ld for ld in boom_gw.maps[0].map_data.linedefs if ld.kind == "voodoo_trigger"]
+        self.assertEqual(len({ld.tag for ld in vlines}), 2)
+        self.assertEqual(boom_gw.maps[0].map_data.stats.boom_voodoo_waves, 2)
+        self.assertTrue(verify_walkability(boom_gw.wad_bytes, game="doom2").ok)
+
+    def test_phase23_external_wad_inspector_and_modular_exports(self) -> None:
+        from pathlib import Path
+        from doomforge.geometry import BuiltGeometry, build_geometry
+        from doomforge.geom import TagAllocator
+        from doomforge.gui import BG_ROOT, DoomForgeApp, _ScrollableFrame
+        from doomforge.ui import ThemeStyleMixin
+        from doomforge.wad_loader import load_external_wad
+
+        self.assertIsNotNone(BuiltGeometry)
+        self.assertIsNotNone(build_geometry)
+        self.assertIsNotNone(TagAllocator)
+        self.assertIsNotNone(BG_ROOT)
+        self.assertIsNotNone(DoomForgeApp)
+        self.assertIsNotNone(_ScrollableFrame)
+        self.assertIsNotNone(ThemeStyleMixin)
+
+        iwad = Path("/usr/share/games/doom/freedoom2.wad")
+        if iwad.is_file():
+            ext_fd = load_external_wad(iwad, only_slot="MAP01")
+            self.assertEqual(len(ext_fd.maps), 1)
+            self.assertGreater(len(ext_fd.maps[0].map_data.sectors), 20)
+            self.assertTrue(ext_fd.maps[0].map_data.iso_polys)
+            self.assertIn("summary", ext_fd.maps[0].map_data.diagnostics)
+
+        udmf_gw = generate_wad(PRESETS["GZDoom UDMF Sanctuary"].copy())
+        ext_u = load_external_wad(udmf_gw.wad_bytes, source_name="sanctuary.wad")
+        self.assertEqual(ext_u.maps[0].map_data.map_format, "udmf")
+        self.assertTrue(ext_u.maps[0].map_data.iso_polys)
+
 
 if __name__ == "__main__":
     unittest.main()

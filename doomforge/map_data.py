@@ -97,6 +97,8 @@ class Sector:
     role: str = "room"  # room, corridor, door, stair, pedestal, hazard, skylight, secret, exit
     room_id: int = -1
     theme_name: str = "techbase"
+    light_color: str = ""
+    fade_color: str = ""
 
 
 @dataclass
@@ -251,6 +253,11 @@ class GenerationStats:
     boom_deep_water: int = 0
     boom_translucent: int = 0
     boom_voodoo_scripts: int = 0
+    boom_voodoo_waves: int = 0
+    udmf_3d_floors: int = 0
+    udmf_slopes: int = 0
+    udmf_colored_sectors: int = 0
+    mutator: str = "standard"
     estimated_minutes: float = 0.0
     warnings: list[str] = field(default_factory=list)
 
@@ -259,6 +266,8 @@ class GenerationStats:
         mech_parts: list[str] = []
         if self.map_format != "vanilla":
             mech_parts.append(self.map_format.upper())
+        if self.mutator and self.mutator != "standard":
+            mech_parts.append(f"Mut:{self.mutator}")
         if self.lifts:
             mech_parts.append(f"Lifts:{self.lifts}")
         if self.teleporters:
@@ -290,7 +299,13 @@ class GenerationStats:
         if self.boom_translucent:
             mech_parts.append(f"Trns:{self.boom_translucent}")
         if self.boom_voodoo_scripts:
-            mech_parts.append(f"Voodoo:{self.boom_voodoo_scripts}")
+            mech_parts.append(f"Voodoo:{self.boom_voodoo_scripts}({self.boom_voodoo_waves or 1}w)")
+        if self.udmf_3d_floors:
+            mech_parts.append(f"3DF:{self.udmf_3d_floors}")
+        if self.udmf_slopes:
+            mech_parts.append(f"Slp:{self.udmf_slopes}")
+        if self.udmf_colored_sectors:
+            mech_parts.append(f"Col:{self.udmf_colored_sectors}")
         mech_str = f" | {' '.join(mech_parts)}" if mech_parts else ""
         conn_str = f" | Arch:{self.direct_connections} Hall:{self.corridor_connections}" if (self.direct_connections or self.corridor_connections) else ""
         return (
@@ -326,6 +341,8 @@ class MapData:
     satellite_room_ids: list[int] = field(default_factory=list)
     game_mode: str = "singleplayer"
     map_format: str = "vanilla"
+    udmf_3d_floors: list[dict[str, Any]] = field(default_factory=list)
+    udmf_slope_lines: dict[tuple[tuple[int, int], tuple[int, int]], tuple[int, int]] = field(default_factory=dict)
     walkability: dict[str, Any] = field(default_factory=dict)
     diagnostics: dict[str, Any] = field(default_factory=dict)
     progression_flow: dict[str, Any] = field(default_factory=dict)
@@ -345,7 +362,8 @@ class MapData:
         if not self.vertices:
             self.bounds = (0, 0, 0, 0)
             return self.bounds
-        # Exclude off-map Boom control/voodoo dummy sectors so viewport framing stays tight on playable space
+        # Exclude off-map Boom/UDMF control dummy sectors so viewport framing stays tight on playable space
+        _ctrl = ("boom_control", "udmf_control")
         playable_verts: list[Vertex] = []
         if self.sectors and self.sidedefs and self.linedefs:
             seen_v: set[int] = set()
@@ -354,8 +372,8 @@ class MapData:
                 bs_ok = False
                 if ld.back_side >= 0:
                     bs_sec = self.sectors[self.sidedefs[ld.back_side].sector_id]
-                    bs_ok = bs_sec.role != "boom_control"
-                if fs_sec.role != "boom_control" or bs_ok:
+                    bs_ok = bs_sec.role not in _ctrl
+                if fs_sec.role not in _ctrl or bs_ok:
                     seen_v.add(ld.v1)
                     seen_v.add(ld.v2)
             playable_verts = [self.vertices[i] for i in seen_v if 0 <= i < len(self.vertices)]

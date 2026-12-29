@@ -192,11 +192,11 @@ def _draw_2d_panel(
     for ld in md.linedefs:
         f_role = md.sectors[md.sidedefs[ld.front_side].sector_id].role
         if ld.back_side < 0:
-            if f_role == "boom_control":
+            if f_role in ("boom_control", "udmf_control"):
                 continue
         else:
             b_role = md.sectors[md.sidedefs[ld.back_side].sector_id].role
-            if f_role == "boom_control" and b_role == "boom_control":
+            if f_role in ("boom_control", "udmf_control") and b_role in ("boom_control", "udmf_control"):
                 continue
         a, b = md.vertices[ld.v1], md.vertices[ld.v2]
         if ld.kind == "door":

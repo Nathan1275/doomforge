@@ -20,11 +20,22 @@ GAME_MODE_LABELS: dict[str, str] = {
     "coop": "Co-op (4P)",
     "deathmatch": "Deathmatch Arena",
 }
-MAP_FORMATS: tuple[str, ...] = ("vanilla", "boom", "mbf21")
+MAP_FORMATS: tuple[str, ...] = ("vanilla", "boom", "mbf21", "udmf")
 MAP_FORMAT_LABELS: dict[str, str] = {
     "vanilla": "Vanilla / Limit-Removing",
     "boom": "Boom (complevel 9)",
     "mbf21": "MBF21 (complevel 21)",
+    "udmf": "UDMF (GZDoom 3D/Slopes/Color)",
+}
+
+MUTATORS: tuple[str, ...] = ("standard", "pistol_start", "tyson", "speedrun", "survival", "slaughter")
+MUTATOR_LABELS: dict[str, str] = {
+    "standard": "Standard",
+    "pistol_start": "Pistol-Start (Balanced)",
+    "tyson": "Tyson (Melee / Berserk)",
+    "speedrun": "Speedrun (Fast / High-DPS)",
+    "survival": "Low-Ammo Survival",
+    "slaughter": "Slaughter Escalation",
 }
 
 MAP_SIZES: tuple[str, ...] = ("tiny", "small", "medium", "large", "huge")
@@ -385,11 +396,17 @@ class MapConfig:
     # Progression & Combat
     game_mode: str = "singleplayer"
     map_format: str = "vanilla"
+    mutator: str = "standard"
     include_boom_conveyors: bool = True
     include_boom_translucent: bool = True
     include_boom_silent_tp: bool = True
     include_boom_voodoo: bool = True
+    include_udmf_3d_floors: bool = True
+    include_udmf_slopes: bool = True
+    include_udmf_colored_lights: bool = True
     bundle_title_graphics: bool = False
+    bundle_skies: bool = False
+    bundle_dehacked: bool = False
     bundle_music: bool = False
     bundle_external_textures: bool = True
     key_count: int = 2
@@ -1442,5 +1459,67 @@ PRESETS: dict[str, MapConfig] = {
         include_barrels=True,
         allow_cyber_spider=True,
         wad_title="MBF21 Citadel",
+    ),
+    "GZDoom UDMF Sanctuary": MapConfig(
+        game="doom2",
+        map_format="udmf",
+        map_count=1,
+        size="large",
+        theme="fortress",
+        layout="cross_bridge_fortress",
+        loop_factor=0.35,
+        corridor_width=128,
+        room_detail="rich",
+        verticality="high",
+        door_frequency="medium",
+        lighting="moody",
+        include_outdoor=True,
+        include_hazards=True,
+        include_windows=True,
+        include_pillars=True,
+        include_octagons=True,
+        include_caverns=True,
+        include_rotundas=True,
+        include_balconies=True,
+        include_udmf_3d_floors=True,
+        include_udmf_slopes=True,
+        include_udmf_colored_lights=True,
+        decoration_density="high",
+        key_count=3,
+        secret_count=3,
+        monster_density="medium",
+        monster_tier="balanced",
+        ammo_balance="standard",
+        health_balance="standard",
+        include_barrels=True,
+        allow_cyber_spider=True,
+        wad_title="GZDoom UDMF Sanctuary",
+    ),
+    "Tyson Brawl": MapConfig(
+        game="doom2",
+        map_format="vanilla",
+        mutator="tyson",
+        map_count=1,
+        size="medium",
+        theme="industrial",
+        layout="arena_hub",
+        loop_factor=0.35,
+        corridor_width=128,
+        room_detail="balanced",
+        verticality="medium",
+        door_frequency="low",
+        lighting="balanced",
+        include_outdoor=True,
+        include_hazards=True,
+        include_pillars=True,
+        decoration_density="medium",
+        key_count=2,
+        secret_count=2,
+        monster_density="medium",
+        monster_tier="balanced",
+        ammo_balance="scarce",
+        health_balance="generous",
+        include_barrels=True,
+        wad_title="Tyson Brawl",
     ),
 }

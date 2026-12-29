@@ -203,6 +203,8 @@ def generate_map(
         secret_exit_pos=geom.secret_exit_info.alcove_pos if geom.secret_exit_info else None,
         start_pos=start_pos,
         map_format=slot_cfg.map_format,
+        udmf_3d_floors=list(getattr(geom, "udmf_3d_floors", ())),
+        udmf_slope_lines=dict(getattr(geom, "udmf_slope_lines", {})),
     )
 
     # 6. Built-in BSP, BLOCKMAP, REJECT compilation
@@ -267,6 +269,11 @@ def generate_map(
         boom_deep_water=geom.boom_deep_water_count,
         boom_translucent=geom.boom_translucent_count,
         boom_voodoo_scripts=geom.boom_voodoo_count,
+        boom_voodoo_waves=getattr(geom, "boom_voodoo_waves", 0),
+        udmf_3d_floors=len(getattr(geom, "udmf_3d_floors", ())),
+        udmf_slopes=len(getattr(geom, "udmf_slope_lines", {})),
+        udmf_colored_sectors=getattr(geom, "udmf_colored_count", 0),
+        mutator=slot_cfg.mutator,
         estimated_minutes=est_minutes,
         warnings=list(plan.edge_warnings.values()),
     )
@@ -312,11 +319,16 @@ def generate_wad(config: MapConfig, output_path: str | Path | None = None) -> Ge
     from .campaign import plan_secret_bonus_maps
     from .packaging import (
         bundle_external_texture_pack_lumps,
+        generate_credit_lump,
+        generate_dehacked_lump,
         generate_doom_midi,
         generate_interpic_lump,
         generate_level_name_lump,
+        generate_m_doom_lump,
+        generate_sky_lump,
         generate_titlepic_lump,
         load_doom_palette,
+        sky_lump_names_for_game,
     )
 
     cfg = config.copy().validate()
@@ -365,18 +377,24 @@ def generate_wad(config: MapConfig, output_path: str | Path | None = None) -> Ge
             maps.append(generate_map(cfg, idx))
             all_slot_plans.append(sp)
 
-    # Self-contained megawad packaging (Phase 15)
+    # Self-contained megawad packaging (Phases 15 & 20)
     if cfg.bundle_external_textures and cfg.custom_themes:
         ext_lumps = bundle_external_texture_pack_lumps(maps, cfg.custom_themes, game=cfg.game)
         if ext_lumps:
             extra_lumps.extend(ext_lumps)
 
-    if cfg.bundle_title_graphics:
+    pal: list[tuple[int, int, int]] | None = None
+    if cfg.bundle_title_graphics or cfg.bundle_skies:
         pal = load_doom_palette(game=cfg.game)
+
+    if cfg.bundle_title_graphics:
         wad_title = cfg.wad_title or "DOOMFORGE"
         sub = f"{len(maps)} MAP(S) - {cfg.map_format.upper()}"
+        author = (cfg.campaign.author if cfg.campaign and cfg.campaign.author else "DOOMFORGE STUDIO")
         extra_lumps.append(("TITLEPIC", generate_titlepic_lump(wad_title, subtitle=sub, palette=pal, game=cfg.game)))
         extra_lumps.append(("INTERPIC", generate_interpic_lump(wad_title, palette=pal, game=cfg.game)))
+        extra_lumps.append(("M_DOOM", generate_m_doom_lump(wad_title, palette=pal, game=cfg.game)))
+        extra_lumps.append(("CREDIT", generate_credit_lump(wad_title, subtitle=sub, author=author, palette=pal, game=cfg.game)))
         seen_lv: set[str] = set()
         for gm in maps:
             lv_name = _level_name_lump_for_slot(gm.map_data.slot)
@@ -385,6 +403,19 @@ def generate_wad(config: MapConfig, output_path: str | Path | None = None) -> Ge
                 label = gm.map_data.map_title or gm.map_data.slot
                 extra_lumps.append((lv_name, generate_level_name_lump(label, palette=pal, game=cfg.game)))
 
+    if cfg.bundle_skies:
+        sky_names = sky_lump_names_for_game(cfg.game)
+        sky_themes = (
+            ("techbase", "fortress", "hell")
+            if cfg.theme == "mixed"
+            else (cfg.theme, "industrial" if cfg.theme == "techbase" else cfg.theme, "hell" if cfg.theme != "hell" else "fortress")
+        )
+        for s_idx, (sname, stheme) in enumerate(zip(sky_names, sky_themes)):
+            extra_lumps.append((sname, generate_sky_lump(theme_name=stheme, seed=cfg.seed + s_idx * 97, palette=pal, game=cfg.game)))
+
+    if cfg.bundle_dehacked:
+        extra_lumps.append(("DEHACKED", generate_dehacked_lump(cfg, maps, all_slot_plans)))
+
     if cfg.bundle_music:
         seen_mus: set[str] = set()
         for idx, gm in enumerate(maps):
@@ -392,9 +423,19 @@ def generate_wad(config: MapConfig, output_path: str | Path | None = None) -> Ge
             mus_name = _music_lump_for_slot(gm.map_data.slot, idx, sp, cfg.game)
             if mus_name not in seen_mus:
                 seen_mus.add(mus_name)
+                intensity = "normal"
+                if cfg.mutator == "slaughter" or cfg.monster_density == "slaughter" or (gm.map_data.stats and gm.map_data.stats.boss_arenas > 0):
+                    intensity = "high"
+                elif cfg.mutator == "survival" or cfg.monster_density in ("none", "low"):
+                    intensity = "low"
                 extra_lumps.append((
                     mus_name,
-                    generate_doom_midi(seed=gm.map_data.seed, map_index=idx, theme_name=gm.map_data.theme),
+                    generate_doom_midi(
+                        seed=gm.map_data.seed,
+                        map_index=idx,
+                        theme_name=gm.map_data.theme,
+                        intensity=intensity,
+                    ),
                 ))
 
     lump_arg = extra_lumps if extra_lumps else None

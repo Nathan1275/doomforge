@@ -142,7 +142,7 @@ def extract_iso_polys(geom: Any, corridors: list[Any] | None = None) -> list[dic
 
     for (sid, ek), coords in full_groups.items():
         s = sectors[sid]
-        if s.role == "boom_control":
+        if s.role in ("boom_control", "udmf_control"):
             continue
         rects = _merge_sector_rects(coords)
         for gx0, gy0, gx1, gy1 in rects:
@@ -166,7 +166,7 @@ def extract_iso_polys(geom: Any, corridors: list[Any] | None = None) -> list[dic
 
     for (gx, gy), tri_kind, sid, ek in tris:
         s = sectors[sid]
-        if s.role == "boom_control":
+        if s.role in ("boom_control", "udmf_control"):
             continue
         x0, y0 = gx * MICRO_CELL, gy * MICRO_CELL
         x1, y1 = x0 + MICRO_CELL, y0 + MICRO_CELL

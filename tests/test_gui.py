@@ -551,6 +551,36 @@ class TestGuiSmoke(unittest.TestCase):
                 self.assertGreater(fps_out.stat().st_size, 1500)
             app.set_view_mode("2d")
 
+            # Phase 19-23 GUI checks: UDMF preset, mutator, packaging vars, textured FPS & external WAD inspector
+            app.preset_var.set("GZDoom UDMF Sanctuary")
+            app._on_preset_selected()
+            self._pump_until_ready(root, app)
+            self.assertEqual(app.current_wad.maps[0].map_data.map_format, "udmf")
+            self.assertTrue(app.current_report.ok, app.current_report.errors)
+
+            app.preset_var.set("Tyson Brawl")
+            app._on_preset_selected()
+            self._pump_until_ready(root, app)
+            self.assertEqual(app._vars["mutator"].get(), "tyson")
+            self.assertIn("bundle_skies", app._vars)
+            self.assertIn("bundle_dehacked", app._vars)
+
+            # Inspect external IWAD (freedoom2.wad MAP01) if present
+            if Path("/usr/share/games/doom/freedoom2.wad").is_file():
+                insp_gw = app.inspect_external_wad("/usr/share/games/doom/freedoom2.wad", only_slot="MAP01")
+                self.assertEqual(app.badge_var.get(), "INSPECTED")
+                self.assertEqual(len(insp_gw.maps), 1)
+                app.set_view_mode("fps")
+                app._fps_textured = True
+                root.update_idletasks()
+                root.update()
+                with tempfile.TemporaryDirectory() as tmp_tex:
+                    tfps_out = Path(tmp_tex) / "fps_tex.png"
+                    app.render_map_png(tfps_out, width=320, height=200)
+                    self.assertTrue(tfps_out.is_file())
+                    self.assertGreater(tfps_out.stat().st_size, 1500)
+                app.set_view_mode("2d")
+
             # Verify all 3 viewport toolbar rows fit without clipping at minsize 1200x720
             root.geometry("1200x720")
             root.update_idletasks()

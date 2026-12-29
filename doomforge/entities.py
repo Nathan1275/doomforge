@@ -1514,7 +1514,7 @@ def populate_entities(
                     # Never let custom thing override real Player 1 start
                     continue
                 ent = geom.cells.get((x // MICRO_CELL, y // MICRO_CELL))
-                if ent is None or geom.sectors[ent[-1]].role == "boom_control":
+                if ent is None or geom.sectors[ent[-1]].role in ("boom_control", "udmf_control"):
                     if room_centers:
                         x, y = min(room_centers, key=lambda p: (p[0] - x) ** 2 + (p[1] - y) ** 2)
                 things.append(Thing(x, y, ang, tid, flags))
@@ -1526,5 +1526,112 @@ def populate_entities(
                         c_med += 1
                     if flags & MTF_HARD:
                         c_hard += 1
+
+    # Phase 22: Apply optional challenge mutators (leaving `standard` 100% byte-identical!)
+    mut = getattr(config, "mutator", "standard") or "standard"
+    if mut != "standard":
+        start_rm = next((r for r in plan.rooms if r.room_id == plan.start_room_id), plan.rooms[0] if plan.rooms else None)
+        base_fl = MTF_EASY | MTF_MEDIUM | MTF_HARD
+
+        def _spawn_near(rm: RoomMeta | None, tid: int) -> bool:
+            if rm is None:
+                return False
+            if config.game == "doom1" and tid in DOOM2_ONLY_IDS:
+                return False
+            tdef = get_thing_def(tid)
+            rad = tdef.radius if tdef else 20
+            pos = _random_spot_in_room(rm, tracker, rad, rng, attempts=36)
+            if pos is None:
+                pos = (rm.cx, rm.cy)
+            things.append(Thing(pos[0], pos[1], 0, tid, base_fl))
+            tracker.register(pos[0], pos[1], min(rad, 16))
+            return True
+
+        if mut == "tyson":
+            # Remove heavy ranged weapons; guarantee Berserk + Chainsaw in Start room
+            things[:] = [t for t in things if t.type_id not in (2003, 2004, 2006, 2010, 2046, 2047, 17)]
+            if start_rm is not None:
+                if not any(t.type_id == 2023 for t in things):
+                    _spawn_near(start_rm, 2023)
+                if not any(t.type_id == 2005 for t in things):
+                    _spawn_near(start_rm, 2005)
+                _spawn_near(start_rm, 2018)  # Green Armor
+            # Bias ranged turrets toward close-quarters brawlers
+            for i_t, t in enumerate(things):
+                if t.type_id in (65, 67, 68, 64, 71):
+                    orig_td = get_thing_def(t.type_id)
+                    orig_r = orig_td.radius if orig_td else 20
+                    rep_id = 3002 if (orig_r >= 30 and i_t % 2 == 0) else 3001
+                    things[i_t] = Thing(t.x, t.y, t.angle, rep_id, t.flags)
+        elif mut == "pistol_start":
+            if start_rm is not None:
+                if not any(t.type_id == 2001 for t in things):
+                    _spawn_near(start_rm, 2001)
+                _spawn_near(start_rm, 2008)
+                _spawn_near(start_rm, 2018)
+        elif mut == "speedrun":
+            if start_rm is not None:
+                _spawn_near(start_rm, 82 if config.game == "doom2" else 2001)
+                _spawn_near(start_rm, 2049)
+                _spawn_near(start_rm, 2019)
+            for rm in plan.rooms[: max(2, len(plan.rooms) // 3)]:
+                if rm.role != "secret":
+                    _spawn_near(rm, 2011)
+        elif mut == "survival":
+            # Tighten ammo & health pickups and downgrade Megaspheres
+            kept: list[Thing] = []
+            ammo_i = 0
+            heal_i = 0
+            for t in things:
+                td = get_thing_def(t.type_id)
+                if t.type_id == 83:
+                    kept.append(Thing(t.x, t.y, t.angle, 2012, t.flags))
+                    continue
+                if td is not None and td.category == "ammo":
+                    ammo_i += 1
+                    if ammo_i % 3 == 0:
+                        continue
+                elif td is not None and td.category == "health":
+                    heal_i += 1
+                    if heal_i % 4 == 0:
+                        continue
+                kept.append(t)
+            things[:] = kept
+        elif mut == "slaughter":
+            # Front-load heavy arsenal & generous supplies, plus ~1.5x extra monster waves
+            if start_rm is not None:
+                for w_id in (2003, 2004, 2046, 17, 2019):
+                    _spawn_near(start_rm, w_id)
+                if config.game == "doom2":
+                    _spawn_near(start_rm, 82)
+                    _spawn_near(start_rm, 83)
+                else:
+                    _spawn_near(start_rm, 2013)
+            combat_rms = [r for r in plan.rooms if r.role not in ("start", "secret")]
+            if combat_rms and config.monster_density != "none":
+                extra_target = max(4, int(c_med * 0.55))
+                added = 0
+                for rm in combat_rms:
+                    if added >= extra_target:
+                        break
+                    pool = get_monster_pool(config.game, config.monster_tier, max(1, rm.zone), False)
+                    pool = [m for m in pool if m.radius <= 31 and m.type_id not in (16, 7)]
+                    if not pool:
+                        continue
+                    for _ in range(max(1, extra_target // max(1, len(combat_rms)))):
+                        if added >= extra_target:
+                            break
+                        td = rng.choice(pool)
+                        pos = _random_spot_in_room(rm, tracker, td.radius, rng, attempts=20)
+                        if pos is None:
+                            break
+                        things.append(Thing(pos[0], pos[1], rng.choice((0, 90, 180, 270)), td.type_id, base_fl))
+                        tracker.register(pos[0], pos[1], td.radius)
+                        c_easy += 1
+                        c_med += 1
+                        c_hard += 1
+                        added += 1
+                    _spawn_near(rm, 2046)
+                    _spawn_near(rm, 17)
 
     return things, start_pos, c_easy, c_med, c_hard, mp_extra_monsters

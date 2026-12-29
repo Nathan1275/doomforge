@@ -504,104 +504,387 @@ def _vlq(value: int) -> bytes:
     return bytes(reversed(out))
 
 
+def sky_lump_names_for_game(game: str) -> tuple[str, str, str]:
+    """Return universal sky patch lump names overridden in Doom II (RSKY*) or Doom I (SKY*)."""
+    return ("RSKY1", "RSKY2", "RSKY3") if game == "doom2" else ("SKY1", "SKY2", "SKY3")
+
+
+def generate_sky_lump(
+    theme_name: str = "techbase",
+    seed: int = 0,
+    palette: list[tuple[int, int, int]] | None = None,
+    game: str = "doom2",
+) -> bytes:
+    """Generate a seamlessly tiling 256x128 Doom sky patch with periodic horizon silhouette."""
+    pal = palette if palette is not None else load_doom_palette(game=game)
+    cache: dict[tuple[int, int, int], int] = {}
+    rng = random.Random((int(seed) * 2654435761 + sum(ord(c) for c in theme_name)) & 0xFFFFFFFF)
+    w, h = 256, 128
+    canvas = [[0] * w for _ in range(h)]
+    tname = (theme_name or "techbase").lower()
+
+    phase1 = rng.uniform(0.0, math.tau)
+    phase2 = rng.uniform(0.0, math.tau)
+    phase3 = rng.uniform(0.0, math.tau)
+
+    if any(k in tname for k in ("hell", "lava", "slaughter")):
+        top_rgb = (24, 6, 10)
+        mid_rgb = (118, 22, 16)
+        bot_rgb = (228, 86, 22)
+        cloud_rgb = (182, 48, 20)
+        sil_rgb = (18, 6, 6)
+        kind = "hell"
+    elif any(k in tname for k in ("fortress", "castle", "gothic")):
+        top_rgb = (18, 18, 34)
+        mid_rgb = (56, 48, 82)
+        bot_rgb = (118, 88, 102)
+        cloud_rgb = (92, 82, 118)
+        sil_rgb = (14, 12, 22)
+        kind = "fortress"
+    elif any(k in tname for k in ("industrial", "nukage", "sewer", "slime")):
+        top_rgb = (36, 30, 26)
+        mid_rgb = (92, 66, 42)
+        bot_rgb = (176, 114, 52)
+        cloud_rgb = (128, 92, 58)
+        sil_rgb = (20, 16, 14)
+        kind = "industrial"
+    else:
+        top_rgb = (8, 12, 28)
+        mid_rgb = (22, 42, 74)
+        bot_rgb = (68, 112, 148)
+        cloud_rgb = (52, 78, 116)
+        sil_rgb = (10, 14, 22)
+        kind = "techbase"
+
+    tau_w = math.tau / w
+    for y in range(h):
+        ty = y / (h - 1)
+        br = top_rgb[0] * (1.0 - ty) + bot_rgb[0] * (ty * ty) + mid_rgb[0] * (1.0 - abs(ty - 0.55) * 1.8) * 0.35
+        bg = top_rgb[1] * (1.0 - ty) + bot_rgb[1] * (ty * ty) + mid_rgb[1] * (1.0 - abs(ty - 0.55) * 1.8) * 0.35
+        bb = top_rgb[2] * (1.0 - ty) + bot_rgb[2] * (ty * ty) + mid_rgb[2] * (1.0 - abs(ty - 0.55) * 1.8) * 0.35
+        for x in range(w):
+            a = x * tau_w
+            wave = (
+                math.sin(a * 2.0 + phase1 + ty * 3.1) * 0.45
+                + math.cos(a * 5.0 + phase2 - ty * 5.4) * 0.32
+                + math.sin(a * 9.0 + phase3 + ty * 8.2) * 0.23
+            )
+            cmix = max(0.0, min(0.58, (wave + 0.35) * 0.42 * (1.0 - abs(ty - 0.5) * 0.7)))
+            r = max(0, min(255, int(br * (1.0 - cmix) + cloud_rgb[0] * cmix)))
+            g = max(0, min(255, int(bg * (1.0 - cmix) + cloud_rgb[1] * cmix)))
+            b = max(0, min(255, int(bb * (1.0 - cmix) + cloud_rgb[2] * cmix)))
+            canvas[y][x] = _nearest_pal_index((r, g, b), pal, cache)
+
+    # Stars for techbase/fortress night skies
+    if kind in ("techbase", "fortress"):
+        n_stars = 75 if kind == "techbase" else 35
+        for _ in range(n_stars):
+            sx = rng.randint(0, w - 1)
+            sy = rng.randint(2, int(h * 0.58))
+            bright = rng.randint(185, 252)
+            col_s = (bright, bright, min(255, bright + 12)) if kind == "techbase" else (bright, bright - 16, bright)
+            canvas[sy][sx] = _nearest_pal_index(col_s, pal, cache)
+
+    # Seamless periodic horizon silhouette
+    sil_idx = _nearest_pal_index(sil_rgb, pal, cache)
+    win_idx = _nearest_pal_index((255, 192, 74) if kind != "techbase" else (96, 212, 248), pal, cache)
+    for x in range(w):
+        a = x * tau_w
+        if kind == "techbase":
+            hy = 92 + int(math.sin(a * 3.0 + phase1) * 7 + math.cos(a * 7.0 + phase2) * 5)
+            # Crisp tower blocks periodically placed
+            blk = (x // 16) % 4
+            if blk == 1:
+                hy = min(hy, 78 + (x // 16) % 3 * 5)
+        elif kind == "industrial":
+            hy = 90 + int(math.sin(a * 2.0 + phase1) * 6)
+            if (x % 64) in range(18, 26):
+                hy = 62
+        elif kind == "fortress":
+            hy = 86 + int(abs(math.sin(a * 4.0 + phase1)) * -22 + math.cos(a * 11.0 + phase3) * 6)
+        else:
+            hy = 88 + int(abs(math.sin(a * 3.0 + phase2)) * -20 + math.sin(a * 8.0 + phase1) * 7)
+        hy = max(44, min(h - 6, hy))
+        for y in range(hy, h):
+            canvas[y][x] = sil_idx
+        if kind in ("techbase", "industrial") and hy < 86 and x % 8 == 3:
+            for wy in range(hy + 6, h - 10, 9):
+                if rng.random() < 0.45:
+                    canvas[wy][x] = win_idx
+                    if x + 1 < w:
+                        canvas[wy][x + 1] = win_idx
+
+    return encode_doom_patch(w, h, canvas)
+
+
+def generate_m_doom_lump(
+    title: str = "DOOMFORGE",
+    palette: list[tuple[int, int, int]] | None = None,
+    game: str = "doom2",
+) -> bytes:
+    """Generate a transparent-background beveled Doom menu logo patch (M_DOOM)."""
+    pal = palette if palette is not None else load_doom_palette(game=game)
+    cache: dict[tuple[int, int, int], int] = {}
+    clean = (title.strip() or "DOOMFORGE").upper()[:16]
+    scale = 4 if _text_pixel_width(clean, 4) <= 224 else (3 if _text_pixel_width(clean, 3) <= 228 else 2)
+    tw = _text_pixel_width(clean, scale)
+    th = 7 * scale
+    w = min(240, tw + 16)
+    h = min(44, th + 12)
+    canvas = [[-1] * w for _ in range(h)]
+
+    border_idx = _nearest_pal_index((48, 12, 12), pal, cache)
+    fill_top = _nearest_pal_index((248, 206, 86), pal, cache)
+    fill_bot = _nearest_pal_index((208, 48, 24), pal, cache)
+
+    ox = (w - tw) // 2
+    oy = max(2, (h - th) // 2 - 1)
+    # Dark outline
+    for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (1, 2)):
+        draw_pixel_text(canvas, clean, ox + dx, oy + dy, border_idx, scale=scale)
+    # Base crimson text
+    draw_pixel_text(canvas, clean, ox, oy, fill_bot, scale=scale)
+    # Gold highlight on upper rows for beveled metallic Doom look
+    upper = [[-1] * w for _ in range(h)]
+    draw_pixel_text(upper, clean, ox, oy, fill_top, scale=scale)
+    mid_y = oy + th // 2
+    for y in range(0, min(h, mid_y + 1)):
+        for x in range(w):
+            if upper[y][x] >= 0:
+                canvas[y][x] = upper[y][x]
+    return encode_doom_patch(w, h, canvas)
+
+
+def generate_credit_lump(
+    title: str,
+    subtitle: str = "GENERATED BY DOOMFORGE",
+    author: str = "DOOMFORGE STUDIO",
+    palette: list[tuple[int, int, int]] | None = None,
+    game: str = "doom2",
+) -> bytes:
+    """Generate a 320x200 CREDIT screen patch."""
+    pal = palette if palette is not None else load_doom_palette(game=game)
+    cache: dict[tuple[int, int, int], int] = {}
+    w, h = 320, 200
+    canvas = [[0] * w for _ in range(h)]
+    for y in range(h):
+        t = y / (h - 1)
+        for x in range(w):
+            r = int(14 + 28 * (1.0 - t))
+            g = int(16 + 22 * (1.0 - t))
+            b = int(24 + 34 * t)
+            canvas[y][x] = _nearest_pal_index((r, g, b), pal, cache)
+    gold = _nearest_pal_index((248, 202, 78), pal, cache)
+    white = _nearest_pal_index((238, 240, 246), pal, cache)
+    red = _nearest_pal_index((220, 56, 38), pal, cache)
+    sh = _nearest_pal_index((8, 8, 12), pal, cache)
+    for x in range(36, w - 36):
+        canvas[66][x] = red
+        canvas[132][x] = red
+    for idx_ln, (txt, yy, col, sc) in enumerate((
+        (title.strip().upper()[:24] or "DOOMFORGE", 34, gold, 2),
+        (subtitle.strip().upper()[:42], 82, white, 1),
+        (f"BY {author.strip().upper()[:32]}", 104, gold, 1),
+        ("PURE-PYTHON BSP & UDMF COMPILER", 150, white, 1),
+        ("UNIVERSAL DOOM I / II COMPATIBLE", 168, red, 1),
+    )):
+        del idx_ln
+        lw = _text_pixel_width(txt, sc)
+        draw_pixel_text(canvas, txt, (w - lw) // 2, yy, col, scale=sc, shadow_idx=sh)
+    return encode_doom_patch(w, h, canvas)
+
+
+def generate_dehacked_lump(
+    config: Any,
+    maps: list[Any],
+    slot_plans: list[Any] | None = None,
+) -> bytes:
+    """Generate a universal DeHackEd v3.0 / BEX [STRINGS] lump for automap names and story text."""
+    lines = [
+        "Patch File for DeHackEd v3.0",
+        "# Generated by DoomForge",
+        "Doom version = 19",
+        "Patch format = 6",
+        "",
+        "[STRINGS]",
+    ]
+    for idx, gm in enumerate(maps):
+        slot = gm.map_data.slot.upper()
+        sp = slot_plans[idx] if (slot_plans and idx < len(slot_plans)) else None
+        raw_title = (sp.title if (sp and getattr(sp, "title", "")) else (gm.map_data.map_title or slot)).strip()
+        if slot.startswith("MAP") and len(slot) == 5 and slot[3:].isdigit():
+            mnum = int(slot[3:])
+            lines.append(f"HUSTR_{mnum} = {slot}: {raw_title}")
+        elif len(slot) == 4 and slot[0] == "E" and slot[2] == "M":
+            lines.append(f"HUSTR_{slot} = {slot}: {raw_title}")
+
+    wad_title = (getattr(config, "wad_title", "") or "DoomForge Campaign").strip()
+    camp = getattr(config, "campaign", None)
+    finale = (getattr(camp, "finale_text", "") if camp else "") or f"You conquered {wad_title}. The dimensional gate collapses behind you."
+    esc_finale = " ".join(ln.strip() for ln in finale.splitlines() if ln.strip())[:240]
+    if getattr(config, "game", "doom2") == "doom2":
+        lines.append(f"C1TEXT = {esc_finale}")
+    else:
+        ep = max(1, min(4, int(getattr(config, "episode", 1))))
+        lines.append(f"E{ep}TEXT = {esc_finale}")
+    lines.append("")
+    return "\n".join(lines).encode("ascii", errors="ignore")
+
+
 def generate_doom_midi(
     seed: int = 0,
     map_index: int = 0,
     theme_name: str = "techbase",
+    *,
+    style: str | None = None,
+    intensity: str = "normal",
 ) -> bytes:
-    """Generate a looping 16-bar procedural SMF Type 0 Doom-style MIDI track (D Phrygian / minor)."""
-    rng = random.Random((int(seed) * 2654435761 + int(map_index) * 40503) & 0xFFFFFFFF)
-    tpb = 480  # ticks per quarter note
-    tname = (theme_name or "techbase").lower()
-    if any(k in tname for k in ("hell", "lava", "slaughter")):
-        bpm = 138
-        scale = (38, 39, 41, 43, 45, 46, 48, 50)  # D Phrygian
-        lead_prog = 30  # Distortion Guitar
-    elif any(k in tname for k in ("fortress", "castle", "gothic")):
-        bpm = 116
-        scale = (38, 40, 41, 43, 45, 46, 49, 50)  # D Harmonic Minor
-        lead_prog = 30
-    elif any(k in tname for k in ("cavern", "slime", "nukage", "sewer")):
-        bpm = 108
-        scale = (38, 39, 41, 43, 44, 46, 48, 50)  # D Locrian/Phrygian brooding
-        lead_prog = 81  # Sawtooth Lead
-    else:
-        bpm = 128
-        scale = (38, 41, 43, 44, 45, 46, 48, 50)  # D minor / blues metal
-        lead_prog = 29  # Overdriven Guitar
+    """Generate a looping 16-bar procedural SMF Type 0 Doom-style MIDI track.
 
-    # Transpose slightly per map_index for megawad variety
+    Supports 4 distinct styles: `industrial`, `ambient`, `orchestral`, `thrash`.
+    Auto-selects style from `(theme_name, intensity)` when `style` is None.
+    """
+    rng = random.Random((int(seed) * 2654435761 + int(map_index) * 40503) & 0xFFFFFFFF)
+    tpb = 480
+    tname = (theme_name or "techbase").lower()
+    int_l = (intensity or "normal").lower()
+
+    if style is None:
+        if any(k in tname for k in ("hell", "lava", "slaughter")) or int_l in ("high", "boss", "slaughter"):
+            style = "thrash"
+        elif any(k in tname for k in ("cavern", "slime", "nukage", "sewer")) or int_l in ("low", "survival"):
+            style = "ambient"
+        elif any(k in tname for k in ("fortress", "castle", "gothic")):
+            style = "orchestral"
+        else:
+            style = "industrial"
+
+    if style == "thrash":
+        bpm = 154
+        scale = (38, 39, 41, 43, 45, 46, 48, 50)  # D Phrygian
+        lead_prog, bass_prog, pad_prog = 30, 34, 49
+    elif style == "orchestral":
+        bpm = 112
+        scale = (38, 40, 41, 43, 45, 46, 49, 50)  # D Harmonic Minor
+        lead_prog, bass_prog, pad_prog = 60, 43, 48  # French Horn, Contrabass, Strings
+    elif style == "ambient":
+        bpm = 92
+        scale = (38, 39, 41, 43, 44, 46, 48, 50)  # D Locrian brooding
+        lead_prog, bass_prog, pad_prog = 46, 38, 95  # Harp, Synth Bass, Sweep Pad
+    else:  # industrial
+        bpm = 124
+        scale = (38, 41, 43, 44, 45, 46, 48, 50)  # D minor industrial
+        lead_prog, bass_prog, pad_prog = 81, 39, 62  # Saw Lead, Synth Bass 2, Synth Brass
+
     transpose = rng.choice((0, 0, 2, -2, 3, -3))
     sc = [n + transpose for n in scale]
-    root = sc[0]
-
     events: list[tuple[int, int, bytes]] = []
-    # Tempo meta event
     mpq = int(60_000_000 / bpm)
     events.append((0, 0, b"\xFF\x51\x03" + mpq.to_bytes(3, "big")))
-    # Program changes (Ch 0 lead, Ch 1 bass, Ch 2 strings/pad)
     events.append((0, 1, bytes([0xC0, lead_prog])))
-    events.append((0, 1, bytes([0xC1, 34])))  # Picked Bass
-    events.append((0, 1, bytes([0xC2, 50])))  # Synth Strings
+    events.append((0, 1, bytes([0xC1, bass_prog])))
+    events.append((0, 1, bytes([0xC2, pad_prog])))
+
+    bar_ticks = tpb * 4
+    total_end = 16 * bar_ticks
 
     def add_note(tick: int, dur: int, ch: int, note: int, vel: int) -> None:
         nn = max(24, min(108, int(note)))
         vv = max(1, min(127, int(vel)))
-        events.append((int(tick), 3, bytes([0x90 | ch, nn, vv])))
-        events.append((int(tick + max(10, dur)), 2, bytes([0x80 | ch, nn, 0])))
+        t_on = min(int(tick), total_end - 1)
+        t_off = min(int(tick + max(10, dur)), total_end)
+        events.append((t_on, 3, bytes([0x90 | ch, nn, vv])))
+        events.append((t_off, 2, bytes([0x80 | ch, nn, 0])))
 
-    # Classic 4-bar root progression repeated with variations across 16 bars
     prog_offsets = [0, 0, 1, 0, 0, 3, 2, 1, 0, 0, 5, 4, 3, 1, 0, 2]
     riff_motif = [rng.choice((0, 0, 1, 2, 3, 4, 5)) for _ in range(8)]
-
-    bar_ticks = tpb * 4
     eighth = tpb // 2
+    sixteenth = tpb // 4
+
     for bar in range(16):
         b_start = bar * bar_ticks
         chord_deg = prog_offsets[bar] % len(sc)
         bass_note = sc[chord_deg]
 
-        # Ch 1: Driving chugging 8th-note bass pedal
-        for step in range(8):
-            st = b_start + step * eighth
-            vel = 108 if step % 2 == 0 else 86
-            n = bass_note + (12 if step == 7 and bar % 4 == 3 else 0)
-            add_note(st, eighth - 30, 1, n, vel)
-
-        # Ch 2: Sustaining power chord (root + fifth) on dark bars
-        if bar % 2 == 0:
-            pad_root = bass_note + 12
-            add_note(b_start, bar_ticks * 2 - 40, 2, pad_root, 58)
-            add_note(b_start, bar_ticks * 2 - 40, 2, pad_root + 7, 52)
-
-        # Ch 0: Aggressive lead riff on bars 2..15 (bars 0-1 intro bass+drums)
-        if bar >= 2:
+        if style == "ambient":
+            # Long drone pad + sparse echoing crystal arpeggios + deep tom pulse
+            if bar % 2 == 0:
+                add_note(b_start, bar_ticks * 2 - 40, 2, bass_note + 12, 54)
+                add_note(b_start, bar_ticks * 2 - 40, 2, bass_note + 19, 46)
+                add_note(b_start, bar_ticks, 1, bass_note, 72)
+            for step in range(4):
+                if rng.random() < 0.72:
+                    deg = (riff_motif[step] + chord_deg) % len(sc)
+                    add_note(b_start + step * tpb + (eighth if step % 2 else 0), tpb + eighth, 0, sc[deg] + 24, 68)
+            add_note(b_start, 240, 9, 41, 88)  # Low floor tom
+            if bar % 2 == 1:
+                add_note(b_start + tpb * 2, 240, 9, 43, 74)
+        elif style == "orchestral":
+            # Harmonic minor string ostinato + brass fanfare + timpani
+            if bar % 2 == 0:
+                add_note(b_start, bar_ticks * 2 - 60, 2, bass_note + 12, 74)
+                add_note(b_start, bar_ticks * 2 - 60, 2, bass_note + 15, 62)
+                add_note(b_start, bar_ticks * 2 - 60, 2, bass_note + 19, 68)
             for step in range(8):
-                if rng.random() < 0.18 and step % 2 == 1:
-                    continue
-                deg = (riff_motif[step] + (chord_deg if step in (0, 4) else 0)) % len(sc)
-                note = sc[deg] + (24 if bar >= 8 else 12)
-                st = b_start + step * eighth
-                dur = eighth - 25 if step != 7 else eighth * 2 - 40
-                add_note(st, dur, 0, note, 98 if step % 2 == 0 else 84)
-                if bar >= 10 and step in (0, 4):
-                    add_note(st, dur, 0, note + 7, 74)
-
-        # Ch 9: GM Drum Groove
-        if bar in (0, 4, 8, 12):
-            add_note(b_start, tpb, 9, 49, 102)  # Crash
-        for beat in range(4):
-            bt = b_start + beat * tpb
-            if beat in (0, 2):
-                add_note(bt, 120, 9, 36, 118)  # Kick
-            else:
-                add_note(bt, 120, 9, 38, 108)  # Snare
-            # Double kick punch before bar turn
-            if beat == 2 and bar % 2 == 1:
-                add_note(bt + eighth, 120, 9, 36, 98)
-            # Hi-hat 8ths
-            add_note(bt, 90, 9, 42, 72)
-            add_note(bt + eighth, 90, 9, 46 if beat == 3 else 42, 68)
+                n = bass_note + (12 if step in (3, 7) else 0)
+                add_note(b_start + step * eighth, eighth - 24, 1, n, 92 if step % 2 == 0 else 72)
+            if bar >= 2 and bar % 2 == 0:
+                deg = riff_motif[bar % len(riff_motif)]
+                add_note(b_start, tpb * 2 - 40, 0, sc[deg] + 12, 104)
+                add_note(b_start + tpb * 2, tpb * 2 - 40, 0, sc[(deg + 2) % len(sc)] + 12, 96)
+            for bt_i in (0, 2):
+                add_note(b_start + bt_i * tpb, 200, 9, 41 if bt_i == 0 else 43, 102)
+            if bar in (0, 4, 8, 12):
+                add_note(b_start, tpb, 9, 49, 92)
+        elif style == "industrial":
+            # Driving 16th-note synth-bass arpeggio + brass stabs + metallic percussion
+            for step in range(16):
+                if step % 2 == 0 or step in (7, 15):
+                    n = bass_note + (12 if step in (6, 14) else 0)
+                    add_note(b_start + step * sixteenth, sixteenth - 15, 1, n, 104 if step % 4 == 0 else 82)
+            if bar % 2 == 0:
+                add_note(b_start, tpb, 2, bass_note + 12, 84)
+                add_note(b_start + tpb * 2 + eighth, tpb // 2, 2, bass_note + 19, 76)
+            if bar >= 2:
+                for step in range(8):
+                    if rng.random() < 0.22 and step % 2 == 1:
+                        continue
+                    deg = (riff_motif[step] + (chord_deg if step in (0, 4) else 0)) % len(sc)
+                    add_note(b_start + step * eighth, eighth - 20, 0, sc[deg] + 24, 90)
+            for beat in range(4):
+                bt = b_start + beat * tpb
+                add_note(bt, 110, 9, 36 if beat in (0, 2) else 38, 118 if beat in (0, 2) else 106)
+                add_note(bt + eighth, 90, 9, 44 if beat == 3 else 42, 74)
+                if beat == 1 and bar % 2 == 1:
+                    add_note(bt + eighth, 100, 9, 53, 82)  # Ride bell metallic ping
+        else:  # thrash
+            for step in range(8):
+                vel = 114 if step % 2 == 0 else 92
+                n = bass_note + (12 if step == 7 and bar % 4 == 3 else 0)
+                add_note(b_start + step * eighth, eighth - 22, 1, n, vel)
+            if bar % 2 == 0:
+                add_note(b_start, bar_ticks * 2 - 40, 2, bass_note + 12, 62)
+                add_note(b_start, bar_ticks * 2 - 40, 2, bass_note + 19, 58)
+            if bar >= 2:
+                for step in range(8):
+                    if rng.random() < 0.14 and step % 2 == 1:
+                        continue
+                    deg = (riff_motif[step] + (chord_deg if step in (0, 4) else 0)) % len(sc)
+                    note = sc[deg] + (24 if bar >= 8 else 12)
+                    st = b_start + step * eighth
+                    dur = eighth - 20 if step != 7 else eighth * 2 - 30
+                    add_note(st, dur, 0, note, 106 if step % 2 == 0 else 90)
+                    if bar >= 8 and step in (0, 4):
+                        add_note(st, dur, 0, note + 7, 82)
+            if bar in (0, 4, 8, 12):
+                add_note(b_start, tpb, 9, 49, 108)
+            for beat in range(4):
+                bt = b_start + beat * tpb
+                add_note(bt, 110, 9, 36 if beat in (0, 2) else 38, 122 if beat in (0, 2) else 112)
+                if beat in (0, 2):
+                    add_note(bt + sixteenth * 2, 100, 9, 36, 102)
+                add_note(bt, 80, 9, 42, 76)
+                add_note(bt + eighth, 80, 9, 46 if beat == 3 else 42, 72)
 
     total_end = 16 * bar_ticks
     events.append((total_end, 9, b"\xFF\x2F\x00"))

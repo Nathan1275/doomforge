@@ -162,6 +162,123 @@ def pick_best_iwad(game: str, iwads: list[str]) -> str:
     return iwads[0]
 
 
+def pick_best_port(map_format: str, ports: list[str]) -> str:
+    """Choose the best installed source port for a given map format."""
+    if not ports:
+        return ""
+    if map_format == "udmf":
+        preferred = ("gzdoom", "uzdoom")
+    elif map_format in ("boom", "mbf21"):
+        preferred = ("dsda-doom", "gzdoom", "prboom-plus", "woof")
+    else:
+        preferred = ("gzdoom", "dsda-doom", "prboom-plus", "woof", "crispy-doom", "chocolate-doom")
+    for name in preferred:
+        for p in ports:
+            if name in Path(p).name.lower():
+                return p
+    return ports[0]
+
+
+def build_playtest_wad(
+    wad_bytes: bytes,
+    map_index: int,
+    pos: tuple[int, int],
+    angle_deg: float = 0.0,
+    *,
+    game: str = "doom2",
+    progress: float = 0.5,
+    map_format: str = "vanilla",
+) -> bytes:
+    """Return a copy of `wad_bytes` with the real Player 1 Start (last Thing 1) relocated to `pos`
+    and an era-appropriate starter weapon/ammo/armor kit placed nearby for rapid play-testing."""
+    import re
+    import struct
+    from .wad import MAP_LUMP_ORDER, read_wad_directory
+
+    del map_format
+    _ident, lumps = read_wad_directory(wad_bytes)
+    map_re = re.compile(r"^(MAP\d\d|E[1-4]M[1-9])$", re.IGNORECASE)
+    px, py = int(round(pos[0])), int(round(pos[1]))
+    ang = int(round(angle_deg)) % 360
+
+    kit: list[tuple[int, int, int]] = [
+        (2001, 24, 0),    # Shotgun
+        (2008, 24, 24),   # Shells
+        (2011, -24, 24),  # Stimpack
+    ]
+    if progress >= 0.45:
+        kit.append((82 if game == "doom2" else 2002, -24, -24))  # SSG (Doom II) or Chaingun
+        kit.append((2018, 0, -28))  # Green Armor
+    if progress >= 0.75:
+        kit.append((2003, 0, 28))   # Rocket Launcher
+        kit.append((2019, -28, 0))  # Blue Armor
+
+    out_lumps = list(lumps)
+    cur_map = -1
+    i = 0
+    while i < len(out_lumps):
+        name, payload = out_lumps[i]
+        if map_re.match(name):
+            cur_map += 1
+            if cur_map == map_index:
+                # Check UDMF (TEXTMAP / ENDMAP)
+                if i + 1 < len(out_lumps) and out_lumps[i + 1][0] == "TEXTMAP":
+                    text = out_lumps[i + 1][1].decode("utf-8", errors="ignore")
+                    matches = list(re.finditer(r"thing\s*\{[^}]*?\btype\s*=\s*1\s*;[^}]*?\}", text, flags=re.IGNORECASE | re.DOTALL))
+                    if matches:
+                        m = matches[-1]
+                        blk = m.group(0)
+                        blk = re.sub(r"\bx\s*=\s*[^;]+;", f"x = {float(px):.1f};", blk)
+                        blk = re.sub(r"\by\s*=\s*[^;]+;", f"y = {float(py):.1f};", blk)
+                        if re.search(r"\bangle\s*=", blk):
+                            blk = re.sub(r"\bangle\s*=\s*[^;]+;", f"angle = {ang};", blk)
+                        else:
+                            blk = blk[:-1] + f" angle = {ang}; }}"
+                        text = text[: m.start()] + blk + text[m.end() :]
+                    else:
+                        text += f"\nthing {{ x = {float(px):.1f}; y = {float(py):.1f}; angle = {ang}; type = 1; skill1 = true; skill2 = true; skill3 = true; skill4 = true; skill5 = true; single = true; coop = true; }}\n"
+                    for tid, ox, oy in kit:
+                        text += (
+                            f"\nthing {{ x = {float(px + ox):.1f}; y = {float(py + oy):.1f}; angle = 0; type = {tid}; "
+                            "skill1 = true; skill2 = true; skill3 = true; skill4 = true; skill5 = true; single = true; coop = true; }\n"
+                        )
+                    out_lumps[i + 1] = ("TEXTMAP", text.encode("utf-8"))
+                    break
+                # Classic binary THINGS lump (10 bytes per thing)
+                if i + 1 < len(out_lumps) and out_lumps[i + 1][0] == "THINGS":
+                    raw_t = bytearray(out_lumps[i + 1][1])
+                    n_t = len(raw_t) // 10
+                    last_p1 = -1
+                    for ti in range(n_t):
+                        _x, _y, _a, tid, _fl = struct.unpack_from("<hhhHH", raw_t, ti * 10)
+                        if tid == 1:
+                            last_p1 = ti
+                    base_flags = 0x0007
+                    if last_p1 >= 0:
+                        struct.pack_into("<hhhHH", raw_t, last_p1 * 10, px, py, ang, 1, base_flags)
+                    else:
+                        raw_t.extend(struct.pack("<hhhHH", px, py, ang, 1, base_flags))
+                    for tid, ox, oy in kit:
+                        raw_t.extend(struct.pack("<hhhHH", px + ox, py + oy, 0, tid, base_flags))
+                    out_lumps[i + 1] = ("THINGS", bytes(raw_t))
+                    break
+            i += 1
+        else:
+            i += 1
+
+    # Repack PWAD preserving every other lump byte-for-byte
+    cursor = 12
+    data_chunks: list[bytes] = []
+    dir_entries: list[bytes] = []
+    for lname, payload in out_lumps:
+        data_chunks.append(payload)
+        raw_name = lname.upper().encode("ascii", errors="ignore")[:8].ljust(8, b"\x00")
+        dir_entries.append(struct.pack("<ii8s", cursor, len(payload), raw_name))
+        cursor += len(payload)
+    header = struct.pack("<4sii", b"PWAD", len(out_lumps), cursor)
+    return header + b"".join(data_chunks) + b"".join(dir_entries)
+
+
 def launch_wad(
     wad_path: str | Path,
     config: MapConfig,

@@ -167,9 +167,17 @@ TOOLTIPS: dict[str, tuple[str, str]] = {
     "include_boom_translucent": ("Translucent Windows (260)", "Apply Boom special 260 translucent tinted glass to lookout windows."),
     "include_boom_silent_tp": ("Silent Teleporters (208)", "Use Boom special 208 silent angle-preserving teleporters instead of classic fog teleporters (97)."),
     "include_boom_voodoo": ("Voodoo-Doll Scripts", "Build an enclosed off-map conveyor track with a voodoo doll triggered by arena walkover pads to unleash scripted ambush closets."),
-    "bundle_title_graphics": ("Bundle Title & Level Graphics", "Generate and embed procedural TITLEPIC, INTERPIC, and CWILVxx/WILVxy intermission level-name patches inside the PWAD."),
-    "bundle_music": ("Bundle Procedural MIDI", "Generate and embed looping 16-bar dark Phrygian/D-minor SMF Type 0 MIDI music tracks for each map slot."),
-    "verify_walk_btn": ("Verify 16u Walkability", "Run strict binary BSP reachability verification (16u grid, >=12u clearance, <=24u step, >=56u headroom, dynamic keys/switches/lifts/teleporters)."),
+    "bundle_title_graphics": ("Bundle Title & Level Graphics", "Generate and embed procedural TITLEPIC, INTERPIC, M_DOOM logo, CREDIT screen, and CWILVxx/WILVxy intermission level-name patches inside the PWAD."),
+    "bundle_skies": ("Bundle Procedural Skies", "Generate and embed seamlessly tiling 256x128 themed sky patches (RSKY1..3 for Doom II, SKY1..3 for Doom I)."),
+    "bundle_dehacked": ("Bundle DeHackEd Names", "Embed a universal DeHackEd/BEX [STRINGS] lump so custom map names and finale text work in Vanilla, Crispy, DSDA-Doom, and GZDoom."),
+    "bundle_music": ("Bundle Adaptive MIDI", "Generate and embed looping 16-bar procedural SMF Type 0 MIDI tracks adapted to theme & intensity (industrial, ambient, orchestral, thrash)."),
+    "include_udmf_3d_floors": ("UDMF 3D Floors (160)", "Stamp true room-over-room floating 3D bridges/catwalks in UDMF mode (players walk freely underneath)."),
+    "include_udmf_slopes": ("UDMF Sloped Ramps (181)", "Apply ZDoom Plane_Align slope lines across smooth stair and ramp transitions in UDMF mode."),
+    "include_udmf_colored_lights": ("UDMF Colored Lighting & Fog", "Tint hazards, skylights, teleporters, exits, and outdoor/cavern atmosphere using UDMF lightcolor and fadecolor."),
+    "mutator": ("Gameplay Mutator", "Apply an optional challenge ruleset: standard, pistol_start, tyson (Berserk/Chainsaw), speedrun, survival, or slaughter escalation."),
+    "play_here_btn": ("Play-Test From Here", "Launch your source port with Player 1 relocated to this room or current FPS camera plus a progression-appropriate starter kit."),
+    "open_wad_btn": ("Open External WAD", "Load any existing Doom I/II binary PWAD/IWAD or UDMF WAD for 2D/Iso/Textured-FPS inspection, Diagnostics, Walkability, and Map Sheet export."),
+    "verify_walk_btn": ("Verify 16u Walkability", "Run strict reachability verification (16u grid, >=12u clearance, <=24u step, >=56u headroom, dynamic keys/switches/lifts/teleporters). Supports binary and UDMF maps."),
 }
 
 

@@ -89,8 +89,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-boom-translucent", action="store_true", help="Disable Boom 260 translucent windows and 242 deep water.")
     p.add_argument("--no-boom-silent-tp", action="store_true", help="Disable Boom 208 silent teleporters.")
     p.add_argument("--no-boom-voodoo", action="store_true", help="Disable Boom/MBF21 voodoo-doll scripted encounters.")
-    p.add_argument("--bundle-graphics", action="store_true", help="Embed custom TITLEPIC, INTERPIC, and CWILV/WILV level name graphics.")
-    p.add_argument("--bundle-music", action="store_true", help="Embed procedural Doom-style looping MIDI music lumps.")
+    p.add_argument("--no-udmf-3d-floors", action="store_true", help="Disable UDMF room-over-room 3D floors.")
+    p.add_argument("--no-udmf-slopes", action="store_true", help="Disable UDMF sloped ramps (Plane_Align).")
+    p.add_argument("--no-udmf-colors", action="store_true", help="Disable UDMF colored lighting and fog.")
+    from .config import MUTATORS
+    p.add_argument("--mutator", choices=MUTATORS, help="Gameplay challenge mutator (standard, pistol_start, tyson, speedrun, survival, slaughter).")
+    p.add_argument("--bundle-graphics", action="store_true", help="Embed custom TITLEPIC, INTERPIC, M_DOOM, CREDIT, and CWILV/WILV level name graphics.")
+    p.add_argument("--bundle-skies", action="store_true", help="Embed procedural seamless 256x128 sky patches (RSKY1..3 / SKY1..3).")
+    p.add_argument("--bundle-dehacked", action="store_true", help="Embed universal DeHackEd/BEX [STRINGS] lump for Vanilla/Crispy/DSDA automap names.")
+    p.add_argument("--bundle-music", action="store_true", help="Embed adaptive procedural Doom-style looping MIDI music lumps.")
+    p.add_argument("--inspect", metavar="WAD_PATH", help="Inspect an existing external Doom I/II or UDMF WAD file.")
+    p.add_argument("--map-slot", metavar="SLOT", help="Optional map slot filter when using --inspect (e.g. MAP01 or E1M1).")
     p.add_argument("--no-barrels", action="store_true", help="Disable explosive barrels.")
     p.add_argument("--allow-boss", action="store_true", help="Allow Cyberdemons & Spider Masterminds.")
     p.add_argument("--campaign", action="store_true", help="Enable campaign progression with UMAPINFO & MAPINFO lumps.")
@@ -100,14 +109,39 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--prefab", action="append", metavar="SLUG", help="Stamp a reusable room prefab into each map (repeatable).")
     p.add_argument("-o", "--output", default="doomforge_out.wad", help="Output PWAD file path.")
     p.add_argument("--sheet", metavar="PNG_PATH", help="Export a combined 2D + Iso 3D + Diagnostics PNG map sheet for the first map.")
-    p.add_argument("--validate", action="store_true", help="Run full binary WAD validation after generation.")
-    p.add_argument("--verify-walkability", action="store_true", help="Run strict 16u-radius BSP reachability/walkability check.")
+    p.add_argument("--validate", action="store_true", help="Run full binary/UDMF WAD validation after generation.")
+    p.add_argument("--verify-walkability", action="store_true", help="Run strict 16u-radius reachability/walkability check.")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.inspect:
+        from .wad_loader import load_external_wad
+        gen = load_external_wad(args.inspect, only_slot=args.map_slot)
+        print(f"Inspected {args.inspect} ({len(gen.wad_bytes):,} bytes) — {gen.config.game.upper()} [{gen.config.map_format.upper()}], {len(gen.maps)} map(s)")
+        for gm in gen.maps:
+            st = gm.map_data.stats
+            summ = (gm.map_data.diagnostics or {}).get("summary") or {}
+            grade = summ.get("grade", "-")
+            score = summ.get("score", 0)
+            if st:
+                print(f"  {st.summary_text()} | Grade {grade} ({score})")
+        if args.sheet and gen.maps:
+            from .map_sheet import render_map_sheet_png
+            sheet_path = render_map_sheet_png(gen.maps[0].map_data, args.sheet)
+            print(f"Exported map sheet PNG: {sheet_path}")
+        if args.validate:
+            report = validate_wad(gen.wad_bytes, game=gen.config.game, map_format=gen.config.map_format)
+            print(f"Validation: {report.summary()}")
+        if args.verify_walkability:
+            wrep = verify_walkability(gen.wad_bytes, game=gen.config.game)
+            print(f"Walkability: {wrep.summary()}")
+            if not wrep.ok:
+                return 1
+        return 0
 
     if args.load_preset:
         cfg = MapConfig.load_json(args.load_preset)
@@ -117,7 +151,7 @@ def main(argv: list[str] | None = None) -> int:
         cfg = MapConfig()
 
     overrides = (
-        "game", "game_mode", "map_format", "map_count", "episode", "wad_title", "size", "theme", "layout",
+        "game", "game_mode", "map_format", "mutator", "map_count", "episode", "wad_title", "size", "theme", "layout",
         "loop_factor", "corridor_width", "room_detail", "verticality", "door_frequency",
         "lighting", "decoration_density", "key_count", "secret_count", "monster_density",
         "monster_tier", "ammo_balance", "health_balance",
@@ -183,8 +217,18 @@ def main(argv: list[str] | None = None) -> int:
         cfg.include_boom_silent_tp = False
     if args.no_boom_voodoo:
         cfg.include_boom_voodoo = False
+    if args.no_udmf_3d_floors:
+        cfg.include_udmf_3d_floors = False
+    if args.no_udmf_slopes:
+        cfg.include_udmf_slopes = False
+    if args.no_udmf_colors:
+        cfg.include_udmf_colored_lights = False
     if args.bundle_graphics:
         cfg.bundle_title_graphics = True
+    if args.bundle_skies:
+        cfg.bundle_skies = True
+    if args.bundle_dehacked:
+        cfg.bundle_dehacked = True
     if args.bundle_music:
         cfg.bundle_music = True
     if args.no_barrels:

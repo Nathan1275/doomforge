@@ -133,17 +133,23 @@ def serialize_pwad(
     """Serialize one or more compiled Doom maps (and optional extra lumps) into a binary PWAD."""
     lumps: list[tuple[str, bytes]] = []
     for map_data, bsp in maps:
-        lumps.append((map_data.slot.upper(), b""))
-        lumps.append(("THINGS", pack_things(map_data.things)))
-        lumps.append(("LINEDEFS", pack_linedefs(map_data.linedefs)))
-        lumps.append(("SIDEDEFS", pack_sidedefs(map_data.sidedefs)))
-        lumps.append(("VERTEXES", pack_vertexes(bsp.vertices)))
-        lumps.append(("SEGS", pack_segs(bsp)))
-        lumps.append(("SSECTORS", pack_ssectors(bsp)))
-        lumps.append(("NODES", pack_nodes(bsp)))
-        lumps.append(("SECTORS", pack_sectors(map_data.sectors)))
-        lumps.append(("REJECT", bsp.reject_bytes))
-        lumps.append(("BLOCKMAP", bsp.blockmap_bytes))
+        if getattr(map_data, "map_format", "vanilla") == "udmf":
+            from .udmf import serialize_udmf_textmap
+            lumps.append((map_data.slot.upper(), b""))
+            lumps.append(("TEXTMAP", serialize_udmf_textmap(map_data).encode("utf-8")))
+            lumps.append(("ENDMAP", b""))
+        else:
+            lumps.append((map_data.slot.upper(), b""))
+            lumps.append(("THINGS", pack_things(map_data.things)))
+            lumps.append(("LINEDEFS", pack_linedefs(map_data.linedefs)))
+            lumps.append(("SIDEDEFS", pack_sidedefs(map_data.sidedefs)))
+            lumps.append(("VERTEXES", pack_vertexes(bsp.vertices)))
+            lumps.append(("SEGS", pack_segs(bsp)))
+            lumps.append(("SSECTORS", pack_ssectors(bsp)))
+            lumps.append(("NODES", pack_nodes(bsp)))
+            lumps.append(("SECTORS", pack_sectors(map_data.sectors)))
+            lumps.append(("REJECT", bsp.reject_bytes))
+            lumps.append(("BLOCKMAP", bsp.blockmap_bytes))
 
     if extra_lumps:
         for lname, payload in extra_lumps:

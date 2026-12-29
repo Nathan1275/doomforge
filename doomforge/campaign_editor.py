@@ -86,6 +86,8 @@ class CampaignEditorDialog(tk.Toplevel):
         self._emit_mapi_var = tk.BooleanVar(value=self._campaign.emit_mapinfo)
         self._include_secret_maps_var = tk.BooleanVar(value=self._campaign.include_secret_maps)
         self._bundle_gfx_var = tk.BooleanVar(value=self._base_cfg.bundle_title_graphics)
+        self._bundle_skies_var = tk.BooleanVar(value=self._base_cfg.bundle_skies)
+        self._bundle_deh_var = tk.BooleanVar(value=self._base_cfg.bundle_dehacked)
         self._bundle_mus_var = tk.BooleanVar(value=self._base_cfg.bundle_music)
 
         # Selected slot vars
@@ -196,11 +198,17 @@ class CampaignEditorDialog(tk.Toplevel):
         r2 = ttk.Frame(top_bar, style="Panel.TFrame")
         r2.pack(fill="x", pady=(6, 0))
         bg_chk = ttk.Checkbutton(r2, text="Bundle Title/Level Graphics", variable=self._bundle_gfx_var, style="Dark.TCheckbutton")
-        bg_chk.pack(side="left", padx=(0, 12))
-        attach_tooltip(bg_chk, "Embed procedural TITLEPIC, INTERPIC, and CWILVxx/WILVxy intermission level-name patches.", title="Bundle Title/Level Graphics")
-        bm_chk = ttk.Checkbutton(r2, text="Bundle Procedural MIDI", variable=self._bundle_mus_var, style="Dark.TCheckbutton")
-        bm_chk.pack(side="left", padx=(0, 12))
-        attach_tooltip(bm_chk, "Embed looping 16-bar procedural Doom-style SMF Type 0 MIDI music tracks.", title="Bundle Procedural MIDI")
+        bg_chk.pack(side="left", padx=(0, 10))
+        attach_tooltip(bg_chk, "Embed procedural TITLEPIC, INTERPIC, M_DOOM, CREDIT, and CWILVxx/WILVxy level-name patches.", title="Bundle Title/Level Graphics")
+        bsk_chk = ttk.Checkbutton(r2, text="Bundle Skies", variable=self._bundle_skies_var, style="Dark.TCheckbutton")
+        bsk_chk.pack(side="left", padx=(0, 10))
+        attach_tooltip(bsk_chk, "Embed seamlessly tiling 256x128 procedural sky patches (RSKY1..3 / SKY1..3).", title="Bundle Procedural Skies")
+        bde_chk = ttk.Checkbutton(r2, text="Bundle DeHackEd", variable=self._bundle_deh_var, style="Dark.TCheckbutton")
+        bde_chk.pack(side="left", padx=(0, 10))
+        attach_tooltip(bde_chk, "Embed universal DeHackEd/BEX [STRINGS] lump for Vanilla/Crispy/DSDA automap names.", title="Bundle DeHackEd")
+        bm_chk = ttk.Checkbutton(r2, text="Bundle Adaptive MIDI", variable=self._bundle_mus_var, style="Dark.TCheckbutton")
+        bm_chk.pack(side="left", padx=(0, 8))
+        attach_tooltip(bm_chk, "Embed looping 16-bar procedural MIDI music adapted to theme and intensity.", title="Bundle Adaptive MIDI")
 
         # Body split: left Treeview, right slot editor
         body = ttk.Frame(self, style="Root.TFrame")
@@ -488,6 +496,8 @@ class CampaignEditorDialog(tk.Toplevel):
         self._enabled_var.set(True)
         self._campaign.normalize(self._base_cfg.game, self._map_count)
         self.bundle_title_graphics = bool(self._bundle_gfx_var.get())
+        self.bundle_skies = bool(self._bundle_skies_var.get())
+        self.bundle_dehacked = bool(self._bundle_deh_var.get())
         self.bundle_music = bool(self._bundle_mus_var.get())
         if self._on_apply:
             self._on_apply(self._campaign.copy(), self._map_count)
